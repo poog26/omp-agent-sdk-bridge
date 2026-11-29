@@ -36,7 +36,8 @@ try {
 	check("personality comes from PERSONALITY.md, including its subheadings",
 		!!parts.personality?.includes("CONTRACT PERSONA LINE") && !!parts.personality?.includes("## Persona subheading"),
 		JSON.stringify(parts.personality?.slice(0, 200)));
-	check("personality stops at the next § section", !parts.personality?.includes("§ "));
+	check("personality stops at OMP's next section", !/Runtime|Skills & Rules|Tool Policy|Workflow/.test(parts.personality ?? ""),
+		JSON.stringify(parts.personality?.slice(-200)));
 	check("skills block lists the skill", !!parts.skillsAndRules?.includes("- contract-skill: Contract skill description"),
 		JSON.stringify(parts.skillsAndRules?.slice(0, 200)));
 	check("project context carries context files", !!parts.projectContext?.includes("CONTRACT PROJECT RULE"));
@@ -45,7 +46,7 @@ try {
 
 	const append = composeAppend(parts) ?? "";
 	check("OMP's harness role line is not forwarded", !append.includes("trusted coding assistant"));
-	check("OMP's tool policy section is not forwarded", !append.includes("§ Tool Policy"));
+	check("OMP's tool policy section is not forwarded", !append.includes("Tool Policy") && !append.includes("# Specialized Tools"));
 
 	// Config: provider settings are global-only; a project can only narrow AskClaude.
 	const { loadConfig } = await import("../src/config.ts");

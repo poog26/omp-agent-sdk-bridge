@@ -253,7 +253,7 @@ assert.equal(ask.approval, "read");
 const askContext = {
 	cwd: process.env.PI_CODING_AGENT_DIR,
 	model: { provider: "openai-codex" },
-	getSystemPrompt: () => ["# Skills & Rules\n- audit: fixture skill\n§ Runtime"],
+	getSystemPrompt: () => ["# Skills & Rules\n- audit: fixture skill\n⁂ Runtime"],
 };
 messages = [success("read-only answer")];
 const defaultRead = await ask.execute("read", { prompt: "test", isolated: true }, undefined, undefined, askContext);

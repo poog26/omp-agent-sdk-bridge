@@ -6,9 +6,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- Updated for OMP 19.3.0; development and CI now run against it.
+
 ### Fixed
 - Claude plan-limit refusals no longer post duplicate bridge errors. OMP still
   receives the failed turn and reset time for its retry countdown or final error.
+- Claude no longer receives OMP's own harness instructions (tool policy, workflow,
+  delivery rules) as part of your personality. Since OMP 18.18.2 changed its section
+  markers, the forwarded personality ran on through the rest of OMP's prompt.
 
 ## [0.11.5] - 2026-11-25
 

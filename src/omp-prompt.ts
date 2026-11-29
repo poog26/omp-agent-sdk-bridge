@@ -13,8 +13,8 @@
 // make the model worse. User content is forwarded verbatim — no rewriting of
 // names or paths — so requests stay an honest description of what is running.
 //
-// Markers come from OMP 18's prompts/system/{system,project}-prompt.md;
-// tests/contract-omp-prompt.ts renders OMP's real builder and checks them.
+// Markers come from OMP's prompts/system/{system,project}-prompt.md;
+// tests/contract-omp.ts renders OMP's real builder and checks them.
 
 import { MCP_TOOL_PREFIX } from "./skills.js";
 
@@ -31,6 +31,9 @@ export interface ProjectionOptions {
 	projectContext?: boolean;
 	appendText?: boolean;
 }
+
+// OMP's top-level section lines: "§ Runtime" until 18.18.1, "⁂ Runtime" since 18.18.2.
+const SECTION_ENDS = ["\n§ ", "\n⁂ "];
 
 /** Text from `start` up to (not including) the first of `ends` found after it. */
 function sliceSection(text: string, start: string, ends: string[]): string | undefined {
@@ -49,9 +52,9 @@ export function extractOmpPromptParts(systemPrompt: string[] | string | undefine
 	const blocks = Array.isArray(systemPrompt) ? systemPrompt : systemPrompt ? [systemPrompt] : [];
 	const parts: OmpPromptParts = {};
 	for (const block of blocks) {
-		// Personality ends only at the next § section: PERSONALITY.md may use its own headings.
-		parts.personality ??= sliceSection(block, "# Personality\n", ["\n§ "]);
-		parts.skillsAndRules ??= sliceSection(block, "# Skills & Rules\n", ["\n§ ", "\n# "]);
+		// Personality ends only at the next OMP section: PERSONALITY.md may use its own headings.
+		parts.personality ??= sliceSection(block, "# Personality\n", SECTION_ENDS);
+		parts.skillsAndRules ??= sliceSection(block, "# Skills & Rules\n", [...SECTION_ENDS, "\n# "]);
 
 		const ctxStart = block.indexOf("<project-context>");
 		const ctxEnd = block.indexOf("</project-context>");

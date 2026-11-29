@@ -134,31 +134,32 @@ test("AskClaude execution resolves defaults and rejects forbidden full access", 
 	}
 });
 
-// --- OMP prompt projection (synthetic; the real renderer is covered by tests/contract-omp-prompt.ts) ---
+// --- OMP prompt projection (synthetic; the real renderer is covered by tests/contract-omp.ts) ---
 
-const block0 = [
-	"RFC 2119 keywords...", "", "§ Role", "You are omp's trusted coding assistant.", "",
+// OMP marks its sections with "⁂" since 18.18.2 and "§" before that.
+const promptBlock = (marker) => [
+	"RFC 2119 keywords...", "", `${marker} Role`, "You are omp's trusted coding assistant.", "",
 	"# Personality", "You are Daisy.", "## Examples", "“Oh… hi, love.”", "",
-	"§ Runtime", "# Skills & Rules", "Matching skill → MUST read `skill://<name>` first.", "<skills>", "- demo: Demo", "</skills>", "",
-	"# Internal URLs", "- `skill://<name>`: instructions", "", "§ Tool Policy", "harness stuff",
+	`${marker} Runtime`, "# Skills & Rules", "Matching skill → MUST read `skill://<name>` first.", "<skills>", "- demo: Demo", "</skills>", "",
+	"# Internal URLs", "- `skill://<name>`: instructions", "", `${marker} Tool Policy`, "harness stuff",
 ].join("\n");
+const block0 = promptBlock("⁂");
 const block1 = [
 	"<project-context>", "<workstation>", "- OS: win32", "</workstation>",
 	"<repo-rules>", '<file path="C:/Users/me/.omp/agent/AGENTS.md">', "Use ~/.omp/agent/PERSONALITY.md and run omp plugin list.", "</file>", "</repo-rules>",
 	"</project-context>", "", "<critical>", "- harness critical", "</critical>", "", "APPEND TEXT",
 ].join("\n");
 
-test("extracts persona, skills, project context and append text; leaves harness sections out", () => {
-	const parts = extractOmpPromptParts([block0, block1]);
-	assert.match(parts.personality, /^# Personality\nYou are Daisy\.\n## Examples/);
-	assert.doesNotMatch(parts.personality, /§ Runtime/);
+for (const marker of ["⁂", "§"]) test(`extracts persona, skills, project context and append text; leaves harness sections out (${marker})`, () => {
+	const parts = extractOmpPromptParts([promptBlock(marker), block1]);
+	assert.equal(parts.personality, "# Personality\nYou are Daisy.\n## Examples\n“Oh… hi, love.”");
 	assert.match(parts.skillsAndRules, /<skills>\n- demo: Demo\n<\/skills>/);
 	assert.doesNotMatch(parts.skillsAndRules, /Internal URLs/);
 	assert.match(parts.projectContext, /^<project-context>[\s\S]*<\/project-context>$/);
 	assert.equal(parts.appendText, "APPEND TEXT");
 
 	const append = composeAppend(parts);
-	assert.doesNotMatch(append, /trusted coding assistant|harness stuff|harness critical/);
+	assert.doesNotMatch(append, /trusted coding assistant|Runtime|Tool Policy|harness stuff|harness critical/);
 	assert.match(append, /mcp__custom-tools__read/, "skill:// reading is pointed at the bridged read tool");
 });
 
