@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.6] - 2026-11-29
+
 ### Changed
 - Updated for OMP 19.3.0; development and CI now run against it.
 

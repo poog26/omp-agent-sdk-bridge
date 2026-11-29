@@ -67,8 +67,7 @@ To cut a release:
 2. Bump the version: `npm version X.Y.Z --no-git-tag-version` (updates `package.json`
    and `package-lock.json`), and update the supported row in [SECURITY.md](SECURITY.md)
    on a minor bump.
-3. Update the tag in the README's optional pinned-release example (keep the recommended
-   install unpinned), commit, and wait for CI to pass.
+3. Commit, and wait for CI to pass.
 4. Tag and publish: `git tag -a vX.Y.Z -m "omp-agent-sdk-bridge X.Y.Z"`, push the tag,
    then `gh release create vX.Y.Z --verify-tag` with that version's CHANGELOG section
    as the notes.
