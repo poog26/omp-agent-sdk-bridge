@@ -284,7 +284,7 @@ function checkSideConversation(slot: SessionSlot, sessionKey: string, priorMessa
 	if (changed === undefined) return;
 	debug(`side conversation ${sessionKey}: message ${changed} of ${state.cursor} changed since the last turn, rebuilding`);
 	slot.s = { ...state, needsRebuild: true, cleanBytes: undefined, cleanCursor: undefined, completed: false };
-	rewrittenSessions.set(sessionKey, "the main conversation changed since this side conversation's last turn");
+	if (lastCalls.has(sessionKey)) rewrittenSessions.set(sessionKey, "the main conversation changed since this side conversation's last turn");
 }
 
 // Convert pi messages to Anthropic API format for session import.
@@ -460,33 +460,47 @@ function isErrorResult(message: SDKMessage): boolean {
 
 interface WarmRecipe {
 	/** The last message of the request the entry belongs to; a replay carries the same one. */
-	lastMessage: unknown;
+	lastMessage: Context["messages"][number];
 	mcpTools: Tool[];
-	options: NonNullable<Parameters<typeof query>[0]["options"]>;
+	options: Omit<NonNullable<Parameters<typeof query>[0]["options"]>, "env">;
 }
 
 const warmRecipes = new Map<string, WarmRecipe>();
 const WARM_PROMPT = "Prompt-cache refresh sent automatically by the OMP bridge. No reply is needed.";
+const MAX_WARM_RECIPES = 32;
+// A late replay must never fall through to a regular Claude turn after eviction.
+// The weak marker doesn't keep OMP's message or its contents alive.
+const warmMessages = new WeakMap<object, Set<string>>();
+let sessionEpoch = 0;
+
+function rememberWarmMessage(sessionKey: string, message: Context["messages"][number] | undefined): void {
+	if (!message) return;
+	const keys = warmMessages.get(message);
+	if (keys) keys.add(sessionKey);
+	else warmMessages.set(message, new Set([sessionKey]));
+}
 
 function isWarmReplay(context: Context, options: SimpleStreamOptions | undefined, sessionKey: string): boolean {
 	if (options?.maxTokens !== 1) return false;
-	const recipe = warmRecipes.get(sessionKey);
-	return recipe !== undefined && recipe.lastMessage === context.messages[context.messages.length - 1];
+	const message = context.messages[context.messages.length - 1];
+	return message !== undefined && warmMessages.get(message)?.has(sessionKey) === true;
 }
 
-function cacheWarmStream(model: Model<any>, sessionKey: string, options?: SimpleStreamOptions): AssistantMessageEventStream {
+function cacheWarmStream(model: Model<any>, context: Context, sessionKey: string, options?: SimpleStreamOptions): AssistantMessageEventStream {
 	const stream = newAssistantMessageEventStream();
-	void runCacheWarm(model, sessionKey, options, stream);
+	const recipe = warmRecipes.get(sessionKey);
+	void runCacheWarm(model, sessionKey, recipe?.lastMessage === context.messages[context.messages.length - 1] ? recipe : undefined, options, stream);
 	return stream;
 }
 
 async function runCacheWarm(
 	model: Model<any>,
 	sessionKey: string,
+	recipe: WarmRecipe | undefined,
 	options: SimpleStreamOptions | undefined,
 	stream: AssistantMessageEventStream,
 ): Promise<void> {
-	const recipe = warmRecipes.get(sessionKey);
+	const epoch = sessionEpoch;
 	const state = sessionSlot(sessionKey).s;
 	const output = newAssistantOutput(model, "", "stop");
 	let sdkQuery: ReturnType<typeof query> | undefined;
@@ -505,6 +519,7 @@ async function runCacheWarm(
 			prompt: WARM_PROMPT,
 			options: {
 				...base,
+				env: childEnv(),
 				extraArgs: warmArgs,
 				...(mcpServers ? { mcpServers } : {}),
 				hooks: denyToolHooks,
@@ -562,7 +577,7 @@ async function runCacheWarm(
 		if (startedAt !== undefined) {
 			recordCall({ ts: startedAt, kind: "warm", model: model.id, session: sessionKey.slice(-8),
 				input: output.usage.input, output: output.usage.output, cacheRead: output.usage.cacheRead, cacheWrite: output.usage.cacheWrite,
-				...(output.stopReason === "stop" ? {} : { aborted: true }) }, sessionKey);
+				...(output.stopReason === "stop" ? {} : { aborted: true }) }, epoch === sessionEpoch ? sessionKey : undefined);
 		}
 		markStreamComplete(stream);
 		stream.end();
@@ -746,7 +761,14 @@ function recordCall(entry: LedgerEntry, sessionKey?: string, fingerprint?: Finge
 		const miss = detectMiss(prev, { startedAt: entry.ts, model: entry.model, tokens: entry, sync: entry.sync, fingerprint, historyRewritten, rolledBack }, ttl);
 		if (miss) entry.miss = miss;
 		if (entry.kind !== "warm") {
+			lastCalls.delete(sessionKey);
 			lastCalls.set(sessionKey, { startedAt: entry.ts, endedAt: Date.now(), prompt: promptTokens(entry), cacheWrite: entry.cacheWrite, model: entry.model, fingerprint, sync: entry.sync });
+			if (lastCalls.size > 128) {
+				const oldest = lastCalls.keys().next().value!;
+				lastCalls.delete(oldest);
+				rewrittenSessions.delete(oldest);
+				rolledBackSessions.delete(oldest);
+			}
 		} else if (prev?.model === entry.model && !entry.aborted && entry.cacheWrite === 0 && entry.cacheRead > 0 && entry.cacheRead >= prev.prompt) {
 			// A partial hit doesn't prove the old entry is still reusable.
 			prev.endedAt = Date.now();
@@ -974,7 +996,7 @@ function extendCleanSession(
 		verifyWrittenSession(sessionPath(result.sessionId, cwd), result.sessionId, result.totalRecords, cwd);
 		slot.s = { sessionId: result.sessionId, cursor: priorMessages.length, cwd, cleanBytes: result.cleanBytes, cleanCursor: priorMessages.length };
 		if (result.sessionId !== state.sessionId) removeMirror(state.sessionId, cwd);
-		if (!state.completed || state.needsRebuild) rolledBackSessions.set(sessionKey, result.convertedMessages);
+		if (lastCalls.has(sessionKey) && (!state.completed || state.needsRebuild)) rolledBackSessions.set(sessionKey, result.convertedMessages);
 		debug(`syncResult: path=extend sessionId=${result.sessionId.slice(0, 8)} kept=${result.keptRecords} records, converted ${result.convertedMessages} msgs${result.sessionId !== state.sessionId ? ` (rotated from ${state.sessionId.slice(0, 8)})` : ""}`);
 		return { sessionId: result.sessionId, path: "extend" };
 	} catch (e) {
@@ -1648,7 +1670,7 @@ async function deliverToolResults(c: QueryContext, results: McpResult[], steer: 
 function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
 	const sessionKey = (options as { sessionId?: string } | undefined)?.sessionId ?? DEFAULT_SESSION_KEY;
 	// OMP's cache warmer re-sending the last request: refresh the cache, not a turn.
-	if (isWarmReplay(context, options, sessionKey)) return cacheWarmStream(model, sessionKey, options);
+	if (isWarmReplay(context, options, sessionKey)) return cacheWarmStream(model, context, sessionKey, options);
 	// Compaction, titles, recaps and other side calls never touch a session mirror.
 	if (isOneShotCall(context)) return oneShotStream(model, context, options);
 
@@ -1695,7 +1717,10 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// The request Claude Code sends next carries these results; a warm replay of it
 		// arrives with the same last message.
 		const recipe = warmRecipes.get(sessionKey);
-		if (recipe) recipe.lastMessage = context.messages[context.messages.length - 1];
+		if (recipe) {
+			recipe.lastMessage = context.messages[context.messages.length - 1];
+			rememberWarmMessage(sessionKey, recipe.lastMessage);
+		}
 
 		if (slot.s) slot.s.cursor = context.messages.length;
 		recordToolRound(slot, resultCtx, context.messages, allResults);
@@ -1841,10 +1866,15 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		if (!replacement && previous && previous.sessionId !== freshSessionId) removeMirror(previous.sessionId, previous.cwd);
 	}
 	// What a cache-warm refresh of this conversation must send to match its prefix.
-	if (!sideRequest) {
-		const { resume: _r, sessionId: _s, mcpServers: _m, stderr: _e, ...warmOptions } = queryOptions as typeof queryOptions & { stderr?: unknown };
-		warmRecipes.set(sessionKey, { lastMessage: context.messages[context.messages.length - 1], mcpTools, options: warmOptions });
+	if (!sideRequest && !syncResult.preserveSharedSession) {
+		const { resume: _r, sessionId: _s, mcpServers: _m, stderr: _stderr, debug: _debug, debugFile: _file, env: _env, ...warmOptions } = queryOptions;
+		const lastMessage = context.messages[context.messages.length - 1];
+		warmRecipes.delete(sessionKey);
+		warmRecipes.set(sessionKey, { lastMessage, mcpTools, options: warmOptions });
+		if (warmRecipes.size > MAX_WARM_RECIPES) warmRecipes.delete(warmRecipes.keys().next().value!);
+		rememberWarmMessage(sessionKey, lastMessage);
 	}
+	const epoch = sessionEpoch;
 	// Each request Claude Code makes for this turn goes to the usage ledger.
 	const fingerprint = callFingerprint(
 		[systemPromptAppend, personaStyle ? promptParts.personality : undefined],
@@ -1856,7 +1886,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		queryCtx.heldMs = 0;
 		recordCall(
 			{ ts: startedAt, kind: "turn", model: model.id, session: sessionKey.slice(-8), sync: index === 0 ? sync : "in-query", ...tokens, ...(aborted ? { aborted } : {}), ...(heldMs ? { heldMs } : {}) },
-			sessionKey,
+			epoch === sessionEpoch && !ephemeral ? sessionKey : undefined,
 			fingerprint,
 		);
 	}, (startedAt, tokens) => {
@@ -1950,15 +1980,17 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	};
 
 	// Background consumer — runs until query ends
-	consumeQuery(sdkQuery, customToolNameToPi, model, () => retired || wasAborted, queryCtx, stopForExtraUsage, turnMeter)
+	consumeQuery(sdkQuery, customToolNameToPi, model, () => retired || wasAborted || epoch !== sessionEpoch, queryCtx, stopForExtraUsage, turnMeter)
 		.then(async ({ capturedSessionId }) => {
 			mirrorId = capturedSessionId ?? mirrorId;
 			if (retired) return;
 			debug(`provider: consumeQuery completed, stopReason=${queryCtx.turnOutput?.stopReason}, aborted=${wasAborted}`);
 
 			// --- Abort detection in normal completion path ---
-			if (wasAborted || options?.signal?.aborted) {
-				if (slot.s?.sessionId === queryCtx.mirrorSessionId) slot.s = { ...slot.s, needsRebuild: true, forceRotate: true, completed: false };
+			if (wasAborted || options?.signal?.aborted || epoch !== sessionEpoch) {
+				if (epoch === sessionEpoch && slot.s?.sessionId === queryCtx.mirrorSessionId) {
+					slot.s = { ...slot.s, needsRebuild: true, forceRotate: true, completed: false };
+				}
 				queryCtx.deferredUserMessages = [];
 				debug(`provider: abort detected, marked slot.s needsRebuild + forceRotate`);
 				if (queryCtx.turnOutput) {
@@ -2030,7 +2062,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 					try {
 						const { capturedSessionId: contSid } = await consumeQuery(contQuery, customToolNameToPi, model, () => retired || wasAborted, queryCtx, () => { try { contQuery.close(); } catch {} }, contMeter);
 						if (retired) return;
-						if (wasAborted) throw new Error("Operation aborted");
+						if (wasAborted || epoch !== sessionEpoch) throw new Error("Operation aborted");
 						if (queryCtx.extraUsageBlocked || queryCtx.resultError || queryCtx.terminalToolTurn) {
 							throw new Error(queryCtx.resultError ?? (queryCtx.extraUsageBlocked ? EXTRA_USAGE_STOP_MESSAGE : INCOMPLETE_STREAM));
 						}
@@ -2052,13 +2084,14 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		.catch((error) => {
 			if (retired) return;
 			debug(`provider: query error, model=${cliModel}, aborted=${Boolean(options?.signal?.aborted)}`);
-			const aborted = wasAborted || Boolean(options?.signal?.aborted);
-			if (slot.s?.sessionId === queryCtx.mirrorSessionId && !syncResult.preserveSharedSession) {
+			const sessionEnded = epoch !== sessionEpoch;
+			const aborted = sessionEnded || wasAborted || Boolean(options?.signal?.aborted);
+			if (!sessionEnded && slot.s?.sessionId === queryCtx.mirrorSessionId && !syncResult.preserveSharedSession) {
 				slot.s = { ...slot.s, needsRebuild: true, forceRotate: true, completed: false };
 			}
 			queryCtx.deferredUserMessages = [];
 			teardown();
-			if (aborted && !queryCtx.extraUsageBlocked) {
+			if (sessionEnded || (aborted && !queryCtx.extraUsageBlocked)) {
 				if (queryCtx.turnOutput) {
 					queryCtx.turnOutput.stopReason = "aborted";
 					queryCtx.turnOutput.errorMessage = error instanceof Error ? error.message : String(error);
@@ -2331,18 +2364,22 @@ export default async function (pi: ExtensionAPI) {
 	const registeredModels = buildVariantModels(MODELS, longContextSettings)
 		.map((m) => cacheSeconds ? { ...m, promptCache: { short: cacheSeconds, long: cacheSeconds } } : m);
 
-	// OMP session lifecycle: drop every mirror this instance holds. Subagent sessions
-	// that route through this instance simply rebuild on their next turn. Side
-	// conversation mirrors are kept between their turns, so their files go here.
+	// Main and shared AskClaude mirrors are retained on disk. Side
+	// conversation mirrors are temporary, but stay alive between follow-ups.
 	const clearSessions = (event: string) => {
+		sessionEpoch++;
 		debug(`${event}: clearing ${sessions.size} session mirror(s)`);
 		for (const [key, state] of sessions) {
 			if (!isSideConversation(key)) continue;
-			try { deleteSession(state.sessionId, state.cwd, process.env.CLAUDE_CONFIG_DIR); } catch { debug(`${event}: could not delete side mirror ${state.sessionId.slice(0, 8)}`); }
+			removeMirror(state.sessionId, state.cwd);
 		}
 		sessions.clear();
 		sideConversationMessages.clear();
 		pendingToolRecoveries.clear();
+		warmRecipes.clear();
+		lastCalls.clear();
+		rewrittenSessions.clear();
+		rolledBackSessions.clear();
 
 		// Clear the global streamSimple if this instance registered it, so /reload
 		// can register fresh instead of wrapping stale state.

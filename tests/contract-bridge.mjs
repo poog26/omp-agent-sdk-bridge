@@ -690,4 +690,36 @@ console.log("ok   tool results wait for a large cache write to be readable; an e
 	assert.equal(__test.getSharedSession("omp-main:side:one-off"), null, "a one-off side request drops its mirror");
 }
 console.log("ok   /btw follow-ups resume their mirror until the main conversation changes; one-off side requests drop theirs");
+
+{
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const cwd = process.env.PI_CODING_AGENT_DIR;
+	const options = { sessionId: "lifecycle-main", cwd };
+	const eligible = { ...context, messages: [{ role: "user", content: "history", timestamp: 1 }, ...context.messages] };
+	const priorEnv = process.env.OCB_FIXTURE_VALUE;
+	let main;
+	try {
+		process.env.OCB_FIXTURE_VALUE = "before";
+		await run([success("ready")], eligible, options);
+		main = sessionPath(queries.at(-1).options.resume, cwd);
+		process.env.OCB_FIXTURE_VALUE = "after";
+		const refreshed = await run([warmStart, success("")], eligible, { ...options, maxTokens: 1 });
+		assert.equal(refreshed.stopReason, "stop");
+		assert.equal(queries.at(-1).options.env.OCB_FIXTURE_VALUE, "after", "warm recipes don't keep a child environment snapshot");
+	} finally {
+		if (priorEnv === undefined) delete process.env.OCB_FIXTURE_VALUE;
+		else process.env.OCB_FIXTURE_VALUE = priorEnv;
+	}
+	const side = __test.getSharedSession("omp-main:side:conversation:btw:q1:0");
+	assert.ok(side);
+	const sideFile = sessionPath(side.sessionId, side.cwd);
+	for (const handler of parent.extensions[0].handlers.get("session_switch")) await handler({ type: "session_switch", reason: "new" }, {});
+	assert.equal(existsSync(main), true, "ordinary mirrors are retained");
+	assert.equal(existsSync(sideFile), false, "continued side mirrors are removed");
+	const before = queries.length;
+	const stale = await run([success("never requested")], eligible, { ...options, maxTokens: 1 });
+	assert.match(stale.errorMessage, /nothing to keep warm/);
+	assert.equal(queries.length, before, "a late replay after teardown must not spawn a fresh Claude turn");
+}
+console.log("ok   session switches evict warm recipes, drop side mirrors and retain ordinary mirrors");
 auth.close();
