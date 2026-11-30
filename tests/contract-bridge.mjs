@@ -104,6 +104,18 @@ const fallback = await run([assistant("ONE ANSWER"), success("ONE ANSWER")]);
 assert.equal(fallback.content.map((block) => block.text ?? "").join(""), "ONE ANSWER");
 console.log("ok   completed assistant + result fallback emits the answer once");
 
+{
+	const ledgerPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge", "usage-ledger.jsonl");
+	const before = readFileSync(ledgerPath, "utf8").trimEnd().split("\n").length;
+	const result = await run([{ ...success("result-only"), usage: { input_tokens: 200, output_tokens: 15, cache_read_input_tokens: 1000 } }]);
+	assert.equal(result.usage.input, 200);
+	assert.equal(result.usage.cacheRead, 1000);
+	assert.ok(result.usage.cost.total > 0);
+	const rows = readFileSync(ledgerPath, "utf8").trimEnd().split("\n").slice(before).map(JSON.parse);
+	assert.deepEqual(rows.map(({ kind, input, output }) => ({ kind, input, output })), [{ kind: "turn-summary", input: 200, output: 15 }]);
+}
+console.log("ok   result-only replies are priced and ledgered as main-loop totals, not unseen requests");
+
 function toolRequest(id) {
 	return { type: "assistant", message: { content: [
 		{ type: "tool_use", id, name: "mcp__custom-tools__read", input: {} },

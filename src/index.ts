@@ -732,7 +732,7 @@ function callFingerprint(system: unknown, tools: Tool[], thinking: unknown): Fin
 	};
 }
 
-/** Ledger one request; with a session key, check it for a cache miss and surface waste. */
+/** Ledger an observation; conversation requests also get cache-miss diagnostics. */
 function recordCall(entry: LedgerEntry, sessionKey?: string, fingerprint?: Fingerprint): void {
 	if (sessionKey !== undefined) {
 		const prev = lastCalls.get(sessionKey);
@@ -760,9 +760,7 @@ function recordCall(entry: LedgerEntry, sessionKey?: string, fingerprint?: Finge
 		}
 	}
 	if (entry.kind === "unattributed") {
-		const unseen = promptTokens(entry) + entry.output;
-		debug(`unattributed usage: ${JSON.stringify(entry)}`);
-		piUI?.notify(`Claude bridge: Claude Code used ${formatTokens(unseen)} tokens in requests the bridge never saw. /claude-usage for details.`, "warning");
+		debug(`main-loop stream difference: ${formatTokens(promptTokens(entry) + entry.output)} tokens`);
 	}
 }
 
@@ -1457,6 +1455,7 @@ async function consumeQuery(
 		if (wasAborted() || queryCtx.extraUsageBlocked) break;
 		// Every request's usage, whether or not an OMP stream is open to show it.
 		if (message.type === "stream_event") {
+			if (message.parent_tool_use_id) continue;
 			meter.event(message.event);
 			if (message.event.type === "message_start") completed = false;
 		}
@@ -1486,9 +1485,13 @@ async function consumeQuery(
 		}
 		if (message.type === "result") {
 			logServedContextWindow("result", message, model);
-			// Claude Code's own total for the query, against the requests the bridge saw.
-			const unseen = meter.unattributed(message.usage);
-			if (unseen) recordCall({ ts: Date.now(), kind: "unattributed", model: model.id, ...unseen });
+			const usage = meter.result(message.usage);
+			if (usage) {
+				recordCall({ ts: Date.now(), kind: usage.kind, model: model.id, ...usage.tokens });
+				if (usage.kind === "turn-summary" && queryCtx.currentPiStream && queryCtx.turnOutput) {
+					updateUsage(queryCtx.turnOutput, message.usage as unknown as Record<string, unknown>, model);
+				}
+			}
 			// A result ends a turn, not necessarily the query: a steer not yet taken in
 			// starts another turn. Otherwise close the input so Claude Code exits.
 			const moreInput = queryCtx.pendingSteerUuids.size > 0 ||
@@ -2406,7 +2409,7 @@ export default async function (pi: ExtensionAPI) {
 	// /claude-usage [hours]: what the bridge spent from the ledger, with any cache misses
 	// or usage Claude Code reported that the bridge never saw.
 	pi.registerCommand("claude-usage", {
-		description: "Claude bridge usage, cache misses and unseen usage: /claude-usage [hours] | off",
+		description: "Claude bridge usage and cache misses: /claude-usage [hours] | off",
 		handler: async (args, ctx) => {
 			const arg = args.trim();
 			if (arg === "off") {

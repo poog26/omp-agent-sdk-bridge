@@ -4,7 +4,7 @@ import { appendFileSync, mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 
-import { QueryMeter, appendLedger, detectMiss, readLedger, summarizeLedger } from "../src/usage-ledger.ts";
+import { QueryMeter, appendLedger, detectMiss, formatReport, readLedger, summarizeLedger } from "../src/usage-ledger.ts";
 
 const FP = { system: "s1", tools: "t1", thinking: "k1" };
 const prev = (over = {}) => ({ endedAt: 1_000_000, prompt: 100_000, model: "claude-opus-5-5", fingerprint: FP, ...over });
@@ -97,7 +97,7 @@ test("the meter reports each request with its final output count, in order", () 
 	meter.event(stop);
 	meter.close();
 	assert.deepEqual(calls.map((c) => [c.index, c.tokens.cacheWrite, c.tokens.output, c.aborted]), [[0, 3000, 54, false], [1, 85, 3, false]]);
-	assert.deepEqual(meter.observed, { input: 4, cacheRead: 3000, cacheWrite: 3085, output: 57 });
+	assert.equal(meter.result({ input_tokens: 4, cache_read_input_tokens: 3000, cache_creation_input_tokens: 3085, output_tokens: 57 }), undefined);
 });
 
 test("a request cut off before message_stop is still reported, as aborted", () => {
@@ -111,15 +111,18 @@ test("a request cut off before message_stop is still reported, as aborted", () =
 	assert.equal(calls[0].tokens.cacheRead, 50_000);
 });
 
-test("usage in Claude Code's query total that was never streamed is reported as unattributed", () => {
+test("comparisons reset per SDK result and distinguish a result-only turn from a stream difference", () => {
 	const meter = new QueryMeter(() => {});
-	meter.event(start({ input_tokens: 2, cache_read_input_tokens: 2987, cache_creation_input_tokens: 85, output_tokens: 1 }));
-	meter.event(delta({ output_tokens: 3 }));
-	meter.event(stop);
 	const streamed = { input_tokens: 2, cache_read_input_tokens: 2987, cache_creation_input_tokens: 85, output_tokens: 3 };
-	assert.equal(meter.unattributed(streamed), undefined);
-	const extra = meter.unattributed({ ...streamed, input_tokens: 4002, output_tokens: 503 });
-	assert.deepEqual(extra, { input: 4000, cacheRead: 0, cacheWrite: 0, output: 500 });
+	for (let turn = 0; turn < 2; turn++) {
+		meter.event(start(streamed));
+		meter.event(stop);
+		const extra = meter.result({ ...streamed, input_tokens: 4002, output_tokens: 503 });
+		assert.deepEqual(extra, { kind: "unattributed", tokens: { input: 4000, cacheRead: 0, cacheWrite: 0, output: 500 } });
+	}
+	assert.deepEqual(meter.result(streamed), {
+		kind: "turn-summary", tokens: { input: 2, cacheRead: 2987, cacheWrite: 85, output: 3 },
+	});
 });
 
 test("the summary counts only conversation requests in the hit rate and splits expected misses", () => {
@@ -128,9 +131,14 @@ test("the summary counts only conversation requests in the hit rate and splits e
 		{ ts: 2, kind: "warm", model: "m", input: 0, cacheRead: 1000, cacheWrite: 0, output: 1 },
 		{ ts: 3, kind: "turn", model: "m", input: 0, cacheRead: 0, cacheWrite: 100, output: 5, miss: { lost: 90, cause: "x", expected: false } },
 		{ ts: 4, kind: "turn", model: "m", input: 0, cacheRead: 0, cacheWrite: 100, output: 5, miss: { lost: 70, cause: "y", expected: true } },
+		{ ts: 5, kind: "askclaude", model: "m", input: 20, cacheRead: 200, cacheWrite: 0, output: 5 },
+		{ ts: 6, kind: "unattributed", model: "m", input: 70, cacheRead: 0, cacheWrite: 0, output: 0 },
 	]);
 	assert.equal(s.hitRate, 90 / 300);
-	assert.equal(s.byKind.warm.requests, 1);
+	const report = formatReport(s, 24, "fixture.jsonl").join("\n");
+	assert.match(report, /cache refresh\s+1 req\b/);
+	assert.match(report, /AskClaude\s+1 turn\b/);
+	assert.match(report, /stream difference\s+1 diff\b/);
 	assert.equal(s.misses.length, 1);
 	assert.equal(s.expectedMisses.length, 1);
 	assert.equal(s.lostTokens, 90);

@@ -1,19 +1,12 @@
-// Usage ledger: one JSON line per request Claude Code makes for the bridge — conversation
-// turns, compaction/title one-shots, cache-warm refreshes, AskClaude — so plan usage the
-// bridge causes is visible and wasted usage is caught where it happens.
-//
-// Two kinds of waste are checked on every request:
-//   - A cache miss inside the cache lifetime: the request re-wrote context the previous
-//     request had cached. Each one is recorded with the likeliest cause and whether it
-//     was expected (OMP rewrote the history) or not.
-//   - Unattributed usage: Claude Code's own per-query total is larger than the requests
-//     the bridge saw streamed, i.e. Claude Code spent tokens on calls the bridge can't see.
+// Usage ledger: streamed requests, SDK result aggregates, and unexplained
+// differences between reported and streamed main-loop usage.
+// Conversation requests are also checked for cache misses within the cache lifetime.
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync } from "fs";
 import { dirname } from "path";
 import { CACHE_SETTLE_MS, LARGE_CACHE_WRITE_TOKENS } from "./cache-settle.js";
 
-export type CallKind = "turn" | "one-shot" | "warm" | "askclaude" | "unattributed";
+export type CallKind = "turn" | "turn-summary" | "one-shot" | "warm" | "askclaude" | "unattributed";
 /** How the bridge prepared Claude Code's session for a turn; "in-query" is a request after a tool result. */
 export type SyncPath = "reuse" | "extend" | "rebuild" | "clean-start" | "in-query" | "continuation";
 
@@ -149,8 +142,9 @@ export function detectMiss(prev: PrevCall | undefined, cur: CallInfo, ttlSeconds
 export class QueryMeter {
 	private call: { startedAt: number; tokens: CallTokens } | undefined;
 	private calls = 0;
-	/** Everything the bridge saw streamed in this query. */
-	readonly observed: CallTokens = zeroTokens();
+	private turnCalls = 0;
+	/** What streamed for the SDK result's turn, not what streamed since query start. */
+	private observed: CallTokens = zeroTokens();
 
 	constructor(
 		private readonly onCall: (index: number, startedAt: number, tokens: CallTokens, aborted: boolean) => void,
@@ -178,26 +172,30 @@ export class QueryMeter {
 		if (this.call) this.finish(true);
 	}
 
-	/**
-	 * Tokens in Claude Code's per-query total (a result message's `usage`) beyond what was
-	 * streamed, or undefined when everything is accounted for.
-	 */
-	unattributed(resultUsage: unknown): CallTokens | undefined {
+	/** The SDK's result.usage is per turn and covers only the main agent loop. */
+	result(resultUsage: unknown): { kind: "turn-summary" | "unattributed"; tokens: CallTokens } | undefined {
+		if (this.call) this.finish(false);
+		const observed = this.observed;
+		const turnCalls = this.turnCalls;
+		this.observed = zeroTokens();
+		this.turnCalls = 0;
 		if (!resultUsage || typeof resultUsage !== "object") return undefined;
 		const total = tokensFromReport(resultUsage);
+		if (turnCalls === 0) return { kind: "turn-summary", tokens: total };
 		const extra: CallTokens = {
-			input: Math.max(0, total.input - this.observed.input),
-			cacheRead: Math.max(0, total.cacheRead - this.observed.cacheRead),
-			cacheWrite: Math.max(0, total.cacheWrite - this.observed.cacheWrite),
-			output: Math.max(0, total.output - this.observed.output),
+			input: Math.max(0, total.input - observed.input),
+			cacheRead: Math.max(0, total.cacheRead - observed.cacheRead),
+			cacheWrite: Math.max(0, total.cacheWrite - observed.cacheWrite),
+			output: Math.max(0, total.output - observed.output),
 		};
-		// A few tokens of slack: the last delta of an interrupted request can be dropped.
-		return promptTokens(extra) + extra.output > 64 ? extra : undefined;
+		// Small differences can come from missing final deltas.
+		return promptTokens(extra) + extra.output > 64 ? { kind: "unattributed", tokens: extra } : undefined;
 	}
 
 	private finish(aborted: boolean): void {
 		const call = this.call!;
 		this.call = undefined;
+		this.turnCalls++;
 		this.observed.input += call.tokens.input;
 		this.observed.cacheRead += call.tokens.cacheRead;
 		this.observed.cacheWrite += call.tokens.cacheWrite;
@@ -239,7 +237,7 @@ export function readLedger(path: string, sinceMs = 0): LedgerEntry[] {
 // --- Report ---
 
 export interface KindTotals extends CallTokens {
-	requests: number;
+	records: number;
 }
 
 export interface LedgerSummary {
@@ -256,8 +254,8 @@ export function summarizeLedger(entries: LedgerEntry[]): LedgerSummary {
 	const misses: LedgerEntry[] = [];
 	const expectedMisses: LedgerEntry[] = [];
 	for (const e of entries) {
-		const t = (byKind[e.kind] ??= { requests: 0, ...zeroTokens() });
-		t.requests++;
+		const t = (byKind[e.kind] ??= { records: 0, ...zeroTokens() });
+		t.records++;
 		t.input += e.input;
 		t.cacheRead += e.cacheRead;
 		t.cacheWrite += e.cacheWrite;
@@ -284,25 +282,27 @@ export function formatTokens(n: number): string {
 
 const KIND_LABELS: Record<CallKind, string> = {
 	turn: "conversation",
+	"turn-summary": "conversation total",
 	"one-shot": "compaction/titles",
 	warm: "cache refresh",
 	askclaude: "AskClaude",
-	unattributed: "UNSEEN by bridge",
+	unattributed: "stream difference",
 };
 
 export function formatReport(summary: LedgerSummary, hours: number, ledgerPath: string): string[] {
 	const lines = [`Claude bridge usage, last ${hours}h`];
 	const kinds = Object.keys(summary.byKind) as CallKind[];
-	if (!kinds.length) return [...lines, "  no requests recorded", `  ledger: ${ledgerPath}`];
+	if (!kinds.length) return [...lines, "  no usage recorded", `  ledger: ${ledgerPath}`];
 	for (const kind of kinds) {
 		const t = summary.byKind[kind]!;
-		lines.push(`  ${KIND_LABELS[kind].padEnd(18)} ${String(t.requests).padStart(5)} req  ` +
+		const unit = kind === "turn" || kind === "warm" ? "req" : kind === "unattributed" ? "diff" : "turn";
+		lines.push(`  ${KIND_LABELS[kind].padEnd(18)} ${String(t.records).padStart(5)} ${unit.padEnd(4)}  ` +
 			`read ${formatTokens(t.cacheRead).padStart(6)}  write ${formatTokens(t.cacheWrite).padStart(6)}  ` +
 			`in ${formatTokens(t.input).padStart(5)}  out ${formatTokens(t.output).padStart(6)}`);
 	}
 	if (summary.hitRate !== undefined) lines.push(`  conversation cache hit rate: ${(summary.hitRate * 100).toFixed(1)}%`);
 	if (summary.byKind.unattributed) {
-		lines.push("  WARNING: Claude Code reported usage the bridge never saw streamed (see 'UNSEEN' above).");
+		lines.push("  SDK main-loop totals differed from streamed usage; the difference is not a request count.");
 	}
 	if (summary.misses.length) {
 		lines.push(`  cache misses inside the cache lifetime: ${summary.misses.length}, ${formatTokens(summary.lostTokens)} tokens re-written`);

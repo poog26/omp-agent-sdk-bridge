@@ -137,12 +137,12 @@ Kept **out** of bridge turns by default, because OMP owns these:
 
 ### Watching for wasted usage
 
-Every request Claude Code makes for the bridge (conversation turns, compaction summaries and titles, cache refreshes, AskClaude) is written to a ledger, `~/.omp/agent/claude-bridge/usage-ledger.jsonl`, one JSON line each with its input, cache-read, cache-write and output tokens.
+The bridge writes token counts to `~/.omp/agent/claude-bridge/usage-ledger.jsonl`. Conversation and cache-refresh entries come from streamed requests. AskClaude, one-shots, and conversation turns supplied only as a result are recorded as SDK main-loop totals, not individual request counts.
 
 - **Cache misses.** Each conversation request is compared with the one before it in the same OMP session. If it lands inside the cache lifetime but writes again what the previous request had cached, it's logged as a miss with the likeliest cause: OMP's tool list changed, the system prompt changed (persona, skills, rules, project context), thinking settings changed, it was sent seconds after a large cache write that wasn't readable yet, the bridge rebuilt the session, or unexplained. Misses after `/compact` or `/tree`, and `/btw` follow-ups after the main conversation changed, are logged as expected. A miss of 20K tokens or more also raises a warning.
-- **Usage the bridge didn't see.** At the end of each query, Claude Code's own token total is checked against the requests the bridge saw streamed. Anything extra means Claude Code made calls outside the conversation; it's logged as `unattributed` and raises a warning.
+- **Stream differences.** The bridge compares each SDK turn's main-loop total with the requests it saw in that turn. A substantial difference is logged as `unattributed`, not as proof that another request ran. The SDK's main-loop total excludes subagent and auxiliary calls; the ledger is not a complete account of Claude's usage.
 - **Footer cache status** is no longer supplied by the bridge. A separate OMP extension can display `cache N%` from normalized conversation usage across every provider; the bridge keeps its miss warnings, ledger and `/claude-usage` report without owning the footer.
-- **`/claude-usage [hours]`** (default 24) shows a summary of the ledger: requests and tokens by kind, the hit rate, and the largest misses with their causes. `/claude-usage off` closes it.
+- **`/claude-usage [hours]`** (default 24) shows streamed request counts, SDK turn totals, differences, and the largest cache misses with their causes. `/claude-usage off` closes it.
 
 Compaction summaries, titles and recaps also report their usage to OMP now, so they count in OMP's stats like any other model's calls.
 
