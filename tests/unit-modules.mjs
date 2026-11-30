@@ -213,17 +213,6 @@ test("shortPath shortens Windows and POSIX paths", () => {
 	assert.equal(shortPath("D:\\x\\y\\z\\w.ts", "C:\\proj"), "z/w.ts");
 });
 
-// --- stable mirror ids ---
-
-import { mirrorIdFor } from "../src/session-id.ts";
-
-test("mirror ids are stable per OMP session, distinct across sessions, and UUID-shaped", () => {
-	const a = mirrorIdFor("01a19bba-ebc0-7660-9e71-2c90eadad93e");
-	assert.equal(a, mirrorIdFor("01a19bba-ebc0-7660-9e71-2c90eadad93e"));
-	assert.notEqual(a, mirrorIdFor("another-session"));
-	assert.match(a, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
-});
-
 // --- OMP persona as Claude Code output style ---
 
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";

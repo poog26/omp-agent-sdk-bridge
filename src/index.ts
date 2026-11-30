@@ -1,6 +1,6 @@
 import { StringEnum, Type, calculateCost, getModels, type AssistantMessage, type AssistantMessageEventStream, type Context, type Model, type SimpleStreamOptions, type Tool, type Usage } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
 import * as piAi from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
-import { type ExtensionAPI, type ExtensionUIContext } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { createModelManager } from "@oh-my-pi/pi-catalog";
 import { anthropicModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models";
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
@@ -11,6 +11,7 @@ import * as piTui from "@oh-my-pi/pi-tui";
 import { getAgentDir, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
 import { clearStreamingPartialJson, getStreamingPartialJson, kStreamingLastParseLen, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { createSession, deleteSession, repairToolPairing } from "cc-session-io";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { extendCleanSession as _extendCleanSession, sessionFileBytes, sessionPath, type ToolRound } from "./session-extend.js";
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
 import { dirname, join } from "path";
@@ -20,7 +21,6 @@ import { PROVIDER_ID, messageContentToText, convertPiMessages } from "./convert.
 import { buildVariantModels, buildModels, claudeCodeModelId, parseVariantId, type LongContextSettings, resolveModel as _resolveModel } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
-import { mirrorIdFor } from "./session-id.js";
 import { firstChangedMessage, isSideConversation, messageFingerprints } from "./side-conversation.js";
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
 import { QueryContext } from "./query-state.js";
@@ -138,10 +138,6 @@ function diagDump(label: string, data: Record<string, unknown>) {
 
 // --- Constants ---
 
-// Overlapping loads can share an OMP registry. Keep the active stream callback
-// across module instances so a re-registration still reaches in-flight tool calls.
-const ACTIVE_STREAM_SIMPLE_KEY = Symbol.for("claude-bridge:activeStreamSimple");
-const streamRegistration = globalThis as { [ACTIVE_STREAM_SIMPLE_KEY]?: typeof streamClaudeAgentSdk };
 
 const SDK_TO_PI_TOOL_NAME: Record<string, string> = {
 	read: "read", write: "write", edit: "edit", bash: "bash",
@@ -152,7 +148,6 @@ const SDK_TO_PI_TOOL_NAME: Record<string, string> = {
 let MODELS = buildModels(getModels("anthropic"));
 let providerSettings: NonNullable<Config["provider"]> = {};
 let longContextSettings: LongContextSettings = { plan: "pro", longContextExtraUsage: false, contextWindow: "auto" };
-const rateLimitTracker = newRateLimitTracker();
 
 function resolveModel(input: string) {
 	return _resolveModel(MODELS, input);
@@ -284,17 +279,39 @@ interface SessionState {
 	completed?: boolean;
 }
 
-// One Claude Code session mirror per OMP session (keyed by the stream options'
-// sessionId). A single global mirror let subagents, side requests and the main
-// conversation overwrite each other's session and prompt cache.
-const sessions = new Map<string, SessionState>();
 const DEFAULT_SESSION_KEY = "default";
-// What each side conversation's mirror was built from, one fingerprint per OMP
-// message (side-conversation.ts).
-const sideConversationMessages = new Map<string, string[]>();
+class BridgeSession {
+	sessions = new Map<string, SessionState>();
+	sideConversationMessages = new Map<string, string[]>();
+	pendingToolRecoveries = new Map<string, { toolIds: readonly string[]; error?: string }>();
+	warmRecipes = new Map<string, WarmRecipe>();
+	warmMessages = new WeakMap<object, Set<string>>();
+	lastCalls = new Map<string, PrevCall>();
+	rewrittenSessions = new Map<string, string>();
+	rolledBackSessions = new Map<string, number>();
+	activeQueryContexts = new Set<QueryContext>();
+	stopQueries = new Set<() => void>();
+	rateLimitTracker = newRateLimitTracker();
+	ctx?: ExtensionContext;
+	epoch = 0;
+	closed = false;
+}
+
+const bridgeScope = new AsyncLocalStorage<BridgeSession>();
+const detachedSession = new BridgeSession();
+// Shared provider registration is dispatch only. The request's payload callback
+// identifies its OMP runner even when the caller overrides the provider session ID.
+const CLAIM_SESSION = Symbol.for("omp-agent-sdk-bridge:claim-session");
+type SessionClaim = { [CLAIM_SESSION]: (owner: BridgeSession) => void };
+const byProviderState = new WeakMap<object, BridgeSession>();
+
+function bridgeSession(): BridgeSession {
+	return bridgeScope.getStore() ?? detachedSession;
+}
 
 interface SessionSlot { s: SessionState | null }
 function sessionSlot(key: string): SessionSlot {
+	const { sessions } = bridgeSession();
 	return {
 		get s() { return sessions.get(key) ?? null; },
 		set s(v: SessionState | null) { if (v) sessions.set(key, v); else sessions.delete(key); },
@@ -305,6 +322,7 @@ function sessionSlot(key: string): SessionSlot {
 function checkSideConversation(slot: SessionSlot, sessionKey: string, priorMessages: Context["messages"]): void {
 	const state = slot.s;
 	if (!state || state.needsRebuild) return;
+	const { sideConversationMessages, lastCalls, rewrittenSessions } = bridgeSession();
 	const known = sideConversationMessages.get(sessionKey);
 	const changed = known ? firstChangedMessage(known, priorMessages, state.cursor) : 0;
 	if (changed === undefined) return;
@@ -491,16 +509,12 @@ interface WarmRecipe {
 	options: Omit<NonNullable<Parameters<typeof query>[0]["options"]>, "env">;
 }
 
-const warmRecipes = new Map<string, WarmRecipe>();
 const WARM_PROMPT = "Prompt-cache refresh sent automatically by the OMP bridge. No reply is needed.";
 const MAX_WARM_RECIPES = 32;
-// A late replay must never fall through to a regular Claude turn after eviction.
-// The weak marker doesn't keep OMP's message or its contents alive.
-const warmMessages = new WeakMap<object, Set<string>>();
-let sessionEpoch = 0;
 
 function rememberWarmMessage(sessionKey: string, message: Context["messages"][number] | undefined): void {
 	if (!message) return;
+	const { warmMessages } = bridgeSession();
 	const keys = warmMessages.get(message);
 	if (keys) keys.add(sessionKey);
 	else warmMessages.set(message, new Set([sessionKey]));
@@ -509,12 +523,11 @@ function rememberWarmMessage(sessionKey: string, message: Context["messages"][nu
 function isWarmReplay(context: Context, options: SimpleStreamOptions | undefined, sessionKey: string): boolean {
 	if (options?.maxTokens !== 1) return false;
 	const message = context.messages[context.messages.length - 1];
-	return message !== undefined && warmMessages.get(message)?.has(sessionKey) === true;
+	return message !== undefined && bridgeSession().warmMessages.get(message)?.has(sessionKey) === true;
 }
 
-function cacheWarmStream(model: Model<any>, context: Context, sessionKey: string, options?: SimpleStreamOptions): AssistantMessageEventStream {
-	const stream = newAssistantMessageEventStream();
-	const recipe = warmRecipes.get(sessionKey);
+function cacheWarmStream(model: Model<any>, context: Context, sessionKey: string, options: SimpleStreamOptions | undefined, stream: AssistantMessageEventStream): AssistantMessageEventStream {
+	const recipe = bridgeSession().warmRecipes.get(sessionKey);
 	void runCacheWarm(model, sessionKey, recipe?.lastMessage === context.messages[context.messages.length - 1] ? recipe : undefined, options, stream);
 	return stream;
 }
@@ -526,7 +539,8 @@ async function runCacheWarm(
 	options: SimpleStreamOptions | undefined,
 	stream: AssistantMessageEventStream,
 ): Promise<void> {
-	const epoch = sessionEpoch;
+	const owner = bridgeSession();
+	const epoch = owner.epoch;
 	const state = sessionSlot(sessionKey).s;
 	const output = newAssistantOutput(model, "", "stop");
 	let sdkQuery: ReturnType<typeof query> | undefined;
@@ -534,6 +548,7 @@ async function runCacheWarm(
 	let startedAt: number | undefined;
 	let completed = false;
 	const onAbort = () => { try { sdkQuery?.close(); } catch {} };
+	owner.stopQueries.add(onAbort);
 	try {
 		if (!recipe || !state?.completed || state.needsRebuild) throw new Error("claude-bridge: nothing to keep warm");
 		const { extraArgs = {}, ...base } = recipe.options;
@@ -600,22 +615,17 @@ async function runCacheWarm(
 		output.errorMessage = aborted ? "Operation aborted" : explainRateLimitFailure(errorMessage(e), limit);
 		stream.push({ type: "error", reason: aborted ? "aborted" : "error", error: output });
 	} finally {
+		owner.stopQueries.delete(onAbort);
 		options?.signal?.removeEventListener("abort", onAbort);
 		try { sdkQuery?.close(); } catch {}
 		if (startedAt !== undefined) {
 			recordCall({ ts: startedAt, kind: "warm", model: model.id, session: sessionKey.slice(-8),
 				input: output.usage.input, output: output.usage.output, cacheRead: output.usage.cacheRead, cacheWrite: output.usage.cacheWrite,
-				...(output.stopReason === "stop" ? {} : { aborted: true }) }, epoch === sessionEpoch ? sessionKey : undefined);
+				...(output.stopReason === "stop" ? {} : { aborted: true }) }, epoch === owner.epoch ? sessionKey : undefined);
 		}
 		markStreamComplete(stream);
 		stream.end();
 	}
-}
-
-function oneShotStream(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
-	const stream = newAssistantMessageEventStream();
-	void runOneShot(model, context, options, stream);
-	return stream;
 }
 
 async function runOneShot(
@@ -632,6 +642,8 @@ async function runOneShot(
 		void sdkQuery?.interrupt().catch(() => {});
 		try { sdkQuery?.close(); } catch {}
 	};
+	const owner = bridgeSession();
+	owner.stopQueries.add(onAbort);
 
 	try {
 		const promptText = oneShotPrompt(context.messages);
@@ -733,6 +745,7 @@ async function runOneShot(
 		stream.push({ type: "error", reason: "error", error: newAssistantOutput(model, "", "error", msg) });
 		stream.end();
 	} finally {
+		owner.stopQueries.delete(onAbort);
 		options?.signal?.removeEventListener("abort", onAbort);
 		try { sdkQuery?.close(); } catch {}
 	}
@@ -744,8 +757,9 @@ function reportRateLimit(info: SDKRateLimitInfo | undefined): SDKRateLimitInfo |
 	debug(`rate_limit_event: status=${info.status} window=${info.rateLimitType ?? "-"} resetsAt=${info.resetsAt ?? "-"} utilization=${info.utilization ?? "-"} overage=${isExtraUsage(info)}`);
 	const seenAt = Date.now();
 	updateUsageState(USAGE_STATE_PATH, (state) => recordRateLimit(state, info, seenAt));
-	const notice = rateLimitNotice(info, rateLimitTracker, activeProvider?.());
-	if (notice) piUI?.notify(notice.message, notice.level);
+	const { ctx, rateLimitTracker } = bridgeSession();
+	const notice = rateLimitNotice(info, rateLimitTracker, ctx?.model?.provider);
+	if (notice) ctx?.ui?.notify(notice.message, notice.level);
 	if (info.status === "rejected" || info.errorCode === "credits_required" || (isExtraUsage(info) && !providerSettings.allowExtraUsage)) return info;
 	return undefined;
 }
@@ -757,14 +771,6 @@ function reportRateLimit(info: SDKRateLimitInfo | undefined): SDKRateLimitInfo |
 // miss inside the cache lifetime is caught with its likeliest cause.
 
 const LEDGER_PATH = join(getAgentDir(), "claude-bridge", "usage-ledger.jsonl");
-// The last request per OMP session, for spotting cache misses.
-const lastCalls = new Map<string, PrevCall>();
-// Sessions whose history changed under them since their last request, with the cause
-// (compaction, /tree, a side conversation's main conversation moving on).
-const rewrittenSessions = new Map<string, string>();
-// Sessions rolled back to a clean point after an aborted or failed query, with the
-// number of OMP messages converted after it.
-const rolledBackSessions = new Map<string, number>();
 // Misses this large are worth interrupting for; smaller ones only go to the ledger.
 const MISS_NOTIFY_TOKENS = 20_000;
 
@@ -780,6 +786,7 @@ function callFingerprint(system: unknown, tools: Tool[], thinking: unknown): Fin
 
 /** Ledger an observation; conversation requests also get cache-miss diagnostics. */
 function recordCall(entry: LedgerEntry, sessionKey?: string, fingerprint?: Fingerprint): void {
+	const { ctx, lastCalls, rewrittenSessions, rolledBackSessions } = bridgeSession();
 	if (sessionKey !== undefined) {
 		const prev = lastCalls.get(sessionKey);
 		// "default" leaves the lifetime to Claude Code, which uses 1h on a plan.
@@ -809,7 +816,7 @@ function recordCall(entry: LedgerEntry, sessionKey?: string, fingerprint?: Finge
 	if (entry.miss && !entry.miss.expected) {
 		debug(`cache miss: ${entry.kind} ${entry.model} lost=${entry.miss.lost} sync=${entry.sync ?? "-"} cause=${entry.miss.cause}`);
 		if (entry.miss.lost >= MISS_NOTIFY_TOKENS) {
-			piUI?.notify(`Claude bridge: cache miss, ${formatTokens(entry.miss.lost)} tokens written again (${entry.miss.cause}). /claude-usage for details.`, "warning");
+			ctx?.ui?.notify(`Claude bridge: cache miss, ${formatTokens(entry.miss.lost)} tokens written again (${entry.miss.cause}). /claude-usage for details.`, "warning");
 		}
 	}
 	if (entry.kind === "unattributed") {
@@ -822,8 +829,6 @@ interface SyncResult {
 	/** How the session was prepared, for the ledger. */
 	path: SyncPath;
 	preserveSharedSession?: boolean;
-	/** Clean start: the stable id Claude Code should give the new session. */
-	freshSessionId?: string;
 }
 
 /**
@@ -843,7 +848,7 @@ function verifyWrittenSession(
 	const warnings = _verifyWrittenSession(jsonlPath, expectedSessionId, expectedRecordCount);
 	for (const msg of warnings) {
 		debug(`WARNING session verify: ${msg}`);
-		piUI?.notify(
+		bridgeSession().ctx?.ui?.notify(
 			`Session file issue: ${msg}\n` +
 			`cwd=${cwd} realpath=${safeRealpath(cwd)} CLAUDE_CONFIG_DIR=${process.env.CLAUDE_CONFIG_DIR ?? "(unset)"}\n` +
 			`Please report it at ${ISSUES_URL}` +
@@ -966,11 +971,9 @@ function syncSharedSession(
 
 	// REBUILD path
 	// A closing SDK process may still append to the old mirror.
-	const stableId = replaceActiveQuery || key === DEFAULT_SESSION_KEY ? undefined : mirrorIdFor(key);
 	if (priorMessages.length === 0) {
 		debug(`Case 1: clean start, ${messages.length} total messages`);
-		debug(`syncResult: path=clean-start${stableId ? ` stableId=${stableId.slice(0, 8)}` : ""}`);
-		return { sessionId: null, path: "clean-start", freshSessionId: slot.s?.forceRotate ? undefined : slot.s?.sessionId ?? stableId };
+		return { sessionId: null, path: "clean-start" };
 	}
 	const previousSessionId = slot.s?.sessionId;
 	const previousCursor = slot.s?.cursor ?? 0;
@@ -979,9 +982,8 @@ function syncSharedSession(
 	// and for any tools that key off them. Skipped only when there's a
 	// concurrent writer we shouldn't race — see forceRotate docs above.
 	const preserveId = previousSessionId !== undefined && !slot.s?.forceRotate && !replaceActiveQuery;
-	// No mirror yet in this process (e.g. OMP restarted): reuse the OMP session's
-	// stable id, overwriting its old mirror rather than adding another file.
-	const targetId = preserveId ? previousSessionId : slot.s?.forceRotate ? undefined : stableId;
+	// A cold owner never adopts an ID another process might still be writing.
+	const targetId = preserveId ? previousSessionId : undefined;
 	if (targetId) {
 		// Wipe prior jsonl + companion dir (no-op if nothing to wipe).
 		deleteSession(targetId, cwd, process.env.CLAUDE_CONFIG_DIR);
@@ -1026,6 +1028,7 @@ function extendCleanSession(
 		verifyWrittenSession(sessionPath(result.sessionId, cwd), result.sessionId, result.totalRecords, cwd);
 		slot.s = { sessionId: result.sessionId, cursor: priorMessages.length, cwd, cleanBytes: result.cleanBytes, cleanCursor: priorMessages.length };
 		if (result.sessionId !== state.sessionId) removeMirror(state.sessionId, cwd);
+		const { lastCalls, rolledBackSessions } = bridgeSession();
 		if (lastCalls.has(sessionKey) && (!state.completed || state.needsRebuild)) rolledBackSessions.set(sessionKey, result.convertedMessages);
 		debug(`syncResult: path=extend sessionId=${result.sessionId.slice(0, 8)} kept=${result.keptRecords} records, converted ${result.convertedMessages} msgs${result.sessionId !== state.sessionId ? ` (rotated from ${state.sessionId.slice(0, 8)})` : ""}`);
 		return { sessionId: result.sessionId, path: "extend" };
@@ -1037,6 +1040,7 @@ function extendCleanSession(
 
 /** Delete a bridge-owned mirror after its SDK consumer has settled. */
 function removeMirror(sessionId: string, cwd: string): void {
+	const { sessions } = bridgeSession();
 	const configDir = process.env.CLAUDE_CONFIG_DIR;
 	try {
 		deleteSession(sessionId, cwd, configDir);
@@ -1068,14 +1072,14 @@ function recordToolRound(slot: SessionSlot, queryCtx: QueryContext, messages: Co
 // @internal
 export const __test = {
 	resetSharedSession(key: string = DEFAULT_SESSION_KEY) {
-		sessions.delete(key);
-		sideConversationMessages.delete(key);
+		detachedSession.sessions.delete(key);
+		detachedSession.sideConversationMessages.delete(key);
 	},
 	setSharedSession(state: SessionState | null, key: string = DEFAULT_SESSION_KEY) {
 		sessionSlot(key).s = state;
 	},
 	getSharedSession(key: string = DEFAULT_SESSION_KEY) {
-		return sessions.get(key) ?? null;
+		return detachedSession.sessions.get(key) ?? null;
 	},
 	syncSharedSession,
 	processStreamEvent,
@@ -1129,12 +1133,8 @@ function mapToolArgs(
 // QueryContext lives in query-state.js so tests can import it without
 // activating the extension.
 
-// Global (not query state):
-let piUI: ExtensionUIContext | null = null;
-let activeProvider: (() => string | undefined) | null = null;
-const activeQueryContexts = new Set<QueryContext>();
-
 function contextForToolResults(results: McpResult[]): QueryContext | undefined {
+	const { activeQueryContexts } = bridgeSession();
 	for (const result of results) {
 		const id = result.toolCallId;
 		if (!id) continue;
@@ -1691,18 +1691,50 @@ async function deliverToolResults(c: QueryContext, results: McpResult[], steer: 
 	}
 	if (c.pendingToolCalls.size > 0) {
 		debug(`WARNING: ${c.pendingToolCalls.size} MCP handlers still waiting after delivering ${results.length} results`);
-		piUI?.notify(`Claude bridge: ${c.pendingToolCalls.size} tool handler(s) still waiting — provider may be stuck`, "warning");
+		bridgeSession().ctx?.ui?.notify(`Claude bridge: ${c.pendingToolCalls.size} tool handler(s) still waiting — provider may be stuck`, "warning");
 	}
 }
 
 /** Provider entry point. Pi calls this for each new prompt and each tool result.
  *  Two cases: tool result delivery (active query) or fresh query. */
 function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
+	const stream = newAssistantMessageEventStream();
+	const providerState = options?.providerSessionState;
+	let owner = providerState && byProviderState.get(providerState);
+	const fail = (error: unknown) => {
+		const reason = options?.signal?.aborted || owner?.closed ? "aborted" : "error";
+		stream.push({ type: "error", reason, error: newAssistantOutput(model, "", reason, reason === "aborted" ? "Operation aborted" : errorMessage(error)) });
+		markStreamComplete(stream);
+		stream.end();
+	};
+	const run = () => {
+		options?.signal?.throwIfAborted();
+		if (owner?.closed) throw new Error("Session ended");
+		bridgeScope.run(owner ?? detachedSession, () => streamOwnedTurn(model, context, options, stream));
+	};
+	if (options?.onPayload && !owner && !options.signal?.aborted) {
+		const claim: SessionClaim = { [CLAIM_SESSION]: (binding) => { owner = binding; } };
+		void Promise.resolve().then(() => options.onPayload!(claim, model, options.signal)).then(() => {
+			if (providerState && owner) byProviderState.set(providerState, owner);
+			run();
+		}).catch(fail);
+	} else {
+		try { run(); } catch (error) { fail(error); }
+	}
+	return stream;
+}
+
+function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStreamOptions | undefined, stream: AssistantMessageEventStream): AssistantMessageEventStream {
+	const owner = bridgeSession();
+	const { ctx, activeQueryContexts, pendingToolRecoveries, sideConversationMessages, warmRecipes } = owner;
 	const sessionKey = (options as { sessionId?: string } | undefined)?.sessionId ?? DEFAULT_SESSION_KEY;
 	// OMP's cache warmer re-sending the last request: refresh the cache, not a turn.
-	if (isWarmReplay(context, options, sessionKey)) return cacheWarmStream(model, context, sessionKey, options);
+	if (isWarmReplay(context, options, sessionKey)) return cacheWarmStream(model, context, sessionKey, options, stream);
 	// Compaction, titles, recaps and other side calls never touch a session mirror.
-	if (isOneShotCall(context)) return oneShotStream(model, context, options);
+	if (isOneShotCall(context)) {
+		void runOneShot(model, context, options, stream);
+		return stream;
+	}
 
 	const slot = sessionSlot(sessionKey);
 	// Side requests (OMP sets parentSessionId) get their own short-lived mirror,
@@ -1712,7 +1744,9 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	const sideRequest = !!parentSessionId && sessionKey.startsWith(`${parentSessionId}:side:`);
 	const sideConversation = sideRequest && isSideConversation(sessionKey);
 	const ephemeral = sideRequest && !sideConversation;
-	const stream = newAssistantMessageEventStream();
+	const persistent = ctx?.sessionManager
+		? Boolean(ctx.sessionManager.getSessionFile())
+		: owner === detachedSession && !options?.providerSessionState && !options?.onPayload;
 
 	// OMP 18 starts some runs with a "developer" message (auto-continue); it is a prompt like a user message.
 	const lastRole = context.messages[context.messages.length - 1]?.role;
@@ -1773,7 +1807,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			stream.push({ type: "error", reason: "error", error: newAssistantOutput(model, "", "error", error) });
 			markStreamComplete(stream);
 			stream.end();
-			if (!isPlanLimitMessage(error)) piUI?.notify(error.split("\n")[0], "error");
+			if (!isPlanLimitMessage(error)) ctx?.ui?.notify(error.split("\n")[0], "error");
 		});
 		return stream;
 	}
@@ -1801,19 +1835,26 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 
 	const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context, askClaudeToolName);
 	const cwd = (options as { cwd?: string } | undefined)?.cwd ?? process.cwd();
-	if (sideConversation) checkSideConversation(slot, sessionKey, context.messages.slice(0, -1));
+	if (persistent && sideConversation) checkSideConversation(slot, sessionKey, context.messages.slice(0, -1));
 	let syncResult: SyncResult;
 	let env: NodeJS.ProcessEnv;
 	try {
 		env = childEnv();
-		syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModelFor(model), sessionKey, replacement !== undefined);
+		if (persistent) {
+			syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModelFor(model), sessionKey, replacement !== undefined);
+		} else {
+			if (context.messages.length !== 1 || lastMsgRole !== "user") {
+				throw new Error("claude-bridge: this continuation needs a transcript, but OMP session persistence is off or unavailable.");
+			}
+			syncResult = { sessionId: null, path: "clean-start" };
+		}
 	} catch (error) {
 		failTurn(queryCtx, sessionKey, errorMessage(error));
 		return stream;
 	}
-	if (sideConversation) sideConversationMessages.set(sessionKey, messageFingerprints(context.messages));
+	if (persistent && sideConversation) sideConversationMessages.set(sessionKey, messageFingerprints(context.messages));
 	const { sessionId: resumeSessionId } = syncResult;
-	const freshSessionId = resumeSessionId ? undefined : syncResult.freshSessionId ?? randomUUID();
+	const freshSessionId = !persistent || resumeSessionId ? undefined : randomUUID();
 	const promptBlocks = extractUserPromptBlocks(context.messages);
 	let promptText = extractUserPrompt(context.messages) ?? ((replacement || failedRound) && lastMsgRole !== "user" ? "[continue]" : "");
 
@@ -1887,18 +1928,17 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		...(mcpServers ? { mcpServers } : {}),
 		...(resumeSessionId ? { resume: resumeSessionId } : {}),
 		...(freshSessionId ? { sessionId: freshSessionId } : {}),
+		...(!persistent ? { persistSession: false } : {}),
 		...(claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {}),
 		...makeCliDebugOptions("provider"),
 	};
-	// A clean start under the stable id replaces whatever an earlier OMP process left there.
 	if (freshSessionId && !syncResult.preserveSharedSession) {
 		const previous = slot.s;
-		if (freshSessionId === syncResult.freshSessionId) deleteSession(freshSessionId, cwd, process.env.CLAUDE_CONFIG_DIR);
 		slot.s = { sessionId: freshSessionId, cursor: 0, cwd };
 		if (!replacement && previous && previous.sessionId !== freshSessionId) removeMirror(previous.sessionId, previous.cwd);
 	}
 	// What a cache-warm refresh of this conversation must send to match its prefix.
-	if (!sideRequest && !syncResult.preserveSharedSession) {
+	if (persistent && !sideRequest && !syncResult.preserveSharedSession) {
 		const { resume: _r, sessionId: _s, mcpServers: _m, stderr: _stderr, debug: _debug, debugFile: _file, env: _env, ...warmOptions } = queryOptions;
 		const lastMessage = context.messages[context.messages.length - 1];
 		warmRecipes.delete(sessionKey);
@@ -1906,7 +1946,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		if (warmRecipes.size > MAX_WARM_RECIPES) warmRecipes.delete(warmRecipes.keys().next().value!);
 		rememberWarmMessage(sessionKey, lastMessage);
 	}
-	const epoch = sessionEpoch;
+	const epoch = owner.epoch;
 	// Each request Claude Code makes for this turn goes to the usage ledger.
 	const fingerprint = callFingerprint(
 		[systemPromptAppend, personaStyle ? promptParts.personality : undefined],
@@ -1918,7 +1958,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		queryCtx.heldMs = 0;
 		recordCall(
 			{ ts: startedAt, kind: "turn", model: model.id, session: sessionKey.slice(-8), sync: index === 0 ? sync : "in-query", ...tokens, ...(aborted ? { aborted } : {}), ...(heldMs ? { heldMs } : {}) },
-			epoch === sessionEpoch && !ephemeral ? sessionKey : undefined,
+			epoch === owner.epoch && !ephemeral ? sessionKey : undefined,
 			fingerprint,
 		);
 	}, (startedAt, tokens) => {
@@ -1935,7 +1975,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	// 3. Start SDK query and claim it for this context
 	let wasAborted = false;
 	let retired = false;
-	let mirrorId = resumeSessionId ?? freshSessionId!;
+	let mirrorId = resumeSessionId ?? freshSessionId;
 	queryCtx.mirrorSessionId = mirrorId;
 	const accountObservationsSince = Date.now();
 	const { sdkQuery, ready } = startQuery({ prompt: promptStream.stream, options: queryOptions });
@@ -1963,6 +2003,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	const teardown = () => {
 		if (tornDown) return;
 		tornDown = true;
+		owner.stopQueries.delete(onAbort);
 		activeQueryContexts.delete(queryCtx);
 		options?.signal?.removeEventListener("abort", onAbort);
 		turnMeter.close();
@@ -1977,7 +2018,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		queryCtx.retire = undefined;
 		queryCtx.promptStream = null;
 		queryCtx.pendingSteerUuids.clear();
-		if (!retired && (ephemeral || syncResult.preserveSharedSession)) {
+		if (persistent && mirrorId && !retired && (ephemeral || syncResult.preserveSharedSession)) {
 			if (slot.s?.sessionId === mirrorId && ephemeral) slot.s = null;
 			removeMirror(mirrorId, cwd);
 		}
@@ -1998,6 +2039,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		abortCtx.pendingResults.clear();
 		requestAbort();
 	};
+	owner.stopQueries.add(onAbort);
 	if (options?.signal) {
 		if (options.signal.aborted) onAbort();
 		else options.signal.addEventListener("abort", onAbort, { once: true });
@@ -2013,15 +2055,15 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 
 	// Background consumer — runs until query ends
 	(ready ?? Promise.resolve()).then(() =>
-		consumeQuery(sdkQuery, customToolNameToPi, model, () => retired || wasAborted || epoch !== sessionEpoch, queryCtx, stopForExtraUsage, turnMeter))
+		consumeQuery(sdkQuery, customToolNameToPi, model, () => retired || wasAborted || epoch !== owner.epoch, queryCtx, stopForExtraUsage, turnMeter))
 		.then(async ({ capturedSessionId }) => {
 			mirrorId = capturedSessionId ?? mirrorId;
 			if (retired) return;
 			debug(`provider: consumeQuery completed, stopReason=${queryCtx.turnOutput?.stopReason}, aborted=${wasAborted}`);
 
 			// --- Abort detection in normal completion path ---
-			if (wasAborted || options?.signal?.aborted || epoch !== sessionEpoch) {
-				if (epoch === sessionEpoch && slot.s?.sessionId === queryCtx.mirrorSessionId) {
+			if (wasAborted || options?.signal?.aborted || epoch !== owner.epoch) {
+				if (epoch === owner.epoch && slot.s?.sessionId === queryCtx.mirrorSessionId) {
 					slot.s = { ...slot.s, needsRebuild: true, forceRotate: true, completed: false };
 				}
 				queryCtx.deferredUserMessages = [];
@@ -2062,7 +2104,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			}
 
 			// --- Capture session ID ---
-			if (!syncResult.preserveSharedSession && !ephemeral) {
+			if (persistent && mirrorId && !syncResult.preserveSharedSession && !ephemeral) {
 				const sessionId = mirrorId;
 				const cursor = Math.max(context.messages.length, queryCtx.latestCursor, slot.s?.cursor ?? 0);
 				debug(`provider: query done, sessionId=${sessionId}, cursor=${cursor}`);
@@ -2096,7 +2138,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 						await continuationReady;
 						const { capturedSessionId: contSid } = await consumeQuery(contQuery, customToolNameToPi, model, () => retired || wasAborted, queryCtx, () => { try { contQuery.close(); } catch {} }, contMeter);
 						if (retired) return;
-						if (wasAborted || epoch !== sessionEpoch) throw new Error("Operation aborted");
+						if (wasAborted || epoch !== owner.epoch) throw new Error("Operation aborted");
 						if (queryCtx.extraUsageBlocked || queryCtx.resultError || queryCtx.terminalToolTurn) {
 							throw new Error(queryCtx.resultError ?? (queryCtx.extraUsageBlocked ? EXTRA_USAGE_STOP_MESSAGE : INCOMPLETE_STREAM));
 						}
@@ -2118,7 +2160,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		.catch((error) => {
 			if (retired) return;
 			debug(`provider: query error, model=${cliModel}, aborted=${Boolean(options?.signal?.aborted)}`);
-			const sessionEnded = epoch !== sessionEpoch;
+			const sessionEnded = epoch !== owner.epoch;
 			const aborted = sessionEnded || wasAborted || Boolean(options?.signal?.aborted);
 			if (!sessionEnded && slot.s?.sessionId === queryCtx.mirrorSessionId && !syncResult.preserveSharedSession) {
 				slot.s = { ...slot.s, needsRebuild: true, forceRotate: true, completed: false };
@@ -2144,15 +2186,11 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		})
 		.finally(() => {
 			teardown();
-			if (retired) removeMirror(mirrorId, cwd);
+			if (persistent && retired && mirrorId) removeMirror(mirrorId, cwd);
 		});
 
 	return stream;
 }
-
-// A tool boundary can outlive the SDK query. Park its failure until OMP can
-// receive it, then recognize a retry of the same round without rerunning tools.
-const pendingToolRecoveries = new Map<string, { toolIds: readonly string[]; error?: string }>();
 
 function failTurn(queryCtx: QueryContext, sessionKey: string, msg: string): void {
 	const planLimit = isPlanLimitMessage(msg);
@@ -2172,7 +2210,7 @@ function failTurn(queryCtx: QueryContext, sessionKey: string, msg: string): void
 	}
 	const stream = queryCtx.currentPiStream;
 	const toolIds = stream ? queryCtx.deliveredToolIds : queryCtx.turnToolCallIds;
-	if (toolIds?.length) pendingToolRecoveries.set(sessionKey, { toolIds, error: stream ? undefined : msg });
+	if (toolIds?.length) bridgeSession().pendingToolRecoveries.set(sessionKey, { toolIds, error: stream ? undefined : msg });
 	if (!stream) return;
 	if (!queryCtx.turnStarted) ensureTurnStarted(queryCtx);
 	stream.push({ type: "error", reason: "error", error: queryCtx.turnOutput! });
@@ -2180,7 +2218,7 @@ function failTurn(queryCtx: QueryContext, sessionKey: string, msg: string): void
 	stream.end();
 	queryCtx.currentPiStream = null;
 	// OMP already receives the plan-limit error on the stream for display and retry.
-	if (!planLimit) piUI?.notify(msg.split("\n")[0], "error");
+	if (!planLimit) bridgeSession().ctx?.ui?.notify(msg.split("\n")[0], "error");
 }
 
 const INCOMPLETE_STREAM = "Claude Code ended the stream before returning a terminal result";
@@ -2202,9 +2240,12 @@ async function promptAndWait(
 		isolated?: boolean;
 		context?: Context["messages"];
 		sessionId?: string;
+		persistent?: boolean;
 	},
 ): Promise<string> {
-	if (signal?.aborted) throw new Error("AskClaude cancelled");
+	const owner = bridgeSession();
+	const epoch = owner.epoch;
+	if (signal?.aborted || owner.closed) throw new Error("AskClaude cancelled");
 	const cwd = options.cwd;
 	const requestedModel = options.model ?? "opus";
 	const model = resolveModel(requestedModel);
@@ -2216,6 +2257,7 @@ async function promptAndWait(
 	// a provider mirror would be stale), then forked so the run doesn't alter it.
 	let resumeSessionId: string | null = null;
 	if (!options.isolated && options.context?.length) {
+		if (!options.persistent) throw new Error("AskClaude shared history requires a persistent OMP session. Use isolated delegation instead.");
 		if (!options.sessionId) throw new Error("AskClaude shared context requires an OMP session identity");
 		const contextWithPrompt = [...options.context, { role: "user" as const, content: prompt, timestamp: Date.now() }];
 		const sessionKey = `askclaude:${options.sessionId}`;
@@ -2279,6 +2321,7 @@ async function promptAndWait(
 	let forkedSessionId: string | undefined;
 
 	try {
+		bridgeSession().stopQueries.add(close);
 		signal?.addEventListener("abort", close, { once: true });
 		if (signal?.aborted) throw new Error("AskClaude cancelled");
 		await ready;
@@ -2334,19 +2377,20 @@ async function promptAndWait(
 		}
 
 		debug(`askClaude: done resultSubtype=${resultSubtype ?? "none"} sdkMessages=${sdkMessageCount} textDeltas=${textDeltaCount} responseLen=${responseText.length} toolCalls=${toolCalls.size}`);
-		if (signal?.aborted) throw new Error("AskClaude cancelled");
+		if (signal?.aborted || epoch !== owner.epoch) throw new Error("AskClaude cancelled");
 		if (failure) throw new Error(failure);
 		if (resultSubtype !== "success") throw new Error(INCOMPLETE_STREAM);
 		return responseText;
 	} catch (error) {
-		if (signal?.aborted) throw new Error("AskClaude cancelled");
+		if (signal?.aborted || epoch !== owner.epoch) throw new Error("AskClaude cancelled");
 		throw new Error(explainRateLimitFailure(errorMessage(error), limit));
 	} finally {
+		bridgeSession().stopQueries.delete(close);
 		signal?.removeEventListener("abort", close);
 		close();
 		// The fork is a throwaway copy of the mirror; don't leave it on disk.
 		if (resumeSessionId && forkedSessionId && forkedSessionId !== resumeSessionId) {
-			deleteSession(forkedSessionId, cwd, process.env.CLAUDE_CONFIG_DIR);
+			removeMirror(forkedSessionId, cwd);
 		}
 	}
 }
@@ -2399,30 +2443,24 @@ export default async function (pi: ExtensionAPI) {
 	const registeredModels = buildVariantModels(MODELS, longContextSettings)
 		.map((m) => cacheSeconds ? { ...m, promptCache: { short: cacheSeconds, long: cacheSeconds } } : m);
 
-	// Main and shared AskClaude mirrors are retained on disk. Side
-	// conversation mirrors are temporary, but stay alive between follow-ups.
-	const clearSessions = (event: string) => {
-		sessionEpoch++;
-		debug(`${event}: clearing ${sessions.size} session mirror(s)`);
-		for (const [key, state] of sessions) {
-			if (!isSideConversation(key)) continue;
-			removeMirror(state.sessionId, state.cwd);
+	const owner = new BridgeSession();
+	const clearSessions = (event: string) => bridgeScope.run(owner, () => {
+		owner.epoch++;
+		for (const stop of owner.stopQueries) stop();
+		owner.stopQueries.clear();
+		owner.activeQueryContexts.clear();
+		debug(`${event}: clearing ${owner.sessions.size} session mirror(s)`);
+		for (const [key, state] of owner.sessions) {
+			if (isSideConversation(key)) removeMirror(state.sessionId, state.cwd);
 		}
-		sessions.clear();
-		sideConversationMessages.clear();
-		pendingToolRecoveries.clear();
-		warmRecipes.clear();
-		lastCalls.clear();
-		rewrittenSessions.clear();
-		rolledBackSessions.clear();
-
-		// Clear the global streamSimple if this instance registered it, so /reload
-		// can register fresh instead of wrapping stale state.
-		if (streamRegistration[ACTIVE_STREAM_SIMPLE_KEY] === streamClaudeAgentSdk) {
-			debug(`${event}: clearing ACTIVE_STREAM_SIMPLE_KEY`);
-			streamRegistration[ACTIVE_STREAM_SIMPLE_KEY] = undefined;
-		}
-	};
+		owner.sessions.clear();
+		owner.sideConversationMessages.clear();
+		owner.pendingToolRecoveries.clear();
+		owner.warmRecipes.clear();
+		owner.lastCalls.clear();
+		owner.rewrittenSessions.clear();
+		owner.rolledBackSessions.clear();
+	});
 	let authNoticeShown = false;
 	const askPrivacy = new WeakMap<object, ompSettings.Settings>();
 	// Older OMP releases may not export this policy module; only delegation fails closed.
@@ -2432,10 +2470,8 @@ export default async function (pi: ExtensionAPI) {
 		// Resolve here, not from the tool: another session can share its cwd.
 		const settings = ompSettings.findScopedSettings?.();
 		if (settings && ctx.sessionManager) askPrivacy.set(ctx.sessionManager, settings);
-		piUI = ctx.ui;
-		// ExtensionContext.model is a live getter, not the model captured at startup.
-		activeProvider = () => ctx.model?.provider;
-		clearSessions("session_start");
+		owner.ctx = ctx;
+		owner.closed = false;
 		// Default billing leaves Claude Code's auth untouched; say so when the environment
 		// would route it somewhere other than the user's Claude login.
 		const billing = providerSettings.billing ?? "inherit";
@@ -2445,18 +2481,18 @@ export default async function (pi: ExtensionAPI) {
 			ctx.ui?.notify?.(notice, "warning");
 		}
 	});
+	pi.on("before_provider_request", (event, ctx) => {
+		const claim = (event.payload as SessionClaim | undefined)?.[CLAIM_SESSION];
+		if (typeof claim !== "function") return;
+		owner.ctx = ctx;
+		claim(owner);
+	});
 	pi.on("session_switch", (event) => clearSessions(`session_switch:${event.reason}`));
 	pi.on("session_branch", () => clearSessions("session_branch"));
 	pi.on("session_shutdown", () => {
-		activeProvider = null;
-		// A query parked on a tool call would otherwise keep its Claude Code process
-		// (and OMP's event loop) alive after OMP exits.
-		for (const queryCtx of activeQueryContexts) {
-			for (const pending of queryCtx.pendingToolCalls.values()) pending.resolve({ content: [{ type: "text", text: "Session ended" }] });
-			try { (queryCtx.activeQuery as { close?: () => void } | null)?.close?.(); } catch { /* ignore */ }
-		}
-		activeQueryContexts.clear();
+		owner.closed = true;
 		clearSessions("session_shutdown");
+		owner.ctx = undefined;
 	});
 
 	// /compact and session-tree navigation rewrite OMP's history under the bridge;
@@ -2464,6 +2500,7 @@ export default async function (pi: ExtensionAPI) {
 	// (Compaction itself needs no takeover: OMP's summary call is tool-less and runs
 	// through the isolated one-shot path.)
 	const markRebuild = (event: string) => {
+		const { sessions, lastCalls, rewrittenSessions } = owner;
 		for (const [key, state] of sessions) {
 			debug(`${event}: marking needsRebuild on ${key} (${state.sessionId.slice(0, 8)})`);
 			sessions.set(key, { ...state, needsRebuild: true, cleanBytes: undefined, cleanCursor: undefined, completed: false });
@@ -2505,13 +2542,12 @@ export default async function (pi: ExtensionAPI) {
 	//
 	// OMP clears registrations for this extension path and replays each load's
 	// registrations, even when a subagent shares the parent's registry.
-	const streamSimple = streamRegistration[ACTIVE_STREAM_SIMPLE_KEY] ??= streamClaudeAgentSdk;
 	pi.registerProvider(PROVIDER_ID, {
 		baseUrl: "claude-bridge",
 		apiKey: "not-used",
 		api: "claude-bridge",
 		models: registeredModels,
-		streamSimple,
+		streamSimple: streamClaudeAgentSdk,
 		// OMP's Usage panel. Read from disk on each fetch so every OMP process shows
 		// the latest figures Claude Code reported, whichever process ran the turn.
 		usage: {
@@ -2664,16 +2700,17 @@ export default async function (pi: ExtensionAPI) {
 				}, 1000);
 
 				try {
-					const responseText = await promptAndWait(askParams.prompt, mode, toolCalls, signal, {
+					const responseText = await bridgeScope.run(owner, () => promptAndWait(askParams.prompt, mode, toolCalls, signal, {
 						cwd: ctx.cwd,
 						systemPrompt: ctx.getSystemPrompt(),
 						forward: askConf?.forward,
 						model: askParams.model ?? defaultModel,
 						thinking: askParams.thinking,
 						isolated,
+						persistent: Boolean(ctx.sessionManager.getSessionFile()),
 						sessionId: isolated ? undefined : ctx.sessionManager.getSessionId(),
 						context: isolated ? undefined : buildSessionContext(ctx.sessionManager.getBranch()).messages as Context["messages"],
-					});
+					}));
 					if (signal?.aborted) throw new Error("AskClaude cancelled");
 					onUpdate?.({ content: [{ type: "text", text: "" }], details: {} });
 					const executionTime = Date.now() - start;

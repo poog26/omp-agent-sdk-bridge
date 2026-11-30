@@ -513,6 +513,22 @@ async function startBinding(binding, ctx, settings = askSettings) {
 		await withActiveSettings(settings, () => handler({ type: "session_start" }, ctx));
 	}
 }
+const { ExtensionRunner } = await import("@oh-my-pi/pi-coding-agent/extensibility/extensions/runner");
+const { SessionManager } = await import("@oh-my-pi/pi-coding-agent/session/session-manager");
+async function hostBinding(binding, manager, identity, settings = askSettings) {
+	const runner = new ExtensionRunner(binding.extensions, binding.runtime, manager.getCwd(), manager, registry,
+		undefined, settings, undefined, undefined, identity);
+	await runner.emit({ type: "session_start" });
+	return {
+		runner,
+		options: {
+			cwd: manager.getCwd(),
+			sessionId: manager.getSessionId(),
+			providerSessionState: new Map(),
+			onPayload: runner.emitBeforeProviderRequest.bind(runner),
+		},
+	};
+}
 await startBinding(parent, askContext);
 {
 	const invoke = (signal) => ask.execute("cancelled", { prompt: "test cancellation", isolated: true }, signal, undefined, askContext);
@@ -608,6 +624,7 @@ for (const sessionId of ["omp-a", "omp-b"]) {
 		getSystemPrompt: () => [],
 		sessionManager: {
 			getSessionId: () => sessionId,
+			getSessionFile: () => "fixture.jsonl",
 			getBranch: () => [{
 				type: "message", id: "message-1", parentId: null, timestamp: "2026-11-14T00:00:00.000Z",
 				message: { role: "user", content: `history for ${sessionId}`, timestamp: 1 },
@@ -710,7 +727,7 @@ console.log("ok   /btw follow-ups resume their mirror until the main conversatio
 {
 	const { sessionPath } = await import("../src/session-extend.ts");
 	const cwd = process.env.PI_CODING_AGENT_DIR;
-	const options = { sessionId: "lifecycle-main", cwd };
+	const { runner, options } = await hostBinding(parent, SessionManager.create(cwd, join(agentDir, "journal-switch")));
 	const eligible = { ...context, messages: [{ role: "user", content: "history", timestamp: 1 }, ...context.messages] };
 	const priorEnv = process.env.OCB_FIXTURE_VALUE;
 	let main;
@@ -726,10 +743,10 @@ console.log("ok   /btw follow-ups resume their mirror until the main conversatio
 		if (priorEnv === undefined) delete process.env.OCB_FIXTURE_VALUE;
 		else process.env.OCB_FIXTURE_VALUE = priorEnv;
 	}
-	const side = __test.getSharedSession("omp-main:side:conversation:btw:q1:0");
-	assert.ok(side);
-	const sideFile = sessionPath(side.sessionId, side.cwd);
-	for (const handler of parent.extensions[0].handlers.get("session_switch")) await handler({ type: "session_switch", reason: "new" }, {});
+	const sideOpts = { ...options, parentSessionId: options.sessionId, sessionId: `${options.sessionId}:side:conversation:btw:scope:0` };
+	await run([success("side")], eligible, sideOpts);
+	const sideFile = sessionPath(queries.at(-1).options.resume, cwd);
+	await runner.emit({ type: "session_switch", reason: "new" });
 	assert.equal(existsSync(main), true, "ordinary mirrors are retained");
 	assert.equal(existsSync(sideFile), false, "continued side mirrors are removed");
 	const before = queries.length;
@@ -738,6 +755,57 @@ console.log("ok   /btw follow-ups resume their mirror until the main conversatio
 	assert.equal(queries.length, before, "a late replay after teardown must not spawn a fresh Claude turn");
 }
 console.log("ok   session switches evict warm recipes, drop side mirrors and retain ordinary mirrors");
+{
+	const directory = join(agentDir, "journal-lifecycle");
+	const main = await hostBinding(parent, SessionManager.create(agentDir, directory));
+	const park = async (host, id) => {
+		messages = async function* (closed) { yield toolRequest(id); await closed; };
+		assert.equal((await registered.streamSimple(model, context, host.options).result()).stopReason, "toolUse");
+		return queries.at(-1);
+	};
+	const parentQuery = await park(main, "toolu_parent");
+	const sub = (name) => ({ kind: "sub", id: name, name, depth: 1, parentId: "Main" });
+	const sibling = await hostBinding(children[0], SessionManager.create(agentDir, directory), sub("sibling"));
+	const siblingQuery = await park(sibling, "toolu_sibling");
+	const child = await hostBinding(children[1], SessionManager.create(agentDir, directory), sub("child"));
+	const childQuery = await park(child, "toolu_child");
+	await child.runner.emit({ type: "session_shutdown" });
+	assert.equal(childQuery.closed, true);
+	assert.equal(parentQuery.closed, false);
+	assert.equal(siblingQuery.closed, false);
+	await sibling.runner.emit({ type: "session_shutdown" });
+	assert.equal(siblingQuery.closed, true);
+	assert.equal(parentQuery.closed, false);
+	await main.runner.emit({ type: "session_shutdown" });
+	assert.equal(parentQuery.closed, true);
+}
+console.log("ok   OMP parent, child and sibling lifecycle events close only their own parked query");
+{
+	const { readdirSync } = await import("node:fs");
+	const binding = await bind();
+	const manager = SessionManager.inMemory(askContext.cwd);
+	const { runner, options } = await hostBinding(binding, manager);
+	const projects = join(process.env.CLAUDE_CONFIG_DIR, "projects");
+	const beforeFiles = readdirSync(projects, { recursive: true }).sort();
+	for (const opts of [options, { ...options, parentSessionId: options.sessionId, sessionId: `${options.sessionId}:side:one` }]) {
+		const result = await run([success("memory only")], context, opts);
+		assert.equal(result.content[0]?.text, "memory only");
+		assert.equal(queries.at(-1).options.persistSession, false);
+		assert.equal(queries.at(-1).options.resume, undefined);
+		assert.equal(queries.at(-1).options.sessionId, undefined);
+	}
+	const before = queries.length;
+	const history = { ...context, messages: [{ role: "user", content: "prior", timestamp: 1 }, ...context.messages] };
+	assert.match((await run([success("never")], history, options)).errorMessage, /persistence is off/);
+	manager.appendMessage(history.messages[0]);
+	const delegated = binding.extensions[0].tools.get("AskClaude").definition;
+	const result = await delegated.execute("memory", { prompt: "do not save", isolated: false }, undefined, undefined, { ...askContext, sessionManager: manager });
+	assert.match(result.content[0].text, /requires a persistent OMP session/);
+	assert.equal(queries.length, before);
+	assert.deepEqual(readdirSync(projects, { recursive: true }).sort(), beforeFiles);
+	await runner.emit({ type: "session_shutdown" });
+}
+console.log("ok   in-memory OMP main, side, and shared delegation do not create Claude transcript artifacts");
 {
 	const { SessionManager } = await import("@oh-my-pi/pi-coding-agent/session/session-manager");
 	const { SecretObfuscator, deobfuscateToolArguments } = await import("@oh-my-pi/pi-coding-agent/secrets");
