@@ -143,3 +143,27 @@ test("project disabling full mode constrains a globally full default", (t) => {
 	assert.equal(config.askClaude.defaultMode, "read");
 	assert.equal(config.askClaude.allowFullMode, false);
 });
+
+test("malformed opt-ins and explicit full-mode restrictions fail closed", (t) => {
+	const warnings = [];
+	t.mock.method(console, "error", (message) => warnings.push(message));
+	const config = loadFixture(t, {
+		provider: { allowExtraUsage: "false", claudeHooks: "false", longContextExtraUsage: 1, strictMcpConfig: null },
+		askClaude: { defaultMode: "full" },
+	}, {
+		askClaude: { allowFullMode: "false" },
+	});
+	assert.equal(config.provider.allowExtraUsage, false);
+	assert.equal(config.provider.claudeHooks, false);
+	assert.equal(config.provider.longContextExtraUsage, false);
+	assert.equal(config.provider.strictMcpConfig, true);
+	assert.equal(config.askClaude.allowFullMode, false);
+	assert.equal(config.askClaude.defaultMode, "read");
+	assert.ok(warnings.some((warning) => /invalid askClaude.allowFullMode/.test(warning)));
+
+	const defaults = validateConfig({ askClaude: { defaultMode: "full" }, provider: { allowExtraUsage: true, claudeHooks: true } });
+	assert.equal(defaults.askClaude.allowFullMode, undefined);
+	assert.equal(defaults.askClaude.defaultMode, "full");
+	assert.equal(defaults.provider.allowExtraUsage, true);
+	assert.equal(defaults.provider.claudeHooks, true);
+});

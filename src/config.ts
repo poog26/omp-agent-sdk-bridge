@@ -104,9 +104,16 @@ export function globalConfigPath(): string {
 	return join(getAgentDir(), "claude-bridge.json");
 }
 
-/** Drop invalid enum values (with a warning) so a typo never breaks startup. */
+/** Validate enum values and fail closed on malformed billing and permission guards. */
 export function validateConfig(config: Config, warn: (msg: string) => void = console.error): Config {
 	const p = config.provider ?? {};
+	for (const key of ["allowExtraUsage", "claudeHooks", "longContextExtraUsage", "autoMemoryEnabled", "claudeOutputStyle", "strictMcpConfig"] as const) {
+		if (p[key] !== undefined && typeof p[key] !== "boolean") {
+			const fallback = key === "strictMcpConfig";
+			warn(`claude-bridge: invalid provider.${key}: expected a boolean, using ${fallback}`);
+			p[key] = fallback;
+		}
+	}
 	if (p.billing !== undefined && !BILLING_MODES.has(p.billing)) {
 		warn(`claude-bridge: invalid provider.billing "${String(p.billing)}", using "inherit"`);
 		delete p.billing;
@@ -132,6 +139,10 @@ export function validateConfig(config: Config, warn: (msg: string) => void = con
 		delete p.plan;
 	}
 	const a = config.askClaude ?? {};
+	if (a.allowFullMode !== undefined && typeof a.allowFullMode !== "boolean") {
+		warn("claude-bridge: invalid askClaude.allowFullMode: expected a boolean, disabling full mode");
+		a.allowFullMode = false;
+	}
 	if (a.defaultMode !== undefined && !ASK_MODES.has(a.defaultMode)) {
 		warn(`claude-bridge: invalid askClaude.defaultMode "${String(a.defaultMode)}", using "read"`);
 		delete a.defaultMode;
