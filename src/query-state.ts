@@ -30,6 +30,9 @@ export class QueryContext {
 	/** The tool round feeding this OMP stream, kept even after message_start. */
 	deliveredToolIds?: readonly string[];
 	rateLimitStop?: SDKRateLimitInfo;
+	toolsDisabled = false;
+	/** Tool requests that must end locally and never wait for OMP results. */
+	terminalToolTurn = false;
 	nextHandlerIdx = 0;
 	deferredUserMessages: string[] = [];
 	/** Error text from a failed Claude Code result (is_error / non-success subtype). */

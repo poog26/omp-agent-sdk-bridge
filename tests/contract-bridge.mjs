@@ -121,7 +121,7 @@ async function withToolClient(server, action) {
 }
 
 {
-	const options = { sessionId: "back-to-back", cwd: agentDir };
+	const options = { sessionId: "back-to-back", parentSessionId: "regular-subagent-parent", cwd: agentDir };
 	messages = [success("first reply")];
 	const first = registered.streamSimple(model, context, options);
 	const oldQuery = queries.at(-1);
@@ -195,6 +195,43 @@ console.log("ok   a failed tool round reports the error once and retry reuses co
 	assert.doesNotMatch(noEvent.errorMessage, /reset at /, "a new query never inherits a saved reset hint");
 }
 console.log("ok   plan-limit retries use their own typed reset; credit requirements are not timed resets");
+
+{
+	const streamEvent = (event) => ({ type: "stream_event", event });
+	for (const [stop, expected] of [["max_tokens", "length"], ["tool_use", "error"]]) {
+		const answer = await run([
+			streamEvent({ type: "message_start" }),
+			streamEvent({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_truncated", name: "mcp__custom-tools__read", input: {} } }),
+			streamEvent({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"path":"already-valid.txt"' } }),
+			streamEvent({ type: "content_block_stop", index: 0 }),
+			streamEvent({ type: "message_delta", delta: { stop_reason: stop } }),
+			streamEvent({ type: "message_stop" }),
+		]);
+		assert.equal(answer.stopReason, expected);
+		assert.ok(!answer.content.some((block) => block.type === "toolCall"));
+		assert.equal(queries.at(-1).closed, true);
+		if (expected === "error") assert.match(answer.errorMessage, /invalid tool arguments/);
+	}
+}
+console.log("ok   truncated or malformed tool input never reaches OMP as a runnable call");
+
+for (const sessionId of ["main:side:one-off", "main:side:conversation:btw:test:0"]) {
+	messages = async function* (closed) {
+		yield toolRequest("toolu_side_denied");
+		await closed;
+	};
+	const answer = await registered.streamSimple(model, context, { sessionId, parentSessionId: "main", cwd: agentDir }).result();
+	assert.equal(answer.stopReason, "error");
+	assert.match(answer.errorMessage, /Tools are not available/);
+	assert.ok(!answer.content.some((block) => block.type === "toolCall"));
+	assert.equal(queries.at(-1).closed, true);
+	const { hooks, mcpServers } = queries.at(-1).options;
+	assert.equal((await hooks.PreToolUse[0].hooks[0]()).hookSpecificOutput.permissionDecision, "deny");
+	const denied = await withToolClient(mcpServers["custom-tools"], (client) =>
+		client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) }));
+	assert.equal(denied.isError, true, "the exposed schema has no executable handler on side turns");
+}
+console.log("ok   one-off side requests and /btw reject tool attempts without parking");
 
 // OMP converts the hidden capture message to developer + agent attribution.
 // The same pasted text in an ordinary user turn must reach Claude unchanged.

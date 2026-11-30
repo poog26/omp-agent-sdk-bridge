@@ -4,7 +4,7 @@ import { type ExtensionAPI, type ExtensionUIContext } from "@oh-my-pi/pi-coding-
 import { createModelManager } from "@oh-my-pi/pi-catalog";
 import { anthropicModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models";
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import { createSdkMcpServer, query, type Query, type SDKMessage, type SDKRateLimitInfo, type SDKUserMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
+import { createSdkMcpServer, query, type McpSdkServerConfigWithInstance, type Query, type SDKMessage, type SDKRateLimitInfo, type SDKUserMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
 import type { Base64ImageSource, ContentBlockParam, MessageParam } from "@anthropic-ai/sdk/resources";
 import * as piTui from "@oh-my-pi/pi-tui";
 import { getAgentDir, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
@@ -1114,13 +1114,21 @@ function resolveMcpTools(context: Context, excludeToolName?: string): {
 // emits tool_use blocks). Results are matched by ID, not position.
 // Handlers close over the captured `queryCtx`, ensuring they operate on the
 // correct query's state while multiple queries run concurrently.
-function buildMcpServers(tools: Tool[], queryCtx: QueryContext): Record<string, ReturnType<typeof createSdkMcpServer>> | undefined {
+const SIDE_TOOL_ERROR = "Tools are not available for this side request";
+const denyToolHooks = {
+	PreToolUse: [{ hooks: [async () => ({
+		hookSpecificOutput: { hookEventName: "PreToolUse" as const, permissionDecision: "deny" as const, permissionDecisionReason: SIDE_TOOL_ERROR },
+	})] }],
+};
+
+function buildMcpServers(tools: Tool[], queryCtx: QueryContext): Record<string, McpSdkServerConfigWithInstance> | undefined {
 	if (!tools.length) return undefined;
 	const mcpTools = tools.map((tool) => ({
 		name: tool.name,
 		description: tool.description,
 		inputSchema: jsonSchemaToZodSchema(tool.parameters),
-		handler: async () => {
+		handler: async (): Promise<McpResult> => {
+			if (queryCtx.toolsDisabled) return { isError: true, content: [{ type: "text", text: SIDE_TOOL_ERROR }] };
 			const toolCallId = queryCtx.turnToolCallIds[queryCtx.nextHandlerIdx++];
 			if (!toolCallId) debug(`WARNING: mcp handler ${tool.name} has no toolCallId (idx=${queryCtx.nextHandlerIdx - 1}, available=${queryCtx.turnToolCallIds.length})`);
 			if (toolCallId && queryCtx.pendingResults.has(toolCallId)) {
@@ -1175,9 +1183,31 @@ function mapStopReason(reason: string | undefined): "stop" | "length" | "toolUse
 	}
 }
 
-function parsePartialJson(input: string, fallback: Record<string, unknown>): Record<string, unknown> {
-	if (!input) return fallback;
-	try { return JSON.parse(input); } catch { return fallback; }
+function toolArguments(value: unknown): Record<string, unknown> | undefined {
+	return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function finalToolArguments(json: string | undefined, input: unknown): Record<string, unknown> | undefined {
+	if (!json) return toolArguments(input);
+	try { return toolArguments(JSON.parse(json)); } catch { return undefined; }
+}
+
+function finishToolBatch(c: QueryContext): void {
+	const output = c.turnOutput!;
+	if (c.toolsDisabled || output.stopReason === "length" || c.turnBlocks.some((block) =>
+		block.type === "toolCall" && block.index !== undefined)) {
+		output.content = output.content.filter((block) => block.type !== "toolCall");
+		c.terminalToolTurn = true;
+		if (c.toolsDisabled) c.resultError = SIDE_TOOL_ERROR;
+		else if (output.stopReason !== "length") c.resultError = "Claude Code returned incomplete or invalid tool arguments";
+		return;
+	}
+	output.stopReason = "toolUse";
+	const stream = c.currentPiStream!;
+	c.currentPiStream = null;
+	stream.push({ type: "done", reason: "toolUse", message: output });
+	markStreamComplete(stream);
+	stream.end();
 }
 
 
@@ -1306,42 +1336,31 @@ function processStreamEvent(
 		const index = c.turnBlocks.findIndex((b: any) => b.index === event.index);
 		const block = c.turnBlocks[index];
 		if (!block) return;
-		delete block.index;
 		if (block.type === "text") {
+			delete block.index;
 			c.currentPiStream!.push({ type: "text_end", contentIndex: index, content: block.text, partial: c.turnOutput });
 		} else if (block.type === "thinking") {
+			delete block.index;
 			c.currentPiStream!.push({ type: "thinking_end", contentIndex: index, content: block.thinking, partial: c.turnOutput });
 		} else if (block.type === "toolCall") {
-			c.turnSawToolCall = true;
-			block.arguments = mapToolArgs(
-				block.name, parsePartialJson(getStreamingPartialJson(block) ?? "", block.arguments),
-			);
+			const args = finalToolArguments(getStreamingPartialJson(block), block.arguments);
 			clearStreamingPartialJson(block);
+			if (!args) return; // retain the unfinished marker, never publish a preview as final
+			delete block.index;
+			block.arguments = mapToolArgs(block.name, args);
 			c.currentPiStream!.push({ type: "toolcall_end", contentIndex: index, toolCall: block, partial: c.turnOutput });
 		}
 		return;
 	}
 
 	if (event?.type === "message_delta") {
-		c.turnOutput.stopReason = mapStopReason(event.delta?.stop_reason);
+		if (event.delta?.stop_reason) c.turnOutput.stopReason = mapStopReason(event.delta.stop_reason);
 		if (event.usage) updateUsage(c.turnOutput, event.usage, model);
 		return;
 	}
 
 	if (event?.type === "message_stop" && c.turnSawToolCall) {
-		// Tool call complete — end this OMP stream. The SDK will still yield an
-		// assistant message for this turn, but currentPiStream=null causes
-		// consumeQuery to skip it. The MCP handler blocks the generator until
-		// pi delivers the tool result via the next streamSimple call.
-		c.turnOutput.stopReason = "toolUse";
-		const stream = c.currentPiStream;
-		stream!.push({ type: "done", reason: "toolUse", message: c.turnOutput });
-		markStreamComplete(stream);
-		stream!.end();
-		c.currentPiStream = null;
-
-		// Cursor is updated by the next streamSimple call (tool result delivery path)
-		// which sets cursor = context.messages.length with the post-tool-result context.
+		finishToolBatch(c);
 		return;
 	}
 
@@ -1382,30 +1401,26 @@ function processAssistantMessage(message: SDKMessage, model: Model<any>, customT
 			ensureTurnStarted(c);
 			c.turnSawToolCall = true;
 			c.turnToolCallIds.push(block.id);
-			const mappedArgs = mapToolArgs(mapToolName(block.name, customToolNameToPi), block.input);
+			const name = mapToolName(block.name, customToolNameToPi);
+			const args = toolArguments(block.input);
 			c.turnBlocks.push({
-				type: "toolCall", id: block.id,
-				name: mapToolName(block.name, customToolNameToPi),
-				arguments: mappedArgs,
+				type: "toolCall", id: block.id, name,
+				arguments: args ? mapToolArgs(name, args) : {},
+				...(args ? {} : { index: -1 }), // invalid final input
 			});
 			const idx = c.turnBlocks.length - 1;
 			const toolBlock = c.turnBlocks[idx];
 			c.currentPiStream?.push({ type: "toolcall_start", contentIndex: idx, partial: c.turnOutput });
-			c.currentPiStream?.push({ type: "toolcall_end", contentIndex: idx, toolCall: toolBlock as any, partial: c.turnOutput });
+			if (args) c.currentPiStream?.push({ type: "toolcall_end", contentIndex: idx, toolCall: toolBlock, partial: c.turnOutput });
 		} else {
 			debug("processAssistantMessage: unhandled block type", block.type);
 		}
 	}
 	if (assistantMsg.usage && c.turnOutput) updateUsage(c.turnOutput, assistantMsg.usage, model);
 
-	// End the stream on tool_use, same as processStreamEvent's message_stop handler.
 	if (c.turnSawToolCall && c.currentPiStream && c.turnOutput) {
-		c.turnOutput.stopReason = "toolUse";
-		const stream = c.currentPiStream;
-		stream.push({ type: "done", reason: "toolUse", message: c.turnOutput });
-		markStreamComplete(stream);
-		stream.end();
-		c.currentPiStream = null;
+		if (assistantMsg.stop_reason) c.turnOutput.stopReason = mapStopReason(assistantMsg.stop_reason);
+		finishToolBatch(c);
 	}
 }
 
@@ -1493,6 +1508,10 @@ async function consumeQuery(
 			default:
 				debug("consumeQuery: unhandled SDK message type", message.type);
 				break;
+		}
+		if (queryCtx.terminalToolTurn) {
+			sdkQuery.close();
+			break;
 		}
 	}
 
@@ -1612,7 +1631,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	// Side requests (OMP sets parentSessionId) get their own short-lived mirror,
 	// dropped when they finish so their session files don't pile up. A continued
 	// side conversation (/btw follow-ups) keeps its mirror: see side-conversation.ts.
-	const sideRequest = Boolean((options as { parentSessionId?: string } | undefined)?.parentSessionId);
+	const parentSessionId = options?.parentSessionId;
+	const sideRequest = !!parentSessionId && sessionKey.startsWith(`${parentSessionId}:side:`);
 	const sideConversation = sideRequest && isSideConversation(sessionKey);
 	const ephemeral = sideRequest && !sideConversation;
 	const stream = newAssistantMessageEventStream();
@@ -1730,6 +1750,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	const promptStream = makePromptStream();
 	void promptStream.push(userMessage(promptBlocks ?? [{ type: "text", text: promptText }])).catch(() => {});
 	queryCtx.promptStream = promptStream;
+	queryCtx.toolsDisabled = sideRequest || options?.toolChoice === "none";
 	const mcpServers = buildMcpServers(mcpTools, queryCtx);
 	// OMP's persona, skills/rules, project context and append text, verbatim.
 	const promptParts = extractOmpPromptParts(context.systemPrompt);
@@ -1760,6 +1781,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// without a prompt. OMP applies its own approvals when it runs the tool.
 		permissionMode: "dontAsk",
 		allowedTools: [`mcp__${MCP_SERVER_NAME}`],
+		...(queryCtx.toolsDisabled ? { hooks: denyToolHooks } : {}),
 		includePartialMessages: true,
 		// User settings only: a repository's .claude/settings*.json can carry hooks, env
 		// and apiKeyHelper, and non-interactive Claude Code trusts the workspace, so they
@@ -1920,6 +1942,13 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				queryCtx.deferredUserMessages = [];
 				teardown();
 				failTurn(queryCtx, sessionKey, msg);
+				return;
+			}
+
+			if (queryCtx.terminalToolTurn) {
+				if (slot.s) slot.s = { ...slot.s, needsRebuild: true, forceRotate: true };
+				teardown();
+				finalizeCurrentStream(queryCtx, "length");
 				return;
 			}
 
