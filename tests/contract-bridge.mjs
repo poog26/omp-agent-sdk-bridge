@@ -142,6 +142,42 @@ async function withToolClient(server, action) {
 }
 console.log("ok   an immediate successor retains its own MCP tool-result routing");
 
+for (const trailingSteer of [false, true]) {
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const options = { sessionId: `tool-retry-${trailingSteer}`, cwd: agentDir };
+	const id = `toolu_retry_${trailingSteer}`;
+	const reject = Promise.withResolvers();
+	const ended = Promise.withResolvers();
+	messages = async function* (closed) {
+		void closed.then(ended.resolve);
+		yield toolRequest(id);
+		await reject.promise;
+		yield { type: "result", subtype: "error_during_execution", is_error: true, errors: ["You've hit your session limit"] };
+	};
+	const call = await registered.streamSimple(model, context, options).result();
+	assert.equal(call.stopReason, "toolUse");
+	reject.resolve();
+	await ended.promise;
+	const history = [...context.messages, call, toolResult(id, "ALREADY EXECUTED")];
+	if (trailingSteer) history.push({ role: "user", content: "KEEP THE STEER", timestamp: 4 });
+	const continuation = { ...context, messages: history };
+	const before = queries.length;
+	messages = [success("RESUMED")];
+	const failed = await registered.streamSimple(model, continuation, options).result();
+	assert.equal(failed.stopReason, "error");
+	assert.match(failed.errorMessage, /session limit/);
+	assert.equal(queries.length, before, "report the failure without sending a new request");
+	const answer = await registered.streamSimple(model, continuation, options).result();
+	assert.equal(answer.content[0]?.text, "RESUMED");
+	assert.equal(queries.length, before + 1, "retry must make a request");
+	const resumed = queries.at(-1);
+	const mirror = readFileSync(sessionPath(resumed.options.resume, options.cwd), "utf8");
+	assert.match(mirror, /ALREADY EXECUTED/);
+	assert.doesNotMatch(mirror, /no tool result recorded/);
+	if (trailingSteer) assert.equal(resumed.input[0].text, "KEEP THE STEER");
+}
+console.log("ok   a failed tool round reports the error once and retry reuses completed results");
+
 // OMP converts the hidden capture message to developer + agent attribution.
 // The same pasted text in an ordinary user turn must reach Claude unchanged.
 {

@@ -26,6 +26,8 @@ export class QueryContext {
 	pendingToolCalls = new Map<string, PendingToolCall>();
 	pendingResults = new Map<string, McpResult>();
 	turnToolCallIds: string[] = [];
+	/** The tool round feeding this OMP stream, kept even after message_start. */
+	deliveredToolIds?: readonly string[];
 	nextHandlerIdx = 0;
 	deferredUserMessages: string[] = [];
 	/** Error text from a failed Claude Code result (is_error / non-success subtype). */

@@ -872,9 +872,9 @@ function syncSharedSession(
 ): SyncResult {
 	const slot = sessionSlot(key);
 	const last = messages[messages.length - 1];
-	// When a tool closes a compacted turn, even its final result belongs in the
-	// replacement mirror. A last user/developer message is still the SDK prompt.
-	const priorMessages = replaceActiveQuery && last?.role !== "user" && last?.role !== "developer"
+	// A replacement or retry can start after a tool result rather than a prompt.
+	// All the completed results must be in the resumed mirror.
+	const priorMessages = last?.role === "toolResult" || (replaceActiveQuery && last?.role !== "user" && last?.role !== "developer")
 		? messages : messages.slice(0, -1);
 
 	// REUSE path
@@ -1618,7 +1618,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	const lastMsgRole = lastRole === "developer" ? "user" : lastRole;
 	debug(`provider: streamClaudeAgentSdk called, activeContexts=${activeQueryContexts.size}, lastMsgRole=${lastMsgRole}`);
 
-	const allResults = activeQueryContexts.size > 0 ? extractAllToolResults(context) : [];
+	const pendingRecovery = pendingToolRecoveries.get(sessionKey);
+	const allResults = activeQueryContexts.size > 0 || pendingRecovery ? extractAllToolResults(context) : [];
 	const resultCtx = allResults.length > 0 ? contextForToolResults(allResults) : undefined;
 	// OMP carries this stamp on its normalized compaction summary. Read the actual
 	// provider context: an extension event may not have run yet, or may belong to
@@ -1633,6 +1634,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	if (resultCtx && !replacement) {
 		claimCurrentPiStream(stream, "tool-result", resultCtx);
 		resultCtx.resetTurnState(model);
+		resultCtx.deliveredToolIds = resultCtx.turnToolCallIds;
 		debug(`provider: tool results, ${allResults.length} results, ${resultCtx.pendingToolCalls.size} waiting handlers, ctx.msgs=${context.messages.length}`);
 		// A message the user sent while the tool ran (OMP appends it after the tool
 		// results). It is written into Claude Code's open input *before* the tool
@@ -1653,29 +1655,35 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		return stream;
 	}
 
-	// --- Orphaned tool result (e.g. user aborted a tool call, or the query failed) ---
-	// The query is gone but OMP still delivered the result. Deliver a failure parked
-	// while the tool ran; otherwise end the turn so OMP waits for the next prompt.
+	// A failed SDK query may have exited before OMP returned the results. Match
+	// those results even when OMP appends a steer after the batch.
+	const failedRound = !replacement && pendingRecovery &&
+		pendingRecovery.toolIds.length === allResults.length &&
+		pendingRecovery.toolIds.every((id) => allResults.some((result) => result.toolCallId === id))
+		? pendingRecovery : undefined;
 	const lastMsg = context.messages[context.messages.length - 1];
-	if (!replacement && lastMsg?.role === "toolResult") {
-		const parked = pendingTurnErrors.get(sessionKey);
-		pendingTurnErrors.delete(sessionKey);
-		debug(`provider: orphaned tool result, ${parked ? "delivering parked error" : "emitting end_turn"}`);
+	if (failedRound?.error !== undefined) {
+		const error = failedRound.error;
+		failedRound.error = undefined;
+		queueMicrotask(() => {
+			stream.push({ type: "error", reason: "error", error: newAssistantOutput(model, "", "error", error) });
+			markStreamComplete(stream);
+			stream.end();
+			if (!isPlanLimitMessage(error)) piUI?.notify(error.split("\n")[0], "error");
+		});
+		return stream;
+	}
+	pendingToolRecoveries.delete(sessionKey);
+	if (!replacement && !failedRound && lastMsg?.role === "toolResult") {
 		if (slot.s) slot.s.cursor = context.messages.length;
 		if (sideConversation) sideConversationMessages.set(sessionKey, messageFingerprints(context.messages));
 		queueMicrotask(() => {
-			if (parked) {
-				stream.push({ type: "error", reason: "error", error: newAssistantOutput(model, "", "error", parked) });
-				if (!isPlanLimitMessage(parked)) piUI?.notify(parked.split("\n")[0], "error");
-			} else {
-				stream.push({ type: "done", reason: "stop", message: newAssistantOutput(model, "", "stop") });
-			}
+			stream.push({ type: "done", reason: "stop", message: newAssistantOutput(model, "", "stop") });
 			markStreamComplete(stream);
 			stream.end();
 		});
 		return stream;
 	}
-	pendingTurnErrors.delete(sessionKey);
 
 	// --- Fresh query ---
 
@@ -1684,6 +1692,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	replacement?.();
 	claimCurrentPiStream(stream, "fresh-query", queryCtx);
 	queryCtx.resetTurnState(model);
+	queryCtx.deliveredToolIds = failedRound?.toolIds;
 	queryCtx.historyRewriteAt = historyRewriteAt;
 
 	const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context, askClaudeToolName);
@@ -1693,7 +1702,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	if (sideConversation) sideConversationMessages.set(sessionKey, messageFingerprints(context.messages));
 	const { sessionId: resumeSessionId } = syncResult;
 	const promptBlocks = extractUserPromptBlocks(context.messages);
-	let promptText = extractUserPrompt(context.messages) ?? (replacement && lastMsgRole !== "user" ? "[continue]" : "");
+	let promptText = extractUserPrompt(context.messages) ?? ((replacement || failedRound) && lastMsgRole !== "user" ? "[continue]" : "");
 
 	// Guard: empty prompt means the last context message isn't a user message.
 	// This should never happen with per-query state — dump diagnostics if it does.
@@ -2011,9 +2020,9 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	return stream;
 }
 
-// Errors that arrive while OMP is executing a tool have no open stream; they are
-// parked per OMP session and delivered on OMP's next call (the tool-result call).
-const pendingTurnErrors = new Map<string, string>();
+// A tool boundary can outlive the SDK query. Park its failure until OMP can
+// receive it, then recognize a retry of the same round without rerunning tools.
+const pendingToolRecoveries = new Map<string, { toolIds: readonly string[]; error?: string }>();
 
 function failTurn(queryCtx: QueryContext, sessionKey: string, msg: string): void {
 	const planLimit = isPlanLimitMessage(msg);
@@ -2032,11 +2041,9 @@ function failTurn(queryCtx: QueryContext, sessionKey: string, msg: string): void
 		queryCtx.turnOutput.errorMessage = msg;
 	}
 	const stream = queryCtx.currentPiStream;
-	if (!stream) {
-		pendingTurnErrors.set(sessionKey, msg);
-		debug(`provider: no open stream; parked error for next call: ${msg.slice(0, 120)}`);
-		return;
-	}
+	const toolIds = stream ? queryCtx.deliveredToolIds : queryCtx.turnToolCallIds;
+	if (toolIds?.length) pendingToolRecoveries.set(sessionKey, { toolIds, error: stream ? undefined : msg });
+	if (!stream) return;
 	if (!queryCtx.turnStarted) ensureTurnStarted(queryCtx);
 	stream.push({ type: "error", reason: "error", error: queryCtx.turnOutput! });
 	markStreamComplete(stream);
@@ -2260,7 +2267,7 @@ export default async function (pi: ExtensionAPI) {
 		}
 		sessions.clear();
 		sideConversationMessages.clear();
-		pendingTurnErrors.clear();
+		pendingToolRecoveries.clear();
 
 		// Clear the global streamSimple if this instance registered it, so /reload
 		// can register fresh instead of wrapping stale state.
