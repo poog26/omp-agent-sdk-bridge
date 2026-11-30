@@ -2032,7 +2032,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			if (!syncResult.preserveSharedSession && !ephemeral) {
 				const sessionId = mirrorId;
 				const cursor = Math.max(context.messages.length, queryCtx.latestCursor, slot.s?.cursor ?? 0);
-				debug(`provider: query done, session=${sessionId.slice(0, 8)}, cursor=${cursor}`);
+				debug(`provider: query done, sessionId=${sessionId}, cursor=${cursor}`);
 				slot.s = { ...slot.s, sessionId, cursor, cwd, completed: true };
 			}
 

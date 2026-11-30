@@ -6,6 +6,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- Keep back-to-back Claude queries isolated and retry failed tool rounds without running their tools again.
+- Use the rejecting Claude query's reset time, distinguish credit requirements from timed limits, and reject malformed billing and permission opt-ins. Explicit billing modes also honor Windows environment-variable casing.
+- Never dispatch incomplete tool calls; side requests such as `/btw` cannot run tools or leave a Claude query waiting for their results.
+- Close cancelled AskClaude work, reject incomplete SDK streams, and recover from missing or interrupted mirrors without discarding a usable checkpoint.
+- Report real cache writes and handle Extra Usage events after the initial token counts. Distinguish streamed requests from SDK turn totals and price result-only replies.
+- Keep concurrent `/usage` updates and ledger appends from overwriting one another; recover after a torn ledger line.
+
+### Changed
+- Routine debug logs no longer contain prompts or tool results. Raw CLI debug and stderr capture now require `CLAUDE_BRIDGE_CLI_DEBUG=1`.
+- Session switches release cache-warming state. The README now explains which mirror files are kept and how to remove them.
+
 ## [0.11.6] - 2026-11-29
 
 ### Changed
