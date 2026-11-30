@@ -352,6 +352,38 @@ const askContext = {
 	model: { provider: "openai-codex" },
 	getSystemPrompt: () => ["# Skills & Rules\n- audit: fixture skill\n⁂ Runtime"],
 };
+{
+	const invoke = (signal) => ask.execute("cancelled", { prompt: "test cancellation", isolated: true }, signal, undefined, askContext);
+	const before = queries.length;
+	const preAborted = await invoke(AbortSignal.abort());
+	assert.equal(preAborted.details.error, true);
+	assert.match(preAborted.content[0].text, /cancelled/i);
+	assert.equal(queries.length, before, "a pre-aborted delegation never opens a query");
+
+	const partial = { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "PARTIAL WORK" } } };
+	for (const batch of [[], [partial]]) {
+		const waiting = Promise.withResolvers();
+		messages = async function* (closed) {
+			yield* batch;
+			waiting.resolve();
+			await closed;
+		};
+		const controller = new AbortController();
+		const answer = invoke(controller.signal);
+		await waiting.promise;
+		controller.abort();
+		assert.equal(queries.at(-1).closed, true, "abort closes the stuck iterator without waiting on interrupt");
+		const result = await answer;
+		assert.equal(result.details.error, true);
+		assert.match(result.content[0].text, /cancelled/i);
+		assert.doesNotMatch(result.content[0].text, /PARTIAL WORK/);
+	}
+	messages = [partial];
+	const incomplete = await invoke(undefined);
+	assert.equal(incomplete.details.error, true);
+	assert.match(incomplete.content[0].text, /terminal result/);
+}
+console.log("ok   AskClaude does not spawn when cancelled, closes blocked work, and rejects partial EOF");
 messages = [success("read-only answer")];
 const defaultRead = await ask.execute("read", { prompt: "test", isolated: true }, undefined, undefined, askContext);
 assert.equal(defaultRead.details.error, undefined);

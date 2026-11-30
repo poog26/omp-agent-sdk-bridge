@@ -2057,6 +2057,8 @@ function failTurn(queryCtx: QueryContext, sessionKey: string, msg: string): void
 	if (!planLimit) piUI?.notify(msg.split("\n")[0], "error");
 }
 
+const INCOMPLETE_STREAM = "Claude Code ended the stream before returning a terminal result";
+
 // --- AskClaude: prompt and wait ---
 
 async function promptAndWait(
@@ -2075,7 +2077,8 @@ async function promptAndWait(
 		context?: Context["messages"];
 		sessionId?: string;
 	},
-): Promise<{ responseText: string; stopReason: string }> {
+): Promise<string> {
+	if (signal?.aborted) throw new Error("AskClaude cancelled");
 	const cwd = options.cwd;
 	const requestedModel = options.model ?? "opus";
 	const model = resolveModel(requestedModel);
@@ -2128,19 +2131,18 @@ async function promptAndWait(
 			extraArgs,
 			...thinkingOptions(thinking),
 			...(resumeSessionId ? { resume: resumeSessionId, forkSession: true } : {}),
-			...(options.isolated ? { persistSession: false } : {}),
+			persistSession: false,
 			...(claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {}),
 			...makeCliDebugOptions("askclaude"),
 		},
 	});
 
-	let wasAborted = false;
-	const onAbort = () => {
-		wasAborted = true;
-		sdkQuery.interrupt().catch(() => { try { sdkQuery.close(); } catch {} });
+	let closed = false;
+	const close = () => {
+		if (closed) return;
+		closed = true;
+		try { sdkQuery.close(); } catch {}
 	};
-	if (signal?.aborted) { onAbort(); throw new Error("Aborted"); }
-	signal?.addEventListener("abort", onAbort, { once: true });
 
 	let responseText = "";
 	let sdkMessageCount = 0;
@@ -2151,8 +2153,10 @@ async function promptAndWait(
 	let forkedSessionId: string | undefined;
 
 	try {
+		signal?.addEventListener("abort", close, { once: true });
+		if (signal?.aborted) throw new Error("AskClaude cancelled");
 		for await (const message of sdkQuery) {
-			if (wasAborted) break;
+			if (signal?.aborted) break;
 			sdkMessageCount++;
 
 			switch (message.type) {
@@ -2183,8 +2187,8 @@ async function promptAndWait(
 					const info = message.rate_limit_info;
 					limit = reportRateLimit(info) ?? limit;
 					if (isExtraUsage(info) && !providerSettings.allowExtraUsage) {
-						failure = EXTRA_USAGE_STOP_MESSAGE;
-						onAbort();
+						close();
+						throw new Error(EXTRA_USAGE_STOP_MESSAGE);
 					}
 					break;
 				}
@@ -2203,11 +2207,16 @@ async function promptAndWait(
 		}
 
 		debug(`askClaude: done resultSubtype=${resultSubtype ?? "none"} sdkMessages=${sdkMessageCount} textDeltas=${textDeltaCount} responseLen=${responseText.length} toolCalls=${toolCalls.size}`);
-		if (failure) throw new Error(explainRateLimitFailure(failure, limit));
-		return { responseText, stopReason: wasAborted ? "cancelled" : "stop" };
+		if (signal?.aborted) throw new Error("AskClaude cancelled");
+		if (failure) throw new Error(failure);
+		if (resultSubtype !== "success") throw new Error(INCOMPLETE_STREAM);
+		return responseText;
+	} catch (error) {
+		if (signal?.aborted) throw new Error("AskClaude cancelled");
+		throw new Error(explainRateLimitFailure(errorMessage(error), limit));
 	} finally {
-		signal?.removeEventListener("abort", onAbort);
-		sdkQuery.close();
+		signal?.removeEventListener("abort", close);
+		close();
 		// The fork is a throwaway copy of the mirror; don't leave it on disk.
 		if (resumeSessionId && forkedSessionId && forkedSessionId !== resumeSessionId) {
 			deleteSession(forkedSessionId, cwd, process.env.CLAUDE_CONFIG_DIR);
@@ -2507,7 +2516,7 @@ export default async function (pi: ExtensionAPI) {
 				}, 1000);
 
 				try {
-					const result = await promptAndWait(askParams.prompt, mode, toolCalls, signal, {
+					const responseText = await promptAndWait(askParams.prompt, mode, toolCalls, signal, {
 						cwd: ctx.cwd,
 						systemPrompt: ctx.getSystemPrompt(),
 						forward: askConf?.forward,
@@ -2517,26 +2526,27 @@ export default async function (pi: ExtensionAPI) {
 						sessionId: isolated ? undefined : ctx.sessionManager.getSessionId(),
 						context: isolated ? undefined : buildSessionContext(ctx.sessionManager.getBranch()).messages as Context["messages"],
 					});
-					clearInterval(progressInterval);
+					if (signal?.aborted) throw new Error("AskClaude cancelled");
 					onUpdate?.({ content: [{ type: "text", text: "" }], details: {} });
 					const executionTime = Date.now() - start;
 					const actions = buildActionSummary(toolCalls);
 
 					const text = actions
-						? `${result.responseText}\n\n[Claude actions: ${actions}]`
-						: result.responseText;
+						? `${responseText}\n\n[Claude actions: ${actions}]`
+						: responseText;
 					return {
 						content: [{ type: "text" as const, text }],
 						details: { prompt: askParams.prompt, executionTime, actions },
 					};
 				} catch (err) {
-					clearInterval(progressInterval);
 					debug(`askClaude error: mode=${mode}, model=${askParams.model ?? "default"}, isolated=${isolated}, elapsed=${((Date.now() - start) / 1000).toFixed(1)}s, error=`, err);
 					const msg = errorMessage(err);
 					return {
 						content: [{ type: "text" as const, text: `Error: ${msg}` }],
 						details: { prompt: askParams.prompt, executionTime: Date.now() - start, error: true },
 					};
+				} finally {
+					clearInterval(progressInterval);
 				}
 			},
 		});
