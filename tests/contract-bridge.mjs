@@ -1,8 +1,8 @@
 // Offline SDK-boundary checks: real bridge registration, routing and stream consumption.
 // The SDK query boundary is replaced so these never contact Anthropic or spend usage.
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mock } from "bun:test";
 import { createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk";
@@ -180,6 +180,35 @@ console.log("ok   routine debug logs omit prompts, tool content, and CLI stderr"
 	assert.doesNotMatch(mirror, /"partial"/);
 }
 console.log("ok   transport errors recover the last verified Claude-written checkpoint");
+
+{
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const options = { sessionId: "abort-first-turn", cwd: agentDir };
+	let previous;
+	for (let i = 0; i < 3; i++) {
+		const waiting = Promise.withResolvers();
+		messages = async function* (closed) {
+			waiting.resolve();
+			await closed;
+		};
+		const controller = new AbortController();
+		const result = registered.streamSimple(model, context, { ...options, signal: controller.signal }).result();
+		await waiting.promise;
+		const { sessionId } = queries.at(-1).options;
+		assert.ok(sessionId);
+		if (previous) {
+			assert.notEqual(sessionId, previous);
+			assert.equal(existsSync(sessionPath(previous, agentDir)), false, "old mirror is removed after its replacement takes ownership");
+		}
+		const file = sessionPath(sessionId, agentDir);
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(file, '{"interrupted":true}\n');
+		controller.abort();
+		assert.equal((await result).stopReason, "aborted");
+		previous = sessionId;
+	}
+}
+console.log("ok   even the first interrupted turn rotates its mirror, without accumulating stale copies");
 
 {
 	const options = { sessionId: "premature-eof", cwd: agentDir };
@@ -531,9 +560,9 @@ console.log("ok   delegated MCP reader resolves skills, references and rules and
 
 // Shared delegations must select the mirror belonging to their actual OMP session,
 // even when two branches have the same message count and use the same working dir.
-__test.setSharedSession({ sessionId: "legacy-wrong-mirror", cursor: 1, cwd: askContext.cwd }, "askclaude");
-for (const [sessionId, mirror] of [["omp-a", "mirror-a"], ["omp-b", "mirror-b"]]) {
-	__test.setSharedSession({ sessionId: mirror, cursor: 1, cwd: askContext.cwd }, `askclaude:${sessionId}`);
+const { sessionPath: askMirrorPath } = await import("../src/session-extend.ts");
+const askMirrors = new Set();
+for (const sessionId of ["omp-a", "omp-b"]) {
 	const sharedContext = {
 		...askContext,
 		getSystemPrompt: () => [],
@@ -545,13 +574,26 @@ for (const [sessionId, mirror] of [["omp-a", "mirror-a"], ["omp-b", "mirror-b"]]
 			}],
 		},
 	};
+	const invoke = () => ask.execute(`shared-${sessionId}`, { prompt: "test", isolated: false }, undefined, undefined, sharedContext);
 	messages = [success(`answer for ${sessionId}`)];
-	const result = await ask.execute(`shared-${sessionId}`, { prompt: "test", isolated: false }, undefined, undefined, sharedContext);
-	assert.equal(result.details.error, undefined, JSON.stringify(result));
-	assert.equal(queries.at(-1).options.resume, mirror);
+	assert.equal((await invoke()).details.error, undefined);
+	const mirror = queries.at(-1).options.resume;
+	assert.ok(mirror && !askMirrors.has(mirror));
+	askMirrors.add(mirror);
+	const file = askMirrorPath(mirror, askContext.cwd);
+	assert.match(readFileSync(file, "utf8"), new RegExp(`history for ${sessionId}`));
 	assert.equal(queries.at(-1).options.forkSession, true);
+	rmSync(file);
+	assert.equal((await invoke()).details.error, undefined);
+	assert.match(readFileSync(askMirrorPath(queries.at(-1).options.resume, askContext.cwd), "utf8"), new RegExp(`history for ${sessionId}`));
+	const current = askMirrorPath(queries.at(-1).options.resume, askContext.cwd);
+	rmSync(current);
+	mkdirSync(current);
+	const failed = await invoke();
+	assert.equal(failed.details.error, true, "unexpected mirror I/O failures are not treated as absence");
+	assert.match(failed.content[0].text, /not a regular file/);
 }
-console.log("ok   non-isolated delegations select separate mirrors for distinct OMP sessions");
+console.log("ok   shared delegations keep separate mirrors, rebuild missing files, and surface other I/O failures");
 
 // After a large cache write, tool results are held until the write is readable, so the
 // request they trigger reads it instead of writing it again. The steer still goes first,

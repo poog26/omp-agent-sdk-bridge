@@ -237,14 +237,8 @@ interface SessionState {
 	// navigation) or after an abort left the JSONL in an indeterminate state.
 	// REBUILD wipes and rewrites the file to match pi's current history.
 	needsRebuild?: boolean;
-	// Set ONLY after an abort. The killed CC subprocess may still be flushing
-	// a late "[Request interrupted by user]" record to the session JSONL.
-	// Reusing the same sessionId/path would race that orphan write into our
-	// fresh file and break CC's parent-uuid chain on the next resume. When
-	// this flag is set, REBUILD takes a fresh UUID and skips deleteSession
-	// so the orphan writes land on a dead inode. Compact/tree do NOT set
-	// this — there's no concurrent CC writer during those events, so
-	// in-place rebuild (preserve UUID, deleteSession + createSession) is safe.
+	// After an interrupted SDK query, never send a successor to the old writer's
+	// path. The superseded ID is removed when the replacement owns its own file.
 	forceRotate?: boolean;
 	// Byte length of the leading part of CC's JSONL that mirrors OMP's
 	// priors[0..cleanCursor) exactly as CC itself wrote it: measured when a query
@@ -866,6 +860,15 @@ function syncSharedSession(
 	// All the completed results must be in the resumed mirror.
 	const priorMessages = last?.role === "toolResult" || (replaceActiveQuery && last?.role !== "user" && last?.role !== "developer")
 		? messages : messages.slice(0, -1);
+	if (slot.s && slot.s.cwd !== cwd) slot.s = null;
+	let bytes: number | undefined;
+	if (slot.s) {
+		bytes = sessionFileBytes(slot.s.sessionId, cwd);
+		if (bytes === undefined) {
+			// Keep an interrupted ID so clean-start recovery still rotates it.
+			slot.s = { ...slot.s, needsRebuild: true, completed: false, cleanBytes: undefined, cleanCursor: undefined, toolRounds: undefined };
+		}
+	}
 
 	// REUSE path
 	//
@@ -881,7 +884,7 @@ function syncSharedSession(
 		if (missed.length === 0 || trailingAssistantOnly) {
 			slot.s = {
 				...slot.s, cursor: priorMessages.length, cwd,
-				cleanBytes: sessionFileBytes(slot.s.sessionId, cwd), cleanCursor: priorMessages.length, toolRounds: undefined, completed: false,
+				cleanBytes: bytes, cleanCursor: priorMessages.length, toolRounds: undefined, completed: false,
 			};
 			debug(`Case 3: ${trailingAssistantOnly ? "advanced cursor past trailing assistant, " : ""}resuming session ${slot.s.sessionId.slice(0, 8)}, cursor=${slot.s.cursor}`);
 			debug(`syncResult: path=reuse sessionId=${slot.s.sessionId} cursor=${slot.s.cursor}`);
@@ -911,7 +914,7 @@ function syncSharedSession(
 	if (priorMessages.length === 0) {
 		debug(`Case 1: clean start, ${messages.length} total messages`);
 		debug(`syncResult: path=clean-start${stableId ? ` stableId=${stableId.slice(0, 8)}` : ""}`);
-		return { sessionId: null, path: "clean-start", freshSessionId: slot.s?.forceRotate ? undefined : stableId };
+		return { sessionId: null, path: "clean-start", freshSessionId: slot.s?.forceRotate ? undefined : slot.s?.sessionId ?? stableId };
 	}
 	const previousSessionId = slot.s?.sessionId;
 	const previousCursor = slot.s?.cursor ?? 0;
@@ -937,6 +940,7 @@ function syncSharedSession(
 	session.save();
 	verifyWrittenSession(session.jsonlPath, session.sessionId, session.messages.length, cwd);
 	slot.s = { sessionId: session.sessionId, cursor: priorMessages.length, cwd, cleanBytes: sessionFileBytes(session.sessionId, cwd), cleanCursor: priorMessages.length };
+	if (previousSessionId && !preserveId && !replaceActiveQuery) removeMirror(previousSessionId, cwd);
 	if (previousSessionId === undefined) {
 		debug(`Case 2: first turn with ${priorMessages.length} prior messages → session ${session.sessionId.slice(0, 8)}, ${session.messages.length} records`);
 	} else if (preserveId) {
@@ -965,12 +969,27 @@ function extendCleanSession(
 		if (!result) return undefined;
 		verifyWrittenSession(sessionPath(result.sessionId, cwd), result.sessionId, result.totalRecords, cwd);
 		slot.s = { sessionId: result.sessionId, cursor: priorMessages.length, cwd, cleanBytes: result.cleanBytes, cleanCursor: priorMessages.length };
+		if (result.sessionId !== state.sessionId) removeMirror(state.sessionId, cwd);
 		if (!state.completed || state.needsRebuild) rolledBackSessions.set(sessionKey, result.convertedMessages);
 		debug(`syncResult: path=extend sessionId=${result.sessionId.slice(0, 8)} kept=${result.keptRecords} records, converted ${result.convertedMessages} msgs${result.sessionId !== state.sessionId ? ` (rotated from ${state.sessionId.slice(0, 8)})` : ""}`);
 		return { sessionId: result.sessionId, path: "extend" };
 	} catch (e) {
 		debug("extendCleanSession failed, falling back to a full rebuild");
 		return undefined;
+	}
+}
+
+/** Delete a bridge-owned mirror after its SDK consumer has settled. */
+function removeMirror(sessionId: string, cwd: string): void {
+	const configDir = process.env.CLAUDE_CONFIG_DIR;
+	try {
+		deleteSession(sessionId, cwd, configDir);
+	} catch {
+		// Windows can keep the file busy briefly after the SDK closes the process.
+		setTimeout(() => {
+			if ([...sessions.values()].some((state) => state.sessionId === sessionId)) return;
+			try { deleteSession(sessionId, cwd, configDir); } catch { debug(`could not remove temporary mirror ${sessionId.slice(0, 8)}`); }
+		}, 100).unref();
 	}
 }
 
@@ -1719,9 +1738,16 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context, askClaudeToolName);
 	const cwd = (options as { cwd?: string } | undefined)?.cwd ?? process.cwd();
 	if (sideConversation) checkSideConversation(slot, sessionKey, context.messages.slice(0, -1));
-	const syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModelFor(model), sessionKey, replacement !== undefined);
+	let syncResult: SyncResult;
+	try {
+		syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModelFor(model), sessionKey, replacement !== undefined);
+	} catch (error) {
+		failTurn(queryCtx, sessionKey, errorMessage(error));
+		return stream;
+	}
 	if (sideConversation) sideConversationMessages.set(sessionKey, messageFingerprints(context.messages));
 	const { sessionId: resumeSessionId } = syncResult;
+	const freshSessionId = resumeSessionId ? undefined : syncResult.freshSessionId ?? randomUUID();
 	const promptBlocks = extractUserPromptBlocks(context.messages);
 	let promptText = extractUserPrompt(context.messages) ?? ((replacement || failedRound) && lastMsgRole !== "user" ? "[continue]" : "");
 
@@ -1794,12 +1820,17 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		...thinkingOptions(thinking),
 		...(mcpServers ? { mcpServers } : {}),
 		...(resumeSessionId ? { resume: resumeSessionId } : {}),
-		...(!resumeSessionId && syncResult.freshSessionId ? { sessionId: syncResult.freshSessionId } : {}),
+		...(freshSessionId ? { sessionId: freshSessionId } : {}),
 		...(claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {}),
 		...makeCliDebugOptions("provider"),
 	};
 	// A clean start under the stable id replaces whatever an earlier OMP process left there.
-	if (!resumeSessionId && syncResult.freshSessionId) deleteSession(syncResult.freshSessionId, cwd, process.env.CLAUDE_CONFIG_DIR);
+	if (freshSessionId && !syncResult.preserveSharedSession) {
+		const previous = slot.s;
+		if (freshSessionId === syncResult.freshSessionId) deleteSession(freshSessionId, cwd, process.env.CLAUDE_CONFIG_DIR);
+		slot.s = { sessionId: freshSessionId, cursor: 0, cwd };
+		if (!replacement && previous && previous.sessionId !== freshSessionId) removeMirror(previous.sessionId, previous.cwd);
+	}
 	// What a cache-warm refresh of this conversation must send to match its prefix.
 	if (!sideRequest) {
 		const { resume: _r, sessionId: _s, mcpServers: _m, stderr: _e, ...warmOptions } = queryOptions as typeof queryOptions & { stderr?: unknown };
@@ -1833,8 +1864,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	// 3. Start SDK query and claim it for this context
 	let wasAborted = false;
 	let retired = false;
-	let mirrorId = resumeSessionId ?? syncResult.freshSessionId;
-	queryCtx.mirrorSessionId = resumeSessionId ?? undefined;
+	let mirrorId = resumeSessionId ?? freshSessionId!;
+	queryCtx.mirrorSessionId = mirrorId;
 	const accountObservationsSince = Date.now();
 	const sdkQuery = query({ prompt: promptStream.stream, options: queryOptions });
 	queryCtx.activeQuery = sdkQuery;
@@ -1876,6 +1907,10 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		queryCtx.retire = undefined;
 		queryCtx.promptStream = null;
 		queryCtx.pendingSteerUuids.clear();
+		if (!retired && (ephemeral || syncResult.preserveSharedSession)) {
+			if (slot.s?.sessionId === mirrorId && ephemeral) slot.s = null;
+			removeMirror(mirrorId, cwd);
+		}
 	};
 	queryCtx.retire = () => {
 		retired = true;
@@ -1915,7 +1950,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 
 			// --- Abort detection in normal completion path ---
 			if (wasAborted || options?.signal?.aborted) {
-				if (slot.s) slot.s = { ...slot.s, needsRebuild: true, forceRotate: true };
+				if (slot.s?.sessionId === queryCtx.mirrorSessionId) slot.s = { ...slot.s, needsRebuild: true, forceRotate: true, completed: false };
 				queryCtx.deferredUserMessages = [];
 				debug(`provider: abort detected, marked slot.s needsRebuild + forceRotate`);
 				if (queryCtx.turnOutput) {
@@ -1936,7 +1971,10 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				const msg = explainRateLimitFailure(queryCtx.extraUsageBlocked ? EXTRA_USAGE_STOP_MESSAGE : queryCtx.resultError!, queryCtx.rateLimitStop);
 				// The CC process was cut off mid-turn (or errored): its JSONL is not a
 				// trustworthy continuation, so the next turn rebuilds from OMP's history.
-				if (slot.s) slot.s = { ...slot.s, needsRebuild: true, forceRotate: queryCtx.extraUsageBlocked || queryCtx.resultError === INCOMPLETE_STREAM || queryCtx.terminalToolTurn };
+				if (slot.s?.sessionId === queryCtx.mirrorSessionId) slot.s = {
+					...slot.s, completed: false, needsRebuild: true,
+					forceRotate: queryCtx.extraUsageBlocked || queryCtx.resultError === INCOMPLETE_STREAM || queryCtx.terminalToolTurn,
+				};
 				queryCtx.deferredUserMessages = [];
 				teardown();
 				failTurn(queryCtx, sessionKey, msg);
@@ -1944,21 +1982,15 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			}
 
 			if (queryCtx.terminalToolTurn) {
-				if (slot.s) slot.s = { ...slot.s, needsRebuild: true, forceRotate: true };
+				if (slot.s?.sessionId === queryCtx.mirrorSessionId) slot.s = { ...slot.s, needsRebuild: true, forceRotate: true, completed: false };
 				teardown();
 				finalizeCurrentStream(queryCtx, "length");
 				return;
 			}
 
 			// --- Capture session ID ---
-			const sessionId = capturedSessionId ?? slot.s?.sessionId;
-			if (syncResult.preserveSharedSession) {
-				if (capturedSessionId && capturedSessionId !== slot.s?.sessionId) {
-					deleteSession(capturedSessionId, cwd, process.env.CLAUDE_CONFIG_DIR);
-					debug(`provider: query done, deleted ephemeral session ${capturedSessionId.slice(0, 8)} to preserve shared session`);
-				}
-				debug(`provider: query done, ignoring captured session ${capturedSessionId?.slice(0, 8) ?? "none"} to preserve shared session`);
-			} else if (sessionId) {
+			if (!syncResult.preserveSharedSession && !ephemeral) {
+				const sessionId = mirrorId;
 				const cursor = Math.max(context.messages.length, queryCtx.latestCursor, slot.s?.cursor ?? 0);
 				debug(`provider: query done, session=${sessionId.slice(0, 8)}, cursor=${cursor}`);
 				slot.s = { ...slot.s, sessionId, cursor, cwd, completed: true };
@@ -1980,8 +2012,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 					// --session-id can't accompany --resume.
 					const { sessionId: _freshId, ...baseOptions } = queryOptions;
 					const contOptions = { ...baseOptions, resume: resumeId, ...makeCliDebugOptions("continuation") };
-					const contQuery = query({ prompt: steerPrompt, options: contOptions });
 					sdkQuery.close();
+					const contQuery = query({ prompt: steerPrompt, options: contOptions });
 					queryCtx.activeQuery = contQuery;
 
 					debug(`provider: continuation query, model=${cliModel}, resume=${resumeId.slice(0, 8)}, promptLen=${steerPrompt.length}`);
@@ -2013,8 +2045,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			if (retired) return;
 			debug(`provider: query error, model=${cliModel}, aborted=${Boolean(options?.signal?.aborted)}`);
 			const aborted = wasAborted || Boolean(options?.signal?.aborted);
-			if (slot.s && !syncResult.preserveSharedSession) {
-				slot.s = { ...slot.s, needsRebuild: true, forceRotate: true };
+			if (slot.s?.sessionId === queryCtx.mirrorSessionId && !syncResult.preserveSharedSession) {
+				slot.s = { ...slot.s, needsRebuild: true, forceRotate: true, completed: false };
 			}
 			queryCtx.deferredUserMessages = [];
 			teardown();
@@ -2037,13 +2069,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		})
 		.finally(() => {
 			teardown();
-			if (retired && mirrorId) {
-				try { deleteSession(mirrorId, cwd, process.env.CLAUDE_CONFIG_DIR); } catch { debug("provider: could not delete retired mirror"); }
-			} else if (!retired && ephemeral && slot.s) {
-				deleteSession(slot.s.sessionId, slot.s.cwd, process.env.CLAUDE_CONFIG_DIR);
-				debug(`provider: dropped side-request mirror ${slot.s.sessionId.slice(0, 8)} (${sessionKey})`);
-				slot.s = null;
-			}
+			if (retired) removeMirror(mirrorId, cwd);
 		});
 
 	return stream;

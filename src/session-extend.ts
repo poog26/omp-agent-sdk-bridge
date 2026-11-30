@@ -15,7 +15,14 @@ export function sessionPath(sessionId: string, cwd: string): string {
 }
 
 export function sessionFileBytes(sessionId: string, cwd: string): number | undefined {
-	try { return statSync(sessionPath(sessionId, cwd)).size; } catch { return undefined; }
+	try {
+		const stat = statSync(sessionPath(sessionId, cwd));
+		if (!stat.isFile()) throw new Error("Claude mirror path is not a regular file");
+		return stat.size;
+	} catch (error) {
+		if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return undefined;
+		throw error;
+	}
 }
 
 /** A tool round of a running query, in OMP's messages and in Claude Code's records. */
