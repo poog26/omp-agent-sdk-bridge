@@ -4,6 +4,7 @@ import { type ExtensionAPI, type ExtensionUIContext } from "@oh-my-pi/pi-coding-
 import { createModelManager } from "@oh-my-pi/pi-catalog";
 import { anthropicModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models";
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import * as ompSettings from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSdkMcpServer, query, type McpSdkServerConfigWithInstance, type Query, type SDKMessage, type SDKRateLimitInfo, type SDKUserMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
 import type { Base64ImageSource, ContentBlockParam, MessageParam } from "@anthropic-ai/sdk/resources";
 import * as piTui from "@oh-my-pi/pi-tui";
@@ -2423,7 +2424,14 @@ export default async function (pi: ExtensionAPI) {
 		}
 	};
 	let authNoticeShown = false;
+	const askPrivacy = new WeakMap<object, ompSettings.Settings>();
+	// Older OMP releases may not export this policy module; only delegation fails closed.
+	const secretPolicy = await import("@oh-my-pi/pi-coding-agent/secrets/settings").catch(() => undefined);
 	pi.on("session_start", (_event, ctx) => {
+		// The runner scopes settings to this binding during lifecycle events.
+		// Resolve here, not from the tool: another session can share its cwd.
+		const settings = ompSettings.findScopedSettings?.();
+		if (settings && ctx.sessionManager) askPrivacy.set(ctx.sessionManager, settings);
 		piUI = ctx.ui;
 		// ExtensionContext.model is a live getter, not the model captured at startup.
 		activeProvider = () => ctx.model?.provider;
@@ -2615,6 +2623,13 @@ export default async function (pi: ExtensionAPI) {
 				return textBlock(text);
 			},
 			async execute(_id, params, signal, onUpdate, ctx) {
+				const privacy = ctx.sessionManager && askPrivacy.get(ctx.sessionManager);
+				if (!privacy || secretPolicy?.cfgSecretsEnabled.get(privacy) !== false) {
+					return {
+						content: [{ type: "text" as const, text: "AskClaude is unavailable when OMP’s Hide Secrets is enabled or its policy cannot be determined. Delegation does not use OMP’s outbound secret filter." }],
+						details: { error: true },
+					};
+				}
 				// Guard: circular delegation
 				if (ctx.model?.baseUrl === "claude-bridge") {
 					debug("askClaude: blocked circular delegation (active provider is claude-bridge)");

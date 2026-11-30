@@ -503,8 +503,17 @@ assert.equal(ask.approval, "read");
 const askContext = {
 	cwd: process.env.PI_CODING_AGENT_DIR,
 	model: { provider: "openai-codex" },
+	sessionManager: { getSessionId: () => "ask-test", getSessionFile: () => "fixture.jsonl" },
 	getSystemPrompt: () => ["# Skills & Rules\n- audit: fixture skill\n⁂ Runtime"],
 };
+const { Settings, withActiveSettings } = await import("@oh-my-pi/pi-coding-agent/config/settings");
+const askSettings = Settings.isolated({ "secrets.enabled": false });
+async function startBinding(binding, ctx, settings = askSettings) {
+	for (const handler of binding.extensions[0].handlers.get("session_start")) {
+		await withActiveSettings(settings, () => handler({ type: "session_start" }, ctx));
+	}
+}
+await startBinding(parent, askContext);
 {
 	const invoke = (signal) => ask.execute("cancelled", { prompt: "test cancellation", isolated: true }, signal, undefined, askContext);
 	const before = queries.length;
@@ -605,6 +614,7 @@ for (const sessionId of ["omp-a", "omp-b"]) {
 			}],
 		},
 	};
+	await startBinding(parent, sharedContext);
 	const invoke = () => ask.execute(`shared-${sessionId}`, { prompt: "test", isolated: false }, undefined, undefined, sharedContext);
 	messages = [success(`answer for ${sessionId}`)];
 	assert.equal((await invoke()).details.error, undefined);
@@ -729,13 +739,39 @@ console.log("ok   /btw follow-ups resume their mirror until the main conversatio
 }
 console.log("ok   session switches evict warm recipes, drop side mirrors and retain ordinary mirrors");
 {
+	const { SessionManager } = await import("@oh-my-pi/pi-coding-agent/session/session-manager");
+	const { SecretObfuscator, deobfuscateToolArguments } = await import("@oh-my-pi/pi-coding-agent/secrets");
+	const binding = await bind();
+	const delegated = binding.extensions[0].tools.get("AskClaude").definition;
+	const manager = SessionManager.inMemory(askContext.cwd);
+	manager.appendMessage({ role: "user", content: "fixture-history-secret", timestamp: 1 });
+	const ctx = { ...askContext, sessionManager: manager };
+	const enabled = Settings.isolated({ "secrets.enabled": true });
+	await startBinding(binding, ctx, enabled);
+	const secret = "fixture-argument-secret";
+	const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
+	const params = deobfuscateToolArguments(obfuscator, { prompt: obfuscator.obfuscate(secret) });
+	assert.equal(params.prompt, secret, "OMP restores the actual value for the local tool");
+	const before = queries.length;
+	messages = [success("unexpected delegation")];
+	for (const isolated of [false, true]) {
+		const result = await delegated.execute("private", { ...params, isolated }, undefined, undefined, ctx);
+		assert.match(result.content[0].text, /Hide Secrets/);
+		assert.equal(queries.length, before, "neither history nor a restored tool argument reaches the SDK");
+		assert.equal(__test.getSharedSession(`askclaude:${manager.getSessionId()}`), null);
+	}
+}
+console.log("ok   AskClaude fails closed under the owning session's Hide Secrets policy");
+{
 	const configPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
 	const original = readFileSync(configPath, "utf8");
 	const bindBilling = async (billing) => {
 		const config = JSON.parse(original);
 		config.provider = { ...config.provider, billing };
 		writeFileSync(configPath, JSON.stringify(config));
-		return (await bind()).extensions[0].tools.get("AskClaude").definition;
+		const binding = await bind();
+		await startBinding(binding, askContext);
+		return binding.extensions[0].tools.get("AskClaude").definition;
 	};
 	const savedKey = process.env.ANTHROPIC_API_KEY;
 	const savedToken = process.env.ANTHROPIC_AUTH_TOKEN;

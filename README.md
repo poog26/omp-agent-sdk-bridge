@@ -148,6 +148,8 @@ Compaction summaries, titles and recaps also report their usage to OMP now, so t
 
 ## AskClaude tool
 
+AskClaude is unavailable while OMP’s **Hide Secrets** is enabled, or when the bridge cannot determine the calling session’s policy. This applies to isolated delegation too: its tool arguments can contain values OMP restored for local use.
+
 Available whenever the active provider is **not** claude-bridge. Ask your current model to *"ask Claude to review this plan"*, *"ask Claude where auth is handled"*, and so on.
 
 | Parameter | Values | |
