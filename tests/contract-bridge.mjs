@@ -465,7 +465,20 @@ assert.deepEqual(queries.at(-1).delivered, ["rate_limit_event"]);
 const warmEmpty = await run([success("")], context, { maxTokens: 1 });
 assert.equal(warmEmpty.stopReason, "error");
 assert.match(warmEmpty.errorMessage, /cache-refresh usage/);
-console.log("ok   cache refresh propagates SDK failure, overage and absent usage");
+const warmStart = { type: "stream_event", event: { type: "message_start", message: { usage: {
+	input_tokens: 2, cache_read_input_tokens: 100, cache_creation_input_tokens: 1000, output_tokens: 1,
+} } } };
+const rewrite = await run([warmStart, success("")], context, { maxTokens: 1 });
+assert.equal(rewrite.stopReason, "stop");
+assert.equal(rewrite.usage.cacheRead, 100);
+assert.equal(rewrite.usage.cacheWrite, 1000, "a rewrite cannot be reported as a cache hit");
+const lateOverage = await run([warmStart, overage, success("must not continue")], context, { maxTokens: 1 });
+assert.equal(lateOverage.stopReason, "error");
+assert.match(lateOverage.errorMessage, /Extra Usage/);
+assert.deepEqual(queries.at(-1).delivered, ["stream_event", "rate_limit_event"]);
+const warmEof = await run([warmStart], context, { maxTokens: 1 });
+assert.match(warmEof.errorMessage, /terminal result/);
+console.log("ok   cache refreshes report real writes and propagate early and late billing stops");
 
 const ask = parent.extensions[0].tools.get("AskClaude").definition;
 assert.equal(ask.approval, "read");

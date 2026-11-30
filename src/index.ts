@@ -454,9 +454,8 @@ function isErrorResult(message: SDKMessage): boolean {
 // Re-sent to the bridge as-is, it would be a new turn that writes into the session.
 // The bridge answers it with a side request that leaves nothing behind: a fork of
 // the session that is never saved (forkSession + persistSession: false), built with
-// the same model, prompt, tools and settings so it reads, and so refreshes, the
-// cached prefix. It is cut off as soon as the usage arrives. OMP decides whether a
-// refresh is worth sending and stops after its own safety windows.
+// the same model, system prompt and tools. It waits for the result so an
+// Extra Usage event that follows initial token counts can still stop it.
 
 interface WarmRecipe {
 	/** The last message of the request the entry belongs to; a replay carries the same one. */
@@ -491,18 +490,23 @@ async function runCacheWarm(
 	const output = newAssistantOutput(model, "", "stop");
 	let sdkQuery: ReturnType<typeof query> | undefined;
 	let limit: SDKRateLimitInfo | undefined;
+	let startedAt: number | undefined;
+	let completed = false;
 	const onAbort = () => { try { sdkQuery?.close(); } catch {} };
 	try {
 		if (!recipe || !state?.completed || state.needsRebuild) throw new Error("claude-bridge: nothing to keep warm");
 		const { extraArgs = {}, ...base } = recipe.options;
 		const { "replay-user-messages": _replay, ...warmArgs } = extraArgs;
-		const mcpServers = buildMcpServers(recipe.mcpTools, new QueryContext());
+		const warmContext = new QueryContext();
+		warmContext.toolsDisabled = true;
+		const mcpServers = buildMcpServers(recipe.mcpTools, warmContext);
 		sdkQuery = query({
 			prompt: WARM_PROMPT,
 			options: {
 				...base,
 				extraArgs: warmArgs,
 				...(mcpServers ? { mcpServers } : {}),
+				hooks: denyToolHooks,
 				resume: state.sessionId,
 				forkSession: true,
 				persistSession: false,
@@ -513,7 +517,6 @@ async function runCacheWarm(
 		});
 		if (options?.signal?.aborted) onAbort();
 		else options?.signal?.addEventListener("abort", onAbort, { once: true });
-		let receivedUsage = false;
 		for await (const message of sdkQuery) {
 			if (options?.signal?.aborted) throw new Error("Operation aborted");
 			if (message.type === "rate_limit_event") {
@@ -524,30 +527,25 @@ async function runCacheWarm(
 				}
 				continue;
 			}
-			if (message.type === "stream_event" && message.event.type === "message_start") {
-				receivedUsage = true;
-				updateUsage(output, message.event.message.usage as unknown as Record<string, unknown>, model);
-				recordCall({ ts: Date.now(), kind: "warm", model: model.id, session: sessionKey.slice(-8), ...tokensFromReport(message.event.message.usage) }, sessionKey);
-				// OMP counts a refresh as landing on the entry only when it writes nothing,
-				// which its own byte-identical replays do. This one appends the short refresh
-				// message, which Claude Code caches too. When that tail is all it wrote, its
-				// tokens are reported as input; the cost already priced them as a cache write
-				// and stays exact. A real prefix re-write still reports as the miss it is.
-				const { cacheRead, cacheWrite } = output.usage;
-				if (cacheWrite > 0 && cacheRead > 0 && cacheWrite <= Math.max(1024, cacheRead * 0.02)) {
-					output.usage.input += cacheWrite;
-					output.usage.cacheWrite = 0;
-					delete (output.usage as UsageTarget).cttl;
+			if (message.type === "stream_event") {
+				const event = message.event;
+				if (event.type === "message_start") {
+					startedAt ??= Date.now();
+					updateUsage(output, event.message.usage as unknown as Record<string, unknown>, model);
+				} else if (event.type === "message_delta" && event.usage) {
+					updateUsage(output, event.usage as unknown as Record<string, unknown>, model);
 				}
-				break;
+				continue;
 			}
 			if (message.type === "result") {
 				if (isErrorResult(message)) throw new Error(resultErrorText(message));
+				completed = true;
 				break;
 			}
 		}
 		if (options?.signal?.aborted) throw new Error("Operation aborted");
-		if (!receivedUsage) throw new Error("Claude Code returned no cache-refresh usage");
+		if (startedAt === undefined) throw new Error("Claude Code returned no cache-refresh usage");
+		if (!completed) throw new Error(INCOMPLETE_STREAM);
 		debug(`cache-warm: session=${state.sessionId.slice(0, 8)} cacheRead=${output.usage.cacheRead} cacheWrite=${output.usage.cacheWrite}`);
 		stream.push({ type: "start", partial: output });
 		stream.push({ type: "done", reason: "stop", message: output });
@@ -560,6 +558,11 @@ async function runCacheWarm(
 	} finally {
 		options?.signal?.removeEventListener("abort", onAbort);
 		try { sdkQuery?.close(); } catch {}
+		if (startedAt !== undefined) {
+			recordCall({ ts: startedAt, kind: "warm", model: model.id, session: sessionKey.slice(-8),
+				input: output.usage.input, output: output.usage.output, cacheRead: output.usage.cacheRead, cacheWrite: output.usage.cacheWrite,
+				...(output.stopReason === "stop" ? {} : { aborted: true }) }, sessionKey);
+		}
 		markStreamComplete(stream);
 		stream.end();
 	}
@@ -741,10 +744,12 @@ function recordCall(entry: LedgerEntry, sessionKey?: string, fingerprint?: Finge
 		if (rolledBack !== undefined) rolledBackSessions.delete(sessionKey);
 		const miss = detectMiss(prev, { startedAt: entry.ts, model: entry.model, tokens: entry, sync: entry.sync, fingerprint, historyRewritten, rolledBack }, ttl);
 		if (miss) entry.miss = miss;
-		// A refresh keeps the previous prefix alive; it doesn't replace it.
-		lastCalls.set(sessionKey, entry.kind === "warm" && prev
-			? { ...prev, endedAt: Date.now() }
-			: { startedAt: entry.ts, endedAt: Date.now(), prompt: promptTokens(entry), cacheWrite: entry.cacheWrite, model: entry.model, fingerprint, sync: entry.sync });
+		if (entry.kind !== "warm") {
+			lastCalls.set(sessionKey, { startedAt: entry.ts, endedAt: Date.now(), prompt: promptTokens(entry), cacheWrite: entry.cacheWrite, model: entry.model, fingerprint, sync: entry.sync });
+		} else if (prev?.model === entry.model && !entry.aborted && entry.cacheWrite === 0 && entry.cacheRead > 0 && entry.cacheRead >= prev.prompt) {
+			// A partial hit doesn't prove the old entry is still reusable.
+			prev.endedAt = Date.now();
+		}
 	}
 	appendLedger(LEDGER_PATH, entry);
 
