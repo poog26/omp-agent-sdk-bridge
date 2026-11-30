@@ -99,6 +99,49 @@ const fallback = await run([assistant("ONE ANSWER"), success("ONE ANSWER")]);
 assert.equal(fallback.content.map((block) => block.text ?? "").join(""), "ONE ANSWER");
 console.log("ok   completed assistant + result fallback emits the answer once");
 
+function toolRequest(id) {
+	return { type: "assistant", message: { content: [
+		{ type: "tool_use", id, name: "mcp__custom-tools__read", input: {} },
+	] } };
+}
+function toolResult(id, text) {
+	return { role: "toolResult", toolCallId: id, content: [{ type: "text", text }], timestamp: 3 };
+}
+async function withToolClient(server, action) {
+	const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+	await server.instance.connect(serverSide);
+	const client = new Client({ name: "provider-fixture", version: "1" });
+	try {
+		await client.connect(clientSide);
+		return await action(client);
+	} finally {
+		await client.close();
+		await server.instance.close();
+	}
+}
+
+{
+	const options = { sessionId: "back-to-back", cwd: agentDir };
+	messages = [success("first reply")];
+	const first = registered.streamSimple(model, context, options);
+	const oldQuery = queries.at(-1);
+	await first.result();
+	assert.equal(oldQuery.closed, true, "a terminal reply means its SDK query is already closed");
+	messages = async function* () {
+		yield toolRequest("toolu_successor");
+		const result = await withToolClient(queries.at(-1).options.mcpServers["custom-tools"], (client) =>
+			client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) }));
+		assert.equal(result?.content[0]?.text, "second query's tool result");
+		yield success("second reply");
+	};
+	const call = await registered.streamSimple(model, context, options).result();
+	assert.equal(call.stopReason, "toolUse");
+	const continuation = { ...context, messages: [...context.messages, call, toolResult("toolu_successor", "second query's tool result")] };
+	const answer = await registered.streamSimple(model, continuation, options).result();
+	assert.equal(answer.content[0]?.text, "second reply");
+}
+console.log("ok   an immediate successor retains its own MCP tool-result routing");
+
 // OMP converts the hidden capture message to developer + agent attribution.
 // The same pasted text in an ordinary user turn must reach Claude unchanged.
 {

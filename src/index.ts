@@ -22,7 +22,7 @@ import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.
 import { mirrorIdFor } from "./session-id.js";
 import { firstChangedMessage, isSideConversation, messageFingerprints } from "./side-conversation.js";
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
-import { QueryContext, ctx } from "./query-state.js";
+import { QueryContext } from "./query-state.js";
 import { makePromptStream, userMessage } from "./prompt-stream.js";
 import { loadConfig, type Config, type ForwardSettings } from "./config.js";
 import { composeAppend, extractOmpPromptParts, isAgentPrompt } from "./omp-prompt.js";
@@ -1191,7 +1191,7 @@ function parsePartialJson(input: string, fallback: Record<string, unknown>): Rec
 //
 // Note: resetTurnState clears turnSawStreamEvent while the generator may still
 // have queued messages from the previous turn. This is safe because step 3 nulls
-// currentPiStream, so any leftover messages hit the `!ctx().currentPiStream` guard
+// currentPiStream, so any leftover messages hit the `!queryCtx.currentPiStream` guard
 // in consumeQuery and are skipped before resetTurnState runs.
 
 const completedStreams = new WeakSet<object>();
@@ -1616,9 +1616,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	// OMP 18 starts some runs with a "developer" message (auto-continue); it is a prompt like a user message.
 	const lastRole = context.messages[context.messages.length - 1]?.role;
 	const lastMsgRole = lastRole === "developer" ? "user" : lastRole;
-	debug(`provider: streamClaudeAgentSdk called, activeQuery=${!!ctx().activeQuery}, lastMsgRole=${lastMsgRole}, isReentrant=${ctx().activeQuery !== null}`);
+	debug(`provider: streamClaudeAgentSdk called, activeContexts=${activeQueryContexts.size}, lastMsgRole=${lastMsgRole}`);
 
-	const activeQuery = ctx().activeQuery !== null;
 	const allResults = activeQueryContexts.size > 0 ? extractAllToolResults(context) : [];
 	const resultCtx = allResults.length > 0 ? contextForToolResults(allResults) : undefined;
 	// OMP carries this stamp on its normalized compaction summary. Read the actual
@@ -1626,10 +1625,6 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	// another session. Keeping the old SDK query would ignore the summary entirely.
 	const historyRewriteAt = newestHistoryRewrite(context.messages);
 	const replacement = resultCtx && historyRewriteAt > resultCtx.historyRewriteAt ? resultCtx.retire : undefined;
-	const isReentrantUserQuery = activeQuery && lastMsgRole === "user" && allResults.length === 0;
-	if (isReentrantUserQuery) {
-		debug(`provider: active query user-only call treated as reentrant fresh query, waitingHandlers=${ctx().pendingToolCalls.size}, ctx.msgs=${context.messages.length}`);
-	}
 
 	// --- Tool result delivery ---
 	// Pi appends tool results to context and calls back. Extract this turn's results
@@ -1661,7 +1656,6 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	// --- Orphaned tool result (e.g. user aborted a tool call, or the query failed) ---
 	// The query is gone but OMP still delivered the result. Deliver a failure parked
 	// while the tool ran; otherwise end the turn so OMP waits for the next prompt.
-	// Uses its own output object: resetting ctx() here would wipe a live query's turn.
 	const lastMsg = context.messages[context.messages.length - 1];
 	if (!replacement && lastMsg?.role === "toolResult") {
 		const parked = pendingTurnErrors.get(sessionKey);
@@ -1685,29 +1679,11 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 
 	// --- Fresh query ---
 
-	// 1. Determine reentrancy. Reentrant queries get their own QueryContext so
-	//    background subagents can run concurrently with the parent query.
-	const isReentrant = activeQuery && resultCtx !== ctx();
-	// Keep the old query's asynchronous finalizer isolated from the new stream.
-	const queryCtx = replacement || isReentrant ? new QueryContext() : ctx();
+	// Routing and teardown own this context by identity, even between back-to-back turns.
+	const queryCtx = new QueryContext();
 	replacement?.();
-	debug(`provider: fresh query setup, isReentrant=${isReentrant}, activeContexts=${activeQueryContexts.size}`);
-
-	// 2. Fresh child context — constructor already gave us clean Maps and empty
-	//    arrays. For a reused top-level context, clear explicitly.
 	claimCurrentPiStream(stream, "fresh-query", queryCtx);
-	queryCtx.pendingToolCalls.clear();
-	queryCtx.pendingResults.clear();
-	queryCtx.deferredUserMessages = [];
-	// These failures belong to one SDK query, not the reusable top-level context.
-	// Keep them across tool-result callbacks, but never carry them into a new query.
-	queryCtx.resultError = undefined;
-	queryCtx.extraUsageBlocked = false;
-	queryCtx.aborted = false;
-	queryCtx.cacheReadableAt = 0;
-	queryCtx.heldMs = 0;
 	queryCtx.resetTurnState(model);
-	queryCtx.latestCursor = 0;
 	queryCtx.historyRewriteAt = historyRewriteAt;
 
 	const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context, askClaudeToolName);
@@ -1725,7 +1701,6 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		diagDump("empty_prompt", {
 			contextLength: context.messages.length,
 			lastMsgRole: lastMsg?.role,
-			isReentrant,
 			activeQueryContexts: activeQueryContexts.size,
 			activeQueryExists: queryCtx.activeQuery !== null,
 			sessionKey,
@@ -1742,7 +1717,6 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	const promptStream = makePromptStream();
 	void promptStream.push(userMessage(promptBlocks ?? [{ type: "text", text: promptText }])).catch(() => {});
 	queryCtx.promptStream = promptStream;
-	queryCtx.pendingSteerUuids.clear();
 	const mcpServers = buildMcpServers(mcpTools, queryCtx);
 	// OMP's persona, skills/rules, project context and append text, verbatim.
 	const promptParts = extractOmpPromptParts(context.systemPrompt);
@@ -1851,18 +1825,35 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		void sdkQuery.interrupt().catch(() => {});
 		try { sdkQuery.close(); } catch {}
 	};
+	let tornDown = false;
+	const teardown = () => {
+		if (tornDown) return;
+		tornDown = true;
+		activeQueryContexts.delete(queryCtx);
+		options?.signal?.removeEventListener("abort", onAbort);
+		turnMeter.close();
+		try { (queryCtx.activeQuery as Query | null)?.close(); } catch {}
+		for (const pending of queryCtx.pendingToolCalls.values()) {
+			pending.resolve({ content: [{ type: "text", text: "Query ended" }], isError: true });
+		}
+		queryCtx.pendingToolCalls.clear();
+		queryCtx.pendingResults.clear();
+		queryCtx.activeQuery = null;
+		promptStream.end();
+		queryCtx.retire = undefined;
+		queryCtx.promptStream = null;
+		queryCtx.pendingSteerUuids.clear();
+	};
 	queryCtx.retire = () => {
 		retired = true;
-		// Close before releasing any MCP handler so the old process cannot issue
-		// another request with the discarded context.
-		try { (queryCtx.activeQuery as Query | null)?.close(); } catch {}
+		teardown();
 	};
 	const onAbort = () => {
 		wasAborted = true;
 		abortCtx.aborted = true;
 		promptStream.fail(new Error("Operation aborted"));
 		abortCtx.pendingSteerUuids.clear();
-		// Prevent stale deferred messages from being replayed by parent on pop
+		// Do not replay steers after cancellation.
 		abortCtx.deferredUserMessages = [];
 		for (const pending of abortCtx.pendingToolCalls.values()) { pending.resolve({ content: [{ type: "text", text: "Operation aborted" }] }); }
 		abortCtx.pendingToolCalls.clear();
@@ -1898,6 +1889,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 					queryCtx.turnOutput.stopReason = "aborted";
 					queryCtx.turnOutput.errorMessage = "Operation aborted";
 				}
+				teardown();
 				const stream = queryCtx.currentPiStream;
 				stream?.push({ type: "error", reason: "aborted", error: queryCtx.turnOutput! });
 				markStreamComplete(stream);
@@ -1913,7 +1905,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				// trustworthy continuation, so the next turn rebuilds from OMP's history.
 				if (slot.s) slot.s = { ...slot.s, needsRebuild: true, forceRotate: queryCtx.extraUsageBlocked };
 				queryCtx.deferredUserMessages = [];
-				if (queryCtx.activeQuery === sdkQuery) queryCtx.activeQuery = null;
+				teardown();
 				failTurn(queryCtx, sessionKey, msg);
 				return;
 			}
@@ -1934,7 +1926,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 
 			// --- Replay deferred user messages as continuation queries ---
 			try {
-				while (queryCtx.deferredUserMessages.length > 0 && !isReentrant && !wasAborted) {
+				while (queryCtx.deferredUserMessages.length > 0 && !wasAborted) {
 					const steerPrompt = queryCtx.deferredUserMessages.shift()!;
 					debug(`provider: replaying deferred user message: ${steerPrompt.slice(0, 60)}`);
 					queryCtx.resetTurnState(model);
@@ -1974,10 +1966,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			}
 			if (retired) return;
 
-			if (!isReentrant && queryCtx.activeQuery === sdkQuery) {
-				debug("provider: clearing activeQuery before final stream completion");
-				queryCtx.activeQuery = null;
-			}
+			teardown();
 			finalizeCurrentStream(queryCtx, queryCtx.turnOutput?.stopReason);
 		})
 		.catch((error) => {
@@ -1990,13 +1979,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				slot.s = null;
 			}
 			queryCtx.deferredUserMessages = [];
-			if (!isReentrant && queryCtx.activeQuery === sdkQuery) {
-				for (const pending of queryCtx.pendingToolCalls.values()) { pending.resolve({ content: [{ type: "text", text: "Query ended" }] }); }
-				queryCtx.pendingToolCalls.clear();
-				queryCtx.pendingResults.clear();
-				debug("provider: clearing activeQuery before error stream completion");
-				queryCtx.activeQuery = null;
-			}
+			teardown();
 			if (aborted && !queryCtx.extraUsageBlocked) {
 				if (queryCtx.turnOutput) {
 					queryCtx.turnOutput.stopReason = "aborted";
@@ -2015,21 +1998,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			failTurn(queryCtx, sessionKey, msg);
 		})
 		.finally(() => {
-			if (options?.signal) options.signal.removeEventListener("abort", onAbort);
-			turnMeter.close();
-			if (queryCtx.activeQuery === sdkQuery) {
-				// Drain pending handlers for this query
-				for (const pending of queryCtx.pendingToolCalls.values()) { pending.resolve({ content: [{ type: "text", text: "Query ended" }] }); }
-				queryCtx.pendingToolCalls.clear();
-				queryCtx.pendingResults.clear();
-				queryCtx.activeQuery = null;
-			}
-			activeQueryContexts.delete(queryCtx);
-			promptStream.end();
-			queryCtx.retire = undefined;
-			if (queryCtx.promptStream === promptStream) queryCtx.promptStream = null;
-			queryCtx.pendingSteerUuids.clear();
-			sdkQuery.close();
+			teardown();
 			if (retired && mirrorId) {
 				try { deleteSession(mirrorId, cwd, process.env.CLAUDE_CONFIG_DIR); } catch (e) { debug("provider: could not delete retired mirror", e); }
 			} else if (!retired && ephemeral && slot.s) {
