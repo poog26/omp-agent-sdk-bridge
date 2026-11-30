@@ -4,7 +4,7 @@ import { type ExtensionAPI, type ExtensionUIContext } from "@oh-my-pi/pi-coding-
 import { createModelManager } from "@oh-my-pi/pi-catalog";
 import { anthropicModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models";
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import { createSdkMcpServer, query, type Query, type SDKMessage, type SDKUserMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
+import { createSdkMcpServer, query, type Query, type SDKMessage, type SDKRateLimitInfo, type SDKUserMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
 import type { Base64ImageSource, ContentBlockParam, MessageParam } from "@anthropic-ai/sdk/resources";
 import * as piTui from "@oh-my-pi/pi-tui";
 import { getAgentDir, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
@@ -34,9 +34,9 @@ import { jsonSchemaToZodSchema } from "./typebox-to-zod.js";
 import { applyClaudeUsage, type UsageTarget } from "./usage.js";
 import { subscriptionWarmingAction } from "./cache-warming.js";
 import { cacheReadableAt } from "./cache-settle.js";
-import { buildUsageReport, loadUsageState, recordAccount, recordRateLimit, saveUsageState, soonestPlanResetMs } from "./usage-report.js";
+import { buildUsageReport, loadUsageState, recordAccount, recordRateLimit, saveUsageState } from "./usage-report.js";
 import { buildActionSummary, type ToolCallState } from "./askclaude-ui.js";
-import { explainClaudeError, explainPlanLimit, isExtraUsage, isPlanLimitMessage, newRateLimitTracker, rateLimitNotice, type RateLimitInfo } from "./rate-limit.js";
+import { explainRateLimitFailure, isExtraUsage, isPlanLimitMessage, newRateLimitTracker, rateLimitNotice } from "./rate-limit.js";
 import { QueryMeter, appendLedger, detectMiss, formatReport, formatTokens, promptTokens, readLedger, summarizeLedger, tokensFromReport, type Fingerprint, type LedgerEntry, type PrevCall, type SyncPath } from "./usage-ledger.js";
 import { instructionReader, INSTRUCTION_READ_TOOL } from "./instruction-reader.js";
 
@@ -512,6 +512,7 @@ async function runCacheWarm(
 	const state = sessionSlot(sessionKey).s;
 	const output = newAssistantOutput(model, "", "stop");
 	let sdkQuery: ReturnType<typeof query> | undefined;
+	let limit: SDKRateLimitInfo | undefined;
 	const onAbort = () => { try { sdkQuery?.close(); } catch {} };
 	try {
 		if (!recipe || !state?.completed || state.needsRebuild) throw new Error("claude-bridge: nothing to keep warm");
@@ -538,8 +539,10 @@ async function runCacheWarm(
 		for await (const message of sdkQuery) {
 			if (options?.signal?.aborted) throw new Error("Operation aborted");
 			if (message.type === "rate_limit_event") {
-				if (reportRateLimit(message.rate_limit_info) && !providerSettings.allowExtraUsage) {
-					throw new Error(explainPlanLimit(EXTRA_USAGE_STOP_MESSAGE, planResetMs()));
+				const info = message.rate_limit_info;
+				limit = reportRateLimit(info) ?? limit;
+				if (isExtraUsage(info) && !providerSettings.allowExtraUsage) {
+					throw new Error(EXTRA_USAGE_STOP_MESSAGE);
 				}
 				continue;
 			}
@@ -561,7 +564,7 @@ async function runCacheWarm(
 				break;
 			}
 			if (message.type === "result") {
-				if (isErrorResult(message)) throw new Error(explainPlanLimit(explainClaudeError(resultErrorText(message)), planResetMs()));
+				if (isErrorResult(message)) throw new Error(resultErrorText(message));
 				break;
 			}
 		}
@@ -574,7 +577,7 @@ async function runCacheWarm(
 		const aborted = Boolean(options?.signal?.aborted);
 		debug(`cache-warm: ${aborted ? "aborted" : "failed"}:`, e);
 		output.stopReason = aborted ? "aborted" : "error";
-		output.errorMessage = aborted ? "Operation aborted" : errorMessage(e);
+		output.errorMessage = aborted ? "Operation aborted" : explainRateLimitFailure(errorMessage(e), limit);
 		stream.push({ type: "error", reason: aborted ? "aborted" : "error", error: output });
 	} finally {
 		options?.signal?.removeEventListener("abort", onAbort);
@@ -598,6 +601,7 @@ async function runOneShot(
 ): Promise<void> {
 	let sdkQuery: ReturnType<typeof query> | undefined;
 	let wasAborted = false;
+	let limit: SDKRateLimitInfo | undefined;
 	const onAbort = () => {
 		wasAborted = true;
 		void sdkQuery?.interrupt().catch(() => {});
@@ -662,7 +666,9 @@ async function runOneShot(
 				resultUsage = message.usage as unknown as Record<string, unknown>;
 				if (resultUsage) recordCall({ ts: startedAt, kind: "one-shot", model: model.id, ...tokensFromReport(resultUsage) });
 			} else if (message.type === "rate_limit_event") {
-				if (reportRateLimit(message.rate_limit_info) && !providerSettings.allowExtraUsage) {
+				const info = message.rate_limit_info;
+				limit = reportRateLimit(info) ?? limit;
+				if (isExtraUsage(info) && !providerSettings.allowExtraUsage) {
 					errorText = EXTRA_USAGE_STOP_MESSAGE;
 					try { sdkQuery.close(); } catch {}
 					break;
@@ -677,7 +683,7 @@ async function runOneShot(
 		}
 		const text = finalText || assistantText;
 		if (errorText || !text.trim()) {
-			const msg = explainPlanLimit(explainClaudeError(errorText ?? "Claude Code returned empty text"), planResetMs());
+			const msg = explainRateLimitFailure(errorText ?? "Claude Code returned empty text", limit);
 			debug(`one-shot: error ${msg}`);
 			const failed = newAssistantOutput(model, "", "error", msg);
 			if (resultUsage) updateUsage(failed, resultUsage, model);
@@ -691,7 +697,7 @@ async function runOneShot(
 		stream.push({ type: "done", reason: "stop", message: done });
 		stream.end();
 	} catch (err) {
-		const msg = explainClaudeError(errorMessage(err));
+		const msg = explainRateLimitFailure(errorMessage(err), limit);
 		debug("one-shot threw; pushing terminal error", err);
 		stream.push({ type: "error", reason: "error", error: newAssistantOutput(model, "", "error", msg) });
 		stream.end();
@@ -701,20 +707,16 @@ async function runOneShot(
 	}
 }
 
-/** Surface a rate-limit event. Returns true when the request is being billed to Extra Usage. */
-function reportRateLimit(info: RateLimitInfo | undefined): boolean {
-	if (!info) return false;
+/** Update the panel and return only the typed event relevant to a stopped query. */
+function reportRateLimit(info: SDKRateLimitInfo | undefined): SDKRateLimitInfo | undefined {
+	if (!info) return undefined;
 	debug("rate_limit_event", JSON.stringify(info).slice(0, 300));
 	const state = loadUsageState(USAGE_STATE_PATH);
 	if (recordRateLimit(state, info)) saveUsageState(USAGE_STATE_PATH, state);
 	const notice = rateLimitNotice(info, rateLimitTracker, activeProvider?.());
 	if (notice) piUI?.notify(notice.message, notice.level);
-	return isExtraUsage(info);
-}
-
-/** Reset time a plan-limit error should carry, from the last rate-limit report Claude Code sent. */
-function planResetMs(): number | undefined {
-	return soonestPlanResetMs(loadUsageState(USAGE_STATE_PATH));
+	if (info.status === "rejected" || info.errorCode === "credits_required" || (isExtraUsage(info) && !providerSettings.allowExtraUsage)) return info;
+	return undefined;
 }
 
 // --- Usage ledger (usage-ledger.ts) ---
@@ -1437,8 +1439,9 @@ async function consumeQuery(
 			continue;
 		}
 		if (message.type === "rate_limit_event") {
-			const billedAsExtraUsage = reportRateLimit((message as any).rate_limit_info);
-			if (billedAsExtraUsage && !providerSettings.allowExtraUsage) {
+			const info = message.rate_limit_info;
+			queryCtx.rateLimitStop = reportRateLimit(info) ?? queryCtx.rateLimitStop;
+			if (isExtraUsage(info) && !providerSettings.allowExtraUsage) {
 				queryCtx.extraUsageBlocked = true;
 				onExtraUsage();
 				break;
@@ -1459,10 +1462,11 @@ async function consumeQuery(
 			// starts another turn. Otherwise close the input so Claude Code exits.
 			if (isErrorResult(message) || queryCtx.pendingSteerUuids.size === 0) queryCtx.promptStream?.end();
 			if (isErrorResult(message)) {
-				queryCtx.resultError = explainPlanLimit(explainClaudeError(resultErrorText(message)), planResetMs());
+				queryCtx.resultError = resultErrorText(message);
 				debug(`consumeQuery: error result: ${queryCtx.resultError}`);
 				continue;
 			}
+			queryCtx.rateLimitStop = undefined;
 		}
 		if (!queryCtx.currentPiStream || !queryCtx.turnOutput) continue;
 
@@ -1909,7 +1913,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 
 			// --- Failed result or Extra Usage stop: end the turn as an error ---
 			if (queryCtx.extraUsageBlocked || queryCtx.resultError) {
-				const msg = explainPlanLimit(queryCtx.extraUsageBlocked ? EXTRA_USAGE_STOP_MESSAGE : queryCtx.resultError!, planResetMs());
+				const msg = explainRateLimitFailure(queryCtx.extraUsageBlocked ? EXTRA_USAGE_STOP_MESSAGE : queryCtx.resultError!, queryCtx.rateLimitStop);
 				// The CC process was cut off mid-turn (or errored): its JSONL is not a
 				// trustworthy continuation, so the next turn rebuilds from OMP's history.
 				if (slot.s) slot.s = { ...slot.s, needsRebuild: true, forceRotate: queryCtx.extraUsageBlocked };
@@ -2001,9 +2005,9 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				queryCtx.currentPiStream = null;
 				return;
 			}
-			const msg = explainPlanLimit(queryCtx.extraUsageBlocked
+			const msg = explainRateLimitFailure(queryCtx.extraUsageBlocked
 				? EXTRA_USAGE_STOP_MESSAGE
-				: explainClaudeError(queryCtx.resultError ?? errorMessage(error)), planResetMs());
+				: queryCtx.resultError ?? errorMessage(error), queryCtx.rateLimitStop);
 			failTurn(queryCtx, sessionKey, msg);
 		})
 		.finally(() => {
@@ -2142,6 +2146,7 @@ async function promptAndWait(
 	let sdkMessageCount = 0;
 	let textDeltaCount = 0;
 	let resultSubtype: string | undefined;
+	let limit: SDKRateLimitInfo | undefined;
 	let failure: string | undefined;
 	let forkedSessionId: string | undefined;
 
@@ -2175,7 +2180,9 @@ async function promptAndWait(
 					break;
 				}
 				case "rate_limit_event": {
-					if (reportRateLimit((message as any).rate_limit_info) && !providerSettings.allowExtraUsage) {
+					const info = message.rate_limit_info;
+					limit = reportRateLimit(info) ?? limit;
+					if (isExtraUsage(info) && !providerSettings.allowExtraUsage) {
 						failure = EXTRA_USAGE_STOP_MESSAGE;
 						onAbort();
 					}
@@ -2188,7 +2195,7 @@ async function promptAndWait(
 						debug(`askClaude: result usage: in=${r.usage.input_tokens} out=${r.usage.output_tokens} cacheRead=${r.usage.cache_read_input_tokens ?? 0} cacheWrite=${r.usage.cache_creation_input_tokens ?? 0} turns=${r.num_turns ?? "?"}`);
 						recordCall({ ts: Date.now(), kind: "askclaude", model: cliModel, ...tokensFromReport(r.usage) });
 					}
-					if (isErrorResult(message)) failure ??= explainClaudeError(resultErrorText(message));
+					if (isErrorResult(message)) failure ??= resultErrorText(message);
 					else if (!responseText && r.result) responseText = r.result;
 					break;
 				}
@@ -2196,7 +2203,7 @@ async function promptAndWait(
 		}
 
 		debug(`askClaude: done resultSubtype=${resultSubtype ?? "none"} sdkMessages=${sdkMessageCount} textDeltas=${textDeltaCount} responseLen=${responseText.length} toolCalls=${toolCalls.size}`);
-		if (failure) throw new Error(failure);
+		if (failure) throw new Error(explainRateLimitFailure(failure, limit));
 		return { responseText, stopReason: wasAborted ? "cancelled" : "stop" };
 	} finally {
 		signal?.removeEventListener("abort", onAbort);

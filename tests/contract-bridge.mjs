@@ -178,6 +178,24 @@ for (const trailingSteer of [false, true]) {
 }
 console.log("ok   a failed tool round reports the error once and retry reuses completed results");
 
+{
+	const resetsAt = Math.floor(Date.now() / 1000) + 2 * 86400;
+	const stale = resetsAt - 86400;
+	const info = { status: "rejected", rateLimitType: "seven_day", resetsAt,
+		unifiedWindows: { five_hour: { utilization: 1.1, resetsAt: stale } } };
+	const error = { type: "result", subtype: "error_during_execution", is_error: true, errors: ["You've hit your session limit"] };
+	const rejected = await run([{ type: "rate_limit_event", rate_limit_info: info }, error]);
+	assert.match(rejected.errorMessage, /Claude usage limit reached/);
+	assert.ok(rejected.errorMessage.includes(new Date(resetsAt * 1000).toISOString()));
+	assert.ok(!rejected.errorMessage.includes(new Date(stale * 1000).toISOString()));
+	const credits = await run([{ type: "rate_limit_event", rate_limit_info: { ...info, errorCode: "credits_required" } }, error]);
+	assert.match(credits.errorMessage, /credits_required/);
+	assert.doesNotMatch(credits.errorMessage, /reset/i);
+	const noEvent = await run([error]);
+	assert.doesNotMatch(noEvent.errorMessage, /reset at /, "a new query never inherits a saved reset hint");
+}
+console.log("ok   plan-limit retries use their own typed reset; credit requirements are not timed resets");
+
 // OMP converts the hidden capture message to developer + agent attribution.
 // The same pasted text in an ordinary user turn must reach Claude unchanged.
 {

@@ -6,6 +6,7 @@
 import type { AssistantMessage, AssistantMessageEventStream, Model } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
 import type { McpResult } from "./extract-tool-results.js";
 import type { PromptStream } from "./prompt-stream.js";
+import type { SDKRateLimitInfo } from "@anthropic-ai/claude-agent-sdk";
 
 export interface PendingToolCall {
 	toolName: string;
@@ -28,6 +29,7 @@ export class QueryContext {
 	turnToolCallIds: string[] = [];
 	/** The tool round feeding this OMP stream, kept even after message_start. */
 	deliveredToolIds?: readonly string[];
+	rateLimitStop?: SDKRateLimitInfo;
 	nextHandlerIdx = 0;
 	deferredUserMessages: string[] = [];
 	/** Error text from a failed Claude Code result (is_error / non-success subtype). */
