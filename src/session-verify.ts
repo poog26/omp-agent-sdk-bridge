@@ -31,8 +31,8 @@ export function verifyWrittenSession(jsonlPath: string, expectedSessionId: strin
 		if (firstRec.sessionId !== expectedSessionId || lastRec.sessionId !== expectedSessionId) {
 			warnings.push(`sessionId drift — expected=${expectedSessionId} first=${firstRec.sessionId} last=${lastRec.sessionId}`);
 		}
-	} catch (e) {
-		warnings.push(`malformed JSONL — path=${jsonlPath} err=${e.message}`);
+	} catch {
+		warnings.push(`malformed JSONL — path=${jsonlPath}`);
 	}
 	return warnings;
 }

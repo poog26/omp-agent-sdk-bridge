@@ -200,10 +200,9 @@ Global: `~/.omp/agent/claude-bridge.json`. Project: `.omp/claude-bridge.json`, w
 
 ## Debugging
 
-Set `CLAUDE_BRIDGE_DEBUG=1`:
+`CLAUDE_BRIDGE_DEBUG=1` records request metadata, sync decisions, context windows and rate-limit events in `~/.omp/agent/claude-bridge.log` (override with `CLAUDE_BRIDGE_DEBUG_PATH`). It does not record prompt text, steering, tool-result contents or CLI stderr. Review logs for private paths and session IDs before sharing; older bridge logs may contain conversation content.
 
-- `~/.omp/agent/claude-bridge.log`: every provider call, sync decision, served context window, rate-limit event (override with `CLAUDE_BRIDGE_DEBUG_PATH`)
-- `~/.omp/agent/cc-cli-logs/`: Claude Code's own debug log per query
+`CLAUDE_BRIDGE_CLI_DEBUG=1` separately enables the SDK's own debug files and raw stderr captures under `cc-cli-logs/` next to the bridge log. These may include sensitive data. Keep them private and share only redacted excerpts.
 
 ## Development
 

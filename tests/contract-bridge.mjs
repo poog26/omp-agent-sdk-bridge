@@ -13,11 +13,16 @@ const agentDir = process.env.OCB_CONTRACT_DIR;
 if (!agentDir) throw new Error("Run through tests/run-contract.mjs");
 process.env.PI_CODING_AGENT_DIR = join(agentDir, "bridge");
 process.env.CLAUDE_CONFIG_DIR = join(agentDir, "bridge", "cc");
+const debugPath = join(agentDir, "bridge", "fixture-debug.log");
+process.env.CLAUDE_BRIDGE_DEBUG = "1";
+process.env.CLAUDE_BRIDGE_DEBUG_PATH = debugPath;
+delete process.env.CLAUDE_BRIDGE_CLI_DEBUG;
 let messages = [];
 const queries = [];
 mock.module("@anthropic-ai/claude-agent-sdk", () => ({
 	createSdkMcpServer,
 	query({ options, prompt }) {
+		options.stderr?.("fixture-private-stderr");
 		const closed = Promise.withResolvers();
 		const batch = typeof messages === "function" ? messages(closed.promise) : messages;
 		const call = { options, closed: false, delivered: [], input: prompt };
@@ -141,6 +146,13 @@ async function withToolClient(server, action) {
 	assert.equal(answer.content[0]?.text, "second reply");
 }
 console.log("ok   an immediate successor retains its own MCP tool-result routing");
+{
+	const debug = readFileSync(debugPath, "utf8");
+	assert.match(debug, /provider: fresh query/);
+	assert.doesNotMatch(debug, /second query's tool result|fixture-private-stderr|prompt=test/);
+	assert.equal(queries.at(-1).options.debugFile, undefined, "routine debugging does not enable SDK captures");
+}
+console.log("ok   routine debug logs omit prompts, tool content, and CLI stderr");
 
 for (const trailingSteer of [false, true]) {
 	const { sessionPath } = await import("../src/session-extend.ts");

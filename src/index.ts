@@ -67,6 +67,7 @@ const newAssistantMessageEventStream: () => AssistantMessageEventStream =
 // CLAUDE_BRIDGE_DEBUG=1 enables debug logging to ~/.omp/agent/claude-bridge.log
 
 const DEBUG = process.env.CLAUDE_BRIDGE_DEBUG === "1";
+const CAPTURE_CLI_DEBUG = process.env.CLAUDE_BRIDGE_CLI_DEBUG === "1";
 const DEBUG_LOG_PATH = process.env.CLAUDE_BRIDGE_DEBUG_PATH || join(getAgentDir(), "claude-bridge.log");
 const DIAG_LOG_PATH = join(getAgentDir(), "claude-bridge-diag.log");
 
@@ -96,27 +97,16 @@ if (DEBUG) {
 // Unique per module evaluation — confirms whether subagents share module state
 const moduleInstanceId = Math.random().toString(36).slice(2, 8);
 
-function debug(...args: unknown[]) {
+function debug(...args: string[]) {
 	if (!DEBUG) return;
-	const ts = new Date().toISOString();
-	const fmt = (a: unknown): string => {
-		if (typeof a === "string") return a;
-		if (a instanceof Error) return `${a.name}: ${a.message}${a.stack ? "\n" + a.stack : ""}`;
-		return JSON.stringify(a);
-	};
-	const msg = args.map(fmt).join(" ");
-	appendFileSync(DEBUG_LOG_PATH, `[${ts}] [${moduleInstanceId}] ${msg}\n`);
+	try { appendFileSync(DEBUG_LOG_PATH, `[${new Date().toISOString()}] [${moduleInstanceId}] ${args.join(" ")}\n`); } catch { /* diagnostics are best-effort */ }
 }
 
-// Per-query CLI debug capture. When CLAUDE_BRIDGE_DEBUG=1, ask the Claude Code
-// CLI subprocess to write its own debug log to a file we choose, and also
-// forward its stderr into our debug stream. Drops straight into the real SDK's
-// Options — see @anthropic-ai/claude-agent-sdk sdk.d.ts:1245 (debug, debugFile,
-// stderr). Without this, CC's internal view of the world is invisible to us
-// and "No conversation found" / empty-error reports are unactionable.
+// Raw SDK logs and stderr can include conversation content. Capture them only
+// on separate, explicit opt-in, and never put them in the bridge metadata log.
 let nextCliDebugSeq = 1;
 function makeCliDebugOptions(tag: string): { debug?: boolean; debugFile?: string; stderr?: (data: string) => void } {
-	if (!DEBUG) return {};
+	if (!CAPTURE_CLI_DEBUG) return {};
 	const seq = nextCliDebugSeq++;
 	const ts = new Date().toISOString().replace(/[:.]/g, "-");
 	const logDir = join(dirname(DEBUG_LOG_PATH), "cc-cli-logs");
@@ -127,9 +117,7 @@ function makeCliDebugOptions(tag: string): { debug?: boolean; debugFile?: string
 		debug: true,
 		debugFile,
 		stderr: (data: string) => {
-			for (const line of data.split(/\r?\n/)) {
-				if (line) debug(`[cli-stderr ${tag}#${seq}] ${line}`);
-			}
+			try { appendFileSync(`${debugFile}.stderr`, data); } catch { /* diagnostics are best-effort */ }
 		},
 	};
 }
@@ -215,7 +203,7 @@ function personaStyleFor(personality: string | undefined, forward: ForwardSettin
 	try {
 		return ensurePersonaStyle(personality, PERSONA_PLUGIN_DIR);
 	} catch (e) {
-		debug("persona style: could not write output style, appending persona instead", e);
+		debug("persona style: could not write output style, appending persona instead");
 		return undefined;
 	}
 }
@@ -341,10 +329,6 @@ function convertAndImportMessages(
 function extractAllToolResults(context: Context): McpResult[] {
 	const { results, stopIdx } = _extractAllToolResults(context.messages as unknown as Array<{ role: string; [key: string]: unknown }>);
 	debug(`extractAllToolResults: ${results.length} results from ${context.messages.length} msgs, stopped at index ${stopIdx}`);
-	debug(`extractAllToolResults: all msg roles:`, context.messages.map((m, i) => `[${i}]${m.role}`).join(" "));
-	for (let r = 0; r < results.length; r++) {
-		debug(`extractAllToolResults: result[${r}] id=${results[r].toolCallId}${results[r].isError ? " ERROR" : ""} preview:`, JSON.stringify(results[r].content).slice(0, 150));
-	}
 	return results;
 }
 
@@ -575,7 +559,7 @@ async function runCacheWarm(
 		stream.push({ type: "done", reason: "stop", message: output });
 	} catch (e) {
 		const aborted = Boolean(options?.signal?.aborted);
-		debug(`cache-warm: ${aborted ? "aborted" : "failed"}:`, e);
+		debug(`cache-warm: ${aborted ? "aborted" : "failed"}`);
 		output.stopReason = aborted ? "aborted" : "error";
 		output.errorMessage = aborted ? "Operation aborted" : explainRateLimitFailure(errorMessage(e), limit);
 		stream.push({ type: "error", reason: aborted ? "aborted" : "error", error: output });
@@ -684,7 +668,7 @@ async function runOneShot(
 		const text = finalText || assistantText;
 		if (errorText || !text.trim()) {
 			const msg = explainRateLimitFailure(errorText ?? "Claude Code returned empty text", limit);
-			debug(`one-shot: error ${msg}`);
+			debug("one-shot: error result");
 			const failed = newAssistantOutput(model, "", "error", msg);
 			if (resultUsage) updateUsage(failed, resultUsage, model);
 			stream.push({ type: "error", reason: "error", error: failed });
@@ -698,7 +682,7 @@ async function runOneShot(
 		stream.end();
 	} catch (err) {
 		const msg = explainRateLimitFailure(errorMessage(err), limit);
-		debug("one-shot threw; pushing terminal error", err);
+		debug("one-shot threw; pushing terminal error");
 		stream.push({ type: "error", reason: "error", error: newAssistantOutput(model, "", "error", msg) });
 		stream.end();
 	} finally {
@@ -710,7 +694,7 @@ async function runOneShot(
 /** Update the panel and return only the typed event relevant to a stopped query. */
 function reportRateLimit(info: SDKRateLimitInfo | undefined): SDKRateLimitInfo | undefined {
 	if (!info) return undefined;
-	debug("rate_limit_event", JSON.stringify(info).slice(0, 300));
+	debug(`rate_limit_event: status=${info.status} window=${info.rateLimitType ?? "-"} resetsAt=${info.resetsAt ?? "-"} utilization=${info.utilization ?? "-"} overage=${isExtraUsage(info)}`);
 	const state = loadUsageState(USAGE_STATE_PATH);
 	if (recordRateLimit(state, info)) saveUsageState(USAGE_STATE_PATH, state);
 	const notice = rateLimitNotice(info, rateLimitTracker, activeProvider?.());
@@ -981,7 +965,7 @@ function extendCleanSession(
 		debug(`syncResult: path=extend sessionId=${result.sessionId.slice(0, 8)} kept=${result.keptRecords} records, converted ${result.convertedMessages} msgs${result.sessionId !== state.sessionId ? ` (rotated from ${state.sessionId.slice(0, 8)})` : ""}`);
 		return { sessionId: result.sessionId, path: "extend" };
 	} catch (e) {
-		debug(`extendCleanSession failed, falling back to a full rebuild:`, e);
+		debug("extendCleanSession failed, falling back to a full rebuild");
 		return undefined;
 	}
 }
@@ -1248,7 +1232,7 @@ function ensureTurnStarted(c: QueryContext): void {
 
 function finalizeCurrentStream(c: QueryContext, stopReason?: string): void {
 	if (!c.currentPiStream || !c.turnOutput) return;
-	debug(`provider: finalizeCurrentStream called, stopReason=${stopReason}, turnOutput=${JSON.stringify({stopReason: c.turnOutput!.stopReason, error: c.turnOutput!.errorMessage})}`);
+	debug(`provider: finalizeCurrentStream called, stopReason=${stopReason}`);
 	if (!c.turnStarted) ensureTurnStarted(c);
 	const reason = stopReason === "length" ? "length" : "stop";
 	const stream = c.currentPiStream;
@@ -1478,7 +1462,7 @@ async function consumeQuery(
 			if (isErrorResult(message) || queryCtx.pendingSteerUuids.size === 0) queryCtx.promptStream?.end();
 			if (isErrorResult(message)) {
 				queryCtx.resultError = resultErrorText(message);
-				debug(`consumeQuery: error result: ${queryCtx.resultError}`);
+				debug(`consumeQuery: error result (${message.subtype})`);
 				continue;
 			}
 			queryCtx.rateLimitStop = undefined;
@@ -1577,7 +1561,6 @@ async function deliverToolResults(c: QueryContext, results: McpResult[], steer: 
 		c.heldMs += hold;
 	}
 	if (steer) {
-		const preview = steer.map((b) => (b.type === "text" ? b.text : "[image]")).join(" ").slice(0, 60);
 		let delivered = false;
 		if (c.promptStream) {
 			const uuid = randomUUID();
@@ -1585,10 +1568,10 @@ async function deliverToolResults(c: QueryContext, results: McpResult[], steer: 
 			try {
 				await c.promptStream.push({ ...userMessage(steer, "next"), uuid });
 				delivered = true;
-				debug(`provider: steer written to Claude Code before tool result: ${preview}`);
+				debug(`provider: wrote ${steer.length} steer block(s) before tool result`);
 			} catch (error) {
 				c.pendingSteerUuids.delete(uuid);
-				debug("provider: steer push rejected; replaying after the query instead", error);
+				debug("provider: steer push rejected; replaying after the query instead");
 			}
 		}
 		if (!delivered) {
@@ -1603,7 +1586,7 @@ async function deliverToolResults(c: QueryContext, results: McpResult[], steer: 
 		if (id && c.pendingToolCalls.has(id)) {
 			const pending = c.pendingToolCalls.get(id)!;
 			c.pendingToolCalls.delete(id);
-			debug(`provider: resolving ${pending.toolName} [${id}]${result.isError ? " (error)" : ""}`, JSON.stringify(result.content).slice(0, 200));
+			debug(`provider: resolving ${pending.toolName} [${id}] blocks=${result.content.length} error=${!!result.isError}`);
 			pending.resolve(result);
 		} else if (id) {
 			c.pendingResults.set(id, result);
@@ -1831,7 +1814,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		`model=${cliModel} msgs=${context.messages.length} tools=${mcpTools.length}`,
 		`resume=${resumeSessionId?.slice(0, 8) ?? "none"} effort=${thinking.effort ?? (thinking.disabled ? "off" : "default")}`,
 		`append=${systemPromptAppend?.length ?? 0}ch persona=${personaStyle ? "output-style" : promptParts.personality ? "appended" : "none"} strictMcp=${strictMcpConfigEnabled} session=${sessionKey}${sideRequest ? " (side)" : ""}`,
-		`prompt=${promptText.slice(0, 60)}${promptBlocks ? " [+images]" : ""}`);
+		`promptLen=${promptText.length} promptBlocks=${promptBlocks?.length ?? 0}`);
 
 	// 3. Start SDK query and claim it for this context
 	let wasAborted = false;
@@ -1848,7 +1831,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		void sdkQuery.accountInfo().then((info) => {
 			const state = loadUsageState(USAGE_STATE_PATH);
 			if (recordAccount(state, info, accountObservationsSince)) saveUsageState(USAGE_STATE_PATH, state);
-		}).catch((e) => debug("accountInfo failed", e));
+		}).catch(() => debug("accountInfo failed"));
 	}
 
 	// 4. Capture context for abort handling
@@ -1913,7 +1896,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		.then(async ({ capturedSessionId }) => {
 			mirrorId = capturedSessionId ?? mirrorId;
 			if (retired) return;
-			debug(`provider: consumeQuery completed, stopReason=${queryCtx.turnOutput?.stopReason}, error=${queryCtx.turnOutput?.errorMessage}, aborted=${wasAborted}`);
+			debug(`provider: consumeQuery completed, stopReason=${queryCtx.turnOutput?.stopReason}, aborted=${wasAborted}`);
 
 			// --- Abort detection in normal completion path ---
 			if (wasAborted || options?.signal?.aborted) {
@@ -1970,7 +1953,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			try {
 				while (queryCtx.deferredUserMessages.length > 0 && !wasAborted) {
 					const steerPrompt = queryCtx.deferredUserMessages.shift()!;
-					debug(`provider: replaying deferred user message: ${steerPrompt.slice(0, 60)}`);
+					debug(`provider: replaying deferred user message (${steerPrompt.length} chars)`);
 					queryCtx.resetTurnState(model);
 
 					const resumeId = slot.s?.sessionId;
@@ -1985,7 +1968,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 					const contQuery = query({ prompt: steerPrompt, options: contOptions });
 					queryCtx.activeQuery = contQuery;
 
-					debug(`provider: continuation query, model=${cliModel}, resume=${resumeId.slice(0, 8)}, prompt=${steerPrompt.slice(0, 60)}`);
+					debug(`provider: continuation query, model=${cliModel}, resume=${resumeId.slice(0, 8)}, promptLen=${steerPrompt.length}`);
 
 					const contMeter = newTurnMeter("continuation");
 					try {
@@ -1996,7 +1979,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 							slot.s = { sessionId: sid, cursor: slot.s?.cursor ?? 0, cwd };
 						}
 					} catch (contError) {
-						debug(`provider: continuation query error:`, contError);
+						debug("provider: continuation query error");
 						break;
 					} finally {
 						contMeter.close();
@@ -2013,7 +1996,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		})
 		.catch((error) => {
 			if (retired) return;
-			debug(`provider: query error, model=${cliModel}, aborted=${Boolean(options?.signal?.aborted)}, error=`, error);
+			debug(`provider: query error, model=${cliModel}, aborted=${Boolean(options?.signal?.aborted)}`);
 			const aborted = wasAborted || Boolean(options?.signal?.aborted);
 			if ((aborted || queryCtx.extraUsageBlocked) && slot.s) {
 				slot.s = { ...slot.s, needsRebuild: true, forceRotate: true };
@@ -2042,7 +2025,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		.finally(() => {
 			teardown();
 			if (retired && mirrorId) {
-				try { deleteSession(mirrorId, cwd, process.env.CLAUDE_CONFIG_DIR); } catch (e) { debug("provider: could not delete retired mirror", e); }
+				try { deleteSession(mirrorId, cwd, process.env.CLAUDE_CONFIG_DIR); } catch { debug("provider: could not delete retired mirror"); }
 			} else if (!retired && ephemeral && slot.s) {
 				deleteSession(slot.s.sessionId, slot.s.cwd, process.env.CLAUDE_CONFIG_DIR);
 				debug(`provider: dropped side-request mirror ${slot.s.sessionId.slice(0, 8)} (${sessionKey})`);
@@ -2278,14 +2261,14 @@ async function liveAnthropicCatalog() {
 		const { models } = await createModelManager(anthropicModelManagerOptions()).refresh("offline");
 		if (models.length) return models;
 	} catch (err) {
-		debug(`catalog: OMP's cached Anthropic catalog unavailable, using the bundled one: ${err}`);
+		debug("catalog: OMP's cached Anthropic catalog unavailable, using the bundled one");
 	}
 	return getModels("anthropic");
 }
 
 export default async function (pi: ExtensionAPI) {
 	const config = loadConfig(process.cwd());
-	debug(`load: ${CLIENT_APP} module=${moduleInstanceId} config=${JSON.stringify(config)}`);
+	debug(`load: ${CLIENT_APP} module=${moduleInstanceId}`);
 	providerSettings = config.provider ?? {};
 	longContextSettings = {
 		plan: providerSettings.plan ?? "pro",
@@ -2308,7 +2291,7 @@ export default async function (pi: ExtensionAPI) {
 		debug(`${event}: clearing ${sessions.size} session mirror(s)`);
 		for (const [key, state] of sessions) {
 			if (!isSideConversation(key)) continue;
-			try { deleteSession(state.sessionId, state.cwd, process.env.CLAUDE_CONFIG_DIR); } catch (e) { debug(`${event}: could not delete side mirror ${state.sessionId.slice(0, 8)}:`, e); }
+			try { deleteSession(state.sessionId, state.cwd, process.env.CLAUDE_CONFIG_DIR); } catch { debug(`${event}: could not delete side mirror ${state.sessionId.slice(0, 8)}`); }
 		}
 		sessions.clear();
 		sideConversationMessages.clear();
@@ -2568,7 +2551,7 @@ export default async function (pi: ExtensionAPI) {
 						details: { prompt: askParams.prompt, executionTime, actions },
 					};
 				} catch (err) {
-					debug(`askClaude error: mode=${mode}, model=${askParams.model ?? "default"}, isolated=${isolated}, elapsed=${((Date.now() - start) / 1000).toFixed(1)}s, error=`, err);
+					debug(`askClaude error: mode=${mode}, isolated=${isolated}, elapsed=${((Date.now() - start) / 1000).toFixed(1)}s`);
 					const msg = errorMessage(err);
 					return {
 						content: [{ type: "text" as const, text: `Error: ${msg}` }],
