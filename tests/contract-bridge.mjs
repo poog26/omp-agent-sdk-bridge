@@ -234,10 +234,6 @@ console.log("ok   even the first interrupted turn rotates its mirror, without ac
 	assert.equal(broken.stopReason, "error");
 	assert.match(broken.errorMessage, /terminal result/);
 	assert.equal(broken.content[0]?.text, "partial reply");
-	const before = queries.length;
-	const warm = await registered.streamSimple(model, context, { ...options, maxTokens: 1 }).result();
-	assert.equal(warm.stopReason, "error");
-	assert.equal(queries.length, before, "an interrupted query's mirror cannot be warmed");
 	const summary = await run([assistant("partial summary")], { ...context, tools: [] });
 	assert.equal(summary.stopReason, "error");
 	assert.match(summary.errorMessage, /terminal result/);
@@ -430,9 +426,6 @@ console.log("ok   fresh queries recover from previous limit, upstream and Extra 
 	const call = await registered.streamSimple(model, start, options).result();
 	assert.equal(call.stopReason, "toolUse");
 	const oldQuery = queries.at(-1);
-	const warming = await registered.streamSimple(model, start, { ...options, maxTokens: 1 }).result();
-	assert.equal(warming.stopReason, "error", "an unfinished mirror cannot be warmed");
-	assert.equal(queries.at(-1), oldQuery, "do not send a Claude request to warm an unfinished mirror");
 	for (const handler of parent.extensions[0].handlers.get("session_compact")) {
 		await handler({ type: "session_compact", fromExtension: false }, { sessionManager: { getSessionId: () => options.sessionId } });
 	}
@@ -464,39 +457,6 @@ assert.match(oneShot.errorMessage, /Extra Usage/);
 assert.deepEqual(queries.at(-1).delivered, ["rate_limit_event"]);
 assert.equal(queries.at(-1).closed, true);
 console.log("ok   one-shot Extra Usage stops before subsequent response messages");
-
-__test.resetSharedSession();
-await run([
-	{ type: "system", subtype: "init", session_id: "11111111-2222-4333-8444-555555555555" },
-	assistant("ready"), success("ready"),
-]);
-const warmError = await run([
-	{ type: "rate_limit_event", rate_limit_info: { status: "rejected", rateLimitType: "five_hour" } },
-	{ type: "result", subtype: "error_during_execution", is_error: true, errors: ["usage limit reached"] },
-], context, { maxTokens: 1 });
-assert.equal(warmError.stopReason, "error");
-assert.match(warmError.errorMessage, /usage limit reached/);
-const warmOverage = await run([overage, success("must not continue")], context, { maxTokens: 1 });
-assert.equal(warmOverage.stopReason, "error");
-assert.match(warmOverage.errorMessage, /Extra Usage/);
-assert.deepEqual(queries.at(-1).delivered, ["rate_limit_event"]);
-const warmEmpty = await run([success("")], context, { maxTokens: 1 });
-assert.equal(warmEmpty.stopReason, "error");
-assert.match(warmEmpty.errorMessage, /cache-refresh usage/);
-const warmStart = { type: "stream_event", event: { type: "message_start", message: { usage: {
-	input_tokens: 2, cache_read_input_tokens: 100, cache_creation_input_tokens: 1000, output_tokens: 1,
-} } } };
-const rewrite = await run([warmStart, success("")], context, { maxTokens: 1 });
-assert.equal(rewrite.stopReason, "stop");
-assert.equal(rewrite.usage.cacheRead, 100);
-assert.equal(rewrite.usage.cacheWrite, 1000, "a rewrite cannot be reported as a cache hit");
-const lateOverage = await run([warmStart, overage, success("must not continue")], context, { maxTokens: 1 });
-assert.equal(lateOverage.stopReason, "error");
-assert.match(lateOverage.errorMessage, /Extra Usage/);
-assert.deepEqual(queries.at(-1).delivered, ["stream_event", "rate_limit_event"]);
-const warmEof = await run([warmStart], context, { maxTokens: 1 });
-assert.match(warmEof.errorMessage, /terminal result/);
-console.log("ok   cache refreshes report real writes and propagate early and late billing stops");
 
 const ask = parent.extensions[0].tools.get("AskClaude").definition;
 assert.equal(ask.approval, "read");
@@ -729,32 +689,64 @@ console.log("ok   /btw follow-ups resume their mirror until the main conversatio
 	const cwd = process.env.PI_CODING_AGENT_DIR;
 	const { runner, options } = await hostBinding(parent, SessionManager.create(cwd, join(agentDir, "journal-switch")));
 	const eligible = { ...context, messages: [{ role: "user", content: "history", timestamp: 1 }, ...context.messages] };
-	const priorEnv = process.env.OCB_FIXTURE_VALUE;
-	let main;
-	try {
-		process.env.OCB_FIXTURE_VALUE = "before";
-		await run([success("ready")], eligible, options);
-		main = sessionPath(queries.at(-1).options.resume, cwd);
-		process.env.OCB_FIXTURE_VALUE = "after";
-		const refreshed = await run([warmStart, success("")], eligible, { ...options, maxTokens: 1 });
-		assert.equal(refreshed.stopReason, "stop");
-		assert.equal(queries.at(-1).options.env.OCB_FIXTURE_VALUE, "after", "warm recipes don't keep a child environment snapshot");
-	} finally {
-		if (priorEnv === undefined) delete process.env.OCB_FIXTURE_VALUE;
-		else process.env.OCB_FIXTURE_VALUE = priorEnv;
-	}
+	await run([success("ready")], eligible, options);
+	const main = sessionPath(queries.at(-1).options.resume, cwd);
 	const sideOpts = { ...options, parentSessionId: options.sessionId, sessionId: `${options.sessionId}:side:conversation:btw:scope:0` };
 	await run([success("side")], eligible, sideOpts);
 	const sideFile = sessionPath(queries.at(-1).options.resume, cwd);
 	await runner.emit({ type: "session_switch", reason: "new" });
 	assert.equal(existsSync(main), true, "ordinary mirrors are retained");
 	assert.equal(existsSync(sideFile), false, "continued side mirrors are removed");
-	const before = queries.length;
-	const stale = await run([success("never requested")], eligible, { ...options, maxTokens: 1 });
-	assert.match(stale.errorMessage, /nothing to keep warm/);
-	assert.equal(queries.length, before, "a late replay after teardown must not spawn a fresh Claude turn");
 }
-console.log("ok   session switches evict warm recipes, drop side mirrors and retain ordinary mirrors");
+console.log("ok   session switches drop side mirrors and retain ordinary mirrors");
+{
+	const { supportsOutputTokenLimit } = await import("@oh-my-pi/pi-catalog/compat/output-limits");
+	assert.equal(supportsOutputTokenLimit(model), false, "OMP must not advertise a hard cap for this model");
+	const before = queries.length;
+	for (const [ctx, maxTokens] of [[context, 1], [{ ...context, tools: [] }, 64]]) {
+		const capped = await run([success("not sent")], ctx, { maxTokens });
+		assert.match(capped.errorMessage, /cannot enforce an output token cap/);
+		assert.equal(queries.length, before);
+	}
+	const { CacheWarmer } = await import("@oh-my-pi/pi-coding-agent/session/cache-warmer");
+	const onDecision = parent.extensions[0].handlers.get("cache_warming_decision")[0];
+	const decided = Promise.withResolvers();
+	let streams = 0;
+	const warmer = new CacheWarmer({
+		getMode: () => "streaming",
+		getPromptTokens: () => 100_000,
+		stream: (model, ctx, opts) => { streams++; return registered.streamSimple(model, ctx, opts); },
+		decide: async (event) => {
+			decided.resolve(event.action);
+			return (await onDecision(event, { model }))?.action ?? event.action;
+		},
+	});
+	const timeout = setTimeout(() => decided.reject(new Error("no warmer decision")), 2000);
+	try {
+		const warmModel = { ...model, promptCache: { short: 300 }, cost: { input: 4, output: 20, cacheRead: 0.4, cacheWrite: 5 } };
+		// Run the real decision at its scheduled slot without waiting for the cache TTL
+		// or racing the warmer's strict wall-clock expiry margin.
+		const schedule = globalThis.setTimeout;
+		let tick;
+		let timer;
+		globalThis.setTimeout = (task) => { tick = task; return timer = schedule(() => {}, 60_000); };
+		try {
+			warmer.start({ model: warmModel, context, options: { cacheRetention: "short" } }, () => undefined);
+		} finally {
+			globalThis.setTimeout = schedule;
+			clearTimeout(timer);
+		}
+		tick();
+		assert.equal(await decided.promise, "warm", "OMP otherwise would replay");
+		await new Promise(setImmediate);
+		assert.equal(streams, 0);
+		assert.equal(queries.length, before);
+	} finally {
+		clearTimeout(timeout);
+		warmer.cancel();
+	}
+}
+console.log("ok   bridge models reject hard output caps and stop a real OMP cache warmer before dispatch");
 {
 	const directory = join(agentDir, "journal-lifecycle");
 	const main = await hostBinding(parent, SessionManager.create(agentDir, directory));
@@ -862,7 +854,7 @@ console.log("ok   AskClaude fails closed under the owning session's Hide Secrets
 		const options = { sessionId: "billing-subscription" };
 		assert.equal((await run([success("verified")], context, options)).content[0]?.text, "verified");
 		accountInfo = { apiProvider: "firstParty", apiKeySource: "apiKeyHelper", subscriptionType: "pro" };
-		for (const [ctx, opts] of [[context, { sessionId: "billing-helper" }], [{ ...context, tools: [] }, {}], [context, { ...options, maxTokens: 1 }]]) {
+		for (const [ctx, opts] of [[context, { sessionId: "billing-helper" }], [{ ...context, tools: [] }, {}]]) {
 			const before = queries.length;
 			const failure = await run([success("must not run")], ctx, opts);
 			assert.match(failure.errorMessage, /billing.*subscription/i);

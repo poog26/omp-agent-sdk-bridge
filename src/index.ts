@@ -33,7 +33,6 @@ import { planThinking, type ThinkingPlan } from "./effort.js";
 import { askClaudeToolPolicy, resolveAskClaudeMode, type AskClaudeMode } from "./askclaude-tools.js";
 import { jsonSchemaToZodSchema } from "./typebox-to-zod.js";
 import { applyClaudeUsage, type UsageTarget } from "./usage.js";
-import { subscriptionWarmingAction } from "./cache-warming.js";
 import { cacheReadableAt } from "./cache-settle.js";
 import { buildUsageReport, loadUsageState, recordAccount, recordRateLimit } from "./usage-report.js";
 import { buildActionSummary, type ToolCallState } from "./askclaude-ui.js";
@@ -284,8 +283,6 @@ class BridgeSession {
 	sessions = new Map<string, SessionState>();
 	sideConversationMessages = new Map<string, string[]>();
 	pendingToolRecoveries = new Map<string, { toolIds: readonly string[]; error?: string }>();
-	warmRecipes = new Map<string, WarmRecipe>();
-	warmMessages = new WeakMap<object, Set<string>>();
 	lastCalls = new Map<string, PrevCall>();
 	rewrittenSessions = new Map<string, string>();
 	rolledBackSessions = new Map<string, number>();
@@ -492,142 +489,6 @@ function isErrorResult(message: SDKMessage): boolean {
 	return r.subtype !== "success" || r.is_error === true;
 }
 
-// --- Prompt-cache warming ---
-//
-// OMP's cache warmer (providers.cacheWarming) keeps a prompt-cache entry alive by
-// re-sending the last request with maxTokens 1 shortly before the entry expires.
-// Re-sent to the bridge as-is, it would be a new turn that writes into the session.
-// The bridge answers it with a side request that leaves nothing behind: a fork of
-// the session that is never saved (forkSession + persistSession: false), built with
-// the same model, system prompt and tools. It waits for the result so an
-// Extra Usage event that follows initial token counts can still stop it.
-
-interface WarmRecipe {
-	/** The last message of the request the entry belongs to; a replay carries the same one. */
-	lastMessage: Context["messages"][number];
-	mcpTools: Tool[];
-	options: Omit<NonNullable<Parameters<typeof query>[0]["options"]>, "env">;
-}
-
-const WARM_PROMPT = "Prompt-cache refresh sent automatically by the OMP bridge. No reply is needed.";
-const MAX_WARM_RECIPES = 32;
-
-function rememberWarmMessage(sessionKey: string, message: Context["messages"][number] | undefined): void {
-	if (!message) return;
-	const { warmMessages } = bridgeSession();
-	const keys = warmMessages.get(message);
-	if (keys) keys.add(sessionKey);
-	else warmMessages.set(message, new Set([sessionKey]));
-}
-
-function isWarmReplay(context: Context, options: SimpleStreamOptions | undefined, sessionKey: string): boolean {
-	if (options?.maxTokens !== 1) return false;
-	const message = context.messages[context.messages.length - 1];
-	return message !== undefined && bridgeSession().warmMessages.get(message)?.has(sessionKey) === true;
-}
-
-function cacheWarmStream(model: Model<any>, context: Context, sessionKey: string, options: SimpleStreamOptions | undefined, stream: AssistantMessageEventStream): AssistantMessageEventStream {
-	const recipe = bridgeSession().warmRecipes.get(sessionKey);
-	void runCacheWarm(model, sessionKey, recipe?.lastMessage === context.messages[context.messages.length - 1] ? recipe : undefined, options, stream);
-	return stream;
-}
-
-async function runCacheWarm(
-	model: Model<any>,
-	sessionKey: string,
-	recipe: WarmRecipe | undefined,
-	options: SimpleStreamOptions | undefined,
-	stream: AssistantMessageEventStream,
-): Promise<void> {
-	const owner = bridgeSession();
-	const epoch = owner.epoch;
-	const state = sessionSlot(sessionKey).s;
-	const output = newAssistantOutput(model, "", "stop");
-	let sdkQuery: ReturnType<typeof query> | undefined;
-	let limit: SDKRateLimitInfo | undefined;
-	let startedAt: number | undefined;
-	let completed = false;
-	const onAbort = () => { try { sdkQuery?.close(); } catch {} };
-	owner.stopQueries.add(onAbort);
-	try {
-		if (!recipe || !state?.completed || state.needsRebuild) throw new Error("claude-bridge: nothing to keep warm");
-		const { extraArgs = {}, ...base } = recipe.options;
-		const { "replay-user-messages": _replay, ...warmArgs } = extraArgs;
-		const warmContext = new QueryContext();
-		warmContext.toolsDisabled = true;
-		const mcpServers = buildMcpServers(recipe.mcpTools, warmContext);
-		const started = startQuery({
-			prompt: WARM_PROMPT,
-			options: {
-				...base,
-				env: childEnv(),
-				extraArgs: warmArgs,
-				...(mcpServers ? { mcpServers } : {}),
-				hooks: denyToolHooks,
-				resume: state.sessionId,
-				forkSession: true,
-				persistSession: false,
-				maxTurns: 1,
-				includePartialMessages: true,
-				...makeCliDebugOptions("cache-warm"),
-			},
-		});
-		sdkQuery = started.sdkQuery;
-		if (options?.signal?.aborted) onAbort();
-		else options?.signal?.addEventListener("abort", onAbort, { once: true });
-		await started.ready;
-		for await (const message of sdkQuery) {
-			if (options?.signal?.aborted) throw new Error("Operation aborted");
-			if (message.type === "rate_limit_event") {
-				const info = message.rate_limit_info;
-				limit = reportRateLimit(info) ?? limit;
-				if (isExtraUsage(info) && !providerSettings.allowExtraUsage) {
-					throw new Error(EXTRA_USAGE_STOP_MESSAGE);
-				}
-				continue;
-			}
-			if (message.type === "stream_event") {
-				const event = message.event;
-				if (event.type === "message_start") {
-					startedAt ??= Date.now();
-					updateUsage(output, event.message.usage as unknown as Record<string, unknown>, model);
-				} else if (event.type === "message_delta" && event.usage) {
-					updateUsage(output, event.usage as unknown as Record<string, unknown>, model);
-				}
-				continue;
-			}
-			if (message.type === "result") {
-				if (isErrorResult(message)) throw new Error(resultErrorText(message));
-				completed = true;
-				break;
-			}
-		}
-		if (options?.signal?.aborted) throw new Error("Operation aborted");
-		if (startedAt === undefined) throw new Error("Claude Code returned no cache-refresh usage");
-		if (!completed) throw new Error(INCOMPLETE_STREAM);
-		debug(`cache-warm: session=${state.sessionId.slice(0, 8)} cacheRead=${output.usage.cacheRead} cacheWrite=${output.usage.cacheWrite}`);
-		stream.push({ type: "start", partial: output });
-		stream.push({ type: "done", reason: "stop", message: output });
-	} catch (e) {
-		const aborted = Boolean(options?.signal?.aborted);
-		debug(`cache-warm: ${aborted ? "aborted" : "failed"}`);
-		output.stopReason = aborted ? "aborted" : "error";
-		output.errorMessage = aborted ? "Operation aborted" : explainRateLimitFailure(errorMessage(e), limit);
-		stream.push({ type: "error", reason: aborted ? "aborted" : "error", error: output });
-	} finally {
-		owner.stopQueries.delete(onAbort);
-		options?.signal?.removeEventListener("abort", onAbort);
-		try { sdkQuery?.close(); } catch {}
-		if (startedAt !== undefined) {
-			recordCall({ ts: startedAt, kind: "warm", model: model.id, session: sessionKey.slice(-8),
-				input: output.usage.input, output: output.usage.output, cacheRead: output.usage.cacheRead, cacheWrite: output.usage.cacheWrite,
-				...(output.stopReason === "stop" ? {} : { aborted: true }) }, epoch === owner.epoch ? sessionKey : undefined);
-		}
-		markStreamComplete(stream);
-		stream.end();
-	}
-}
-
 async function runOneShot(
 	model: Model<any>,
 	context: Context,
@@ -797,18 +658,13 @@ function recordCall(entry: LedgerEntry, sessionKey?: string, fingerprint?: Finge
 		if (rolledBack !== undefined) rolledBackSessions.delete(sessionKey);
 		const miss = detectMiss(prev, { startedAt: entry.ts, model: entry.model, tokens: entry, sync: entry.sync, fingerprint, historyRewritten, rolledBack }, ttl);
 		if (miss) entry.miss = miss;
-		if (entry.kind !== "warm") {
-			lastCalls.delete(sessionKey);
-			lastCalls.set(sessionKey, { startedAt: entry.ts, endedAt: Date.now(), prompt: promptTokens(entry), cacheWrite: entry.cacheWrite, model: entry.model, fingerprint, sync: entry.sync });
-			if (lastCalls.size > 128) {
-				const oldest = lastCalls.keys().next().value!;
-				lastCalls.delete(oldest);
-				rewrittenSessions.delete(oldest);
-				rolledBackSessions.delete(oldest);
-			}
-		} else if (prev?.model === entry.model && !entry.aborted && entry.cacheWrite === 0 && entry.cacheRead > 0 && entry.cacheRead >= prev.prompt) {
-			// A partial hit doesn't prove the old entry is still reusable.
-			prev.endedAt = Date.now();
+		lastCalls.delete(sessionKey);
+		lastCalls.set(sessionKey, { startedAt: entry.ts, endedAt: Date.now(), prompt: promptTokens(entry), cacheWrite: entry.cacheWrite, model: entry.model, fingerprint, sync: entry.sync });
+		if (lastCalls.size > 128) {
+			const oldest = lastCalls.keys().next().value!;
+			lastCalls.delete(oldest);
+			rewrittenSessions.delete(oldest);
+			rolledBackSessions.delete(oldest);
 		}
 	}
 	appendLedger(LEDGER_PATH, entry);
@@ -1726,10 +1582,11 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 
 function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStreamOptions | undefined, stream: AssistantMessageEventStream): AssistantMessageEventStream {
 	const owner = bridgeSession();
-	const { ctx, activeQueryContexts, pendingToolRecoveries, sideConversationMessages, warmRecipes } = owner;
+	const { ctx, activeQueryContexts, pendingToolRecoveries, sideConversationMessages } = owner;
 	const sessionKey = (options as { sessionId?: string } | undefined)?.sessionId ?? DEFAULT_SESSION_KEY;
-	// OMP's cache warmer re-sending the last request: refresh the cache, not a turn.
-	if (isWarmReplay(context, options, sessionKey)) return cacheWarmStream(model, context, sessionKey, options, stream);
+	if (options?.maxTokens !== undefined) {
+		throw new Error("claude-bridge: Claude Agent SDK cannot enforce an output token cap (maxTokens); no request was sent.");
+	}
 	// Compaction, titles, recaps and other side calls never touch a session mirror.
 	if (isOneShotCall(context)) {
 		void runOneShot(model, context, options, stream);
@@ -1778,14 +1635,6 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 		// e.g. "Wait interrupted by message." and went back to waiting.
 		const steer = lastMsgRole === "user" ? steerBlocks(context.messages) : null;
 		void deliverToolResults(resultCtx, allResults, steer);
-		// The request Claude Code sends next carries these results; a warm replay of it
-		// arrives with the same last message.
-		const recipe = warmRecipes.get(sessionKey);
-		if (recipe) {
-			recipe.lastMessage = context.messages[context.messages.length - 1];
-			rememberWarmMessage(sessionKey, recipe.lastMessage);
-		}
-
 		if (slot.s) slot.s.cursor = context.messages.length;
 		recordToolRound(slot, resultCtx, context.messages, allResults);
 		if (sideConversation) sideConversationMessages.set(sessionKey, messageFingerprints(context.messages));
@@ -1936,15 +1785,6 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 		const previous = slot.s;
 		slot.s = { sessionId: freshSessionId, cursor: 0, cwd };
 		if (!replacement && previous && previous.sessionId !== freshSessionId) removeMirror(previous.sessionId, previous.cwd);
-	}
-	// What a cache-warm refresh of this conversation must send to match its prefix.
-	if (persistent && !sideRequest && !syncResult.preserveSharedSession) {
-		const { resume: _r, sessionId: _s, mcpServers: _m, stderr: _stderr, debug: _debug, debugFile: _file, env: _env, ...warmOptions } = queryOptions;
-		const lastMessage = context.messages[context.messages.length - 1];
-		warmRecipes.delete(sessionKey);
-		warmRecipes.set(sessionKey, { lastMessage, mcpTools, options: warmOptions });
-		if (warmRecipes.size > MAX_WARM_RECIPES) warmRecipes.delete(warmRecipes.keys().next().value!);
-		rememberWarmMessage(sessionKey, lastMessage);
 	}
 	const epoch = owner.epoch;
 	// Each request Claude Code makes for this turn goes to the usage ledger.
@@ -2436,9 +2276,7 @@ export default async function (pi: ExtensionAPI) {
 		forceTwoHundredK: providerSettings.forceTwoHundredK,
 	};
 	MODELS = buildModels(await liveAnthropicCatalog(), providerSettings.excludeModels);
-	// The cache lifetime Claude Code is told to use (provider.promptCacheTtl), declared
-	// so OMP's cache warmer can refresh entries before they expire. Both tiers carry
-	// it: Claude Code, not OMP's retention setting, decides what is written.
+	// Display the actual cache lifetime Claude Code is told to use on either tier.
 	const cacheSeconds = promptCacheSeconds(providerSettings.promptCacheTtl);
 	const registeredModels = buildVariantModels(MODELS, longContextSettings)
 		.map((m) => cacheSeconds ? { ...m, promptCache: { short: cacheSeconds, long: cacheSeconds } } : m);
@@ -2456,7 +2294,6 @@ export default async function (pi: ExtensionAPI) {
 		owner.sessions.clear();
 		owner.sideConversationMessages.clear();
 		owner.pendingToolRecoveries.clear();
-		owner.warmRecipes.clear();
 		owner.lastCalls.clear();
 		owner.rewrittenSessions.clear();
 		owner.rolledBackSessions.clear();
@@ -2484,7 +2321,7 @@ export default async function (pi: ExtensionAPI) {
 	pi.on("before_provider_request", (event, ctx) => {
 		const claim = (event.payload as SessionClaim | undefined)?.[CLAIM_SESSION];
 		if (typeof claim !== "function") return;
-		owner.ctx = ctx;
+		owner.ctx ??= ctx;
 		claim(owner);
 	});
 	pi.on("session_switch", (event) => clearSessions(`session_switch:${event.reason}`));
@@ -2508,17 +2345,9 @@ export default async function (pi: ExtensionAPI) {
 		// The next request's cache miss follows from the rewrite; the ledger says so.
 		for (const key of lastCalls.keys()) rewrittenSessions.set(key, "OMP rewrote the history (compaction or /tree)");
 	};
-	// Idle cache warming on a Claude plan: see cache-warming.ts for why OMP's dollar floor
-	// is dropped for bridge turns. On an API key (or any non-Claude-login route) OMP decides.
-	pi.on("cache_warming_decision", (event, ctx) => {
-		if (ctx.model?.provider !== PROVIDER_ID || providerSettings.cacheWarming === "omp") return undefined;
-		const billing = providerSettings.billing ?? "inherit";
-		const onSubscription = billing === "subscription" || (billing === "inherit" && !authRouteNotice());
-		const action = subscriptionWarmingAction(event, onSubscription);
-		debug(`cache-warm decision: omp=${event.action} bridge=${action ?? "-"} p=${event.continuationProbability} miss=$${event.missCost.toFixed(4)} warm=$${event.warmCost.toFixed(4)}`);
-		return action ? { action } : undefined;
-	});
-
+	// A replay is priced for one generated token, which the SDK cannot enforce.
+	pi.on("cache_warming_decision", (event, ctx) =>
+		ctx.model?.provider === PROVIDER_ID && event.action === "warm" ? { action: "stop" } : undefined);
 	pi.on("session_compact", (event) => markRebuild(`session_compact:fromExtension=${event.fromExtension}`));
 	pi.on("session_tree", () => markRebuild("session_tree"));
 
@@ -2546,6 +2375,7 @@ export default async function (pi: ExtensionAPI) {
 		baseUrl: "claude-bridge",
 		apiKey: "not-used",
 		api: "claude-bridge",
+		rules: { "preserves-max-output-tokens": false, "stops-output-at-context-window": true },
 		models: registeredModels,
 		streamSimple: streamClaudeAgentSdk,
 		// OMP's Usage panel. Read from disk on each fetch so every OMP process shows
