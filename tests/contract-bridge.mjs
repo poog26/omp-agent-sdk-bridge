@@ -278,6 +278,43 @@ for (const trailingSteer of [false, true]) {
 console.log("ok   a failed tool round reports the error once and retry reuses completed results");
 
 {
+	const { sessionPath } = await import("../src/session-extend.ts");
+	for (const abortFirst of [false, true]) {
+		for (const trailingSteer of [false, true]) {
+			const id = `toolu_cold_${abortFirst}_${trailingSteer}`;
+			const opts = { sessionId: id, cwd: agentDir };
+			let call;
+			if (abortFirst) {
+				const controller = new AbortController();
+				messages = async function* (closed) { yield toolRequest(id); await closed; };
+				call = await registered.streamSimple(model, context, { ...opts, signal: controller.signal }).result();
+				assert.equal(call.stopReason, "toolUse");
+				controller.abort();
+				await new Promise(setImmediate);
+			} else {
+				call = { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id, name: "read", arguments: {} }], timestamp: 2 };
+			}
+			const history = [...context.messages, call, toolResult(id, "RECORDED RESULT")];
+			if (trailingSteer) history.push({ role: "user", content: "COLD STEER", timestamp: 4 });
+			const before = queries.length;
+			const reply = await run([success("Read the result")], { ...context, messages: history }, opts);
+			assert.equal(reply.content[0]?.text, "Read the result");
+			assert.equal(queries.length, before + 1);
+			const resumed = queries.at(-1);
+			const mirror = readFileSync(sessionPath(resumed.options.resume, opts.cwd), "utf8");
+			assert.match(mirror, /RECORDED RESULT/);
+			assert.doesNotMatch(mirror, /no tool result recorded/);
+			assert.equal(resumed.input[0].text, trailingSteer ? "COLD STEER" : "[continue]");
+		}
+	}
+	const before = queries.length;
+	const invalid = await run([success("not sent")], { ...context, messages: [...context.messages, toolResult("unpaired", "orphan")] });
+	assert.match(invalid.errorMessage, /do not match the preceding tool calls/);
+	assert.equal(queries.length, before);
+}
+console.log("ok   cold restore and post-abort retries feed validated results without rerunning tools");
+
+{
 	const resetsAt = Math.floor(Date.now() / 1000) + 2 * 86400;
 	const stale = resetsAt - 86400;
 	const info = { status: "rejected", rateLimitType: "seven_day", resetsAt,

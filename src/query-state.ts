@@ -16,6 +16,7 @@ export interface PendingToolCall {
 export class QueryContext {
 	// Query-scoped (fully isolated per query)
 	activeQuery: unknown | null = null;
+	sessionKey?: string;
 	/** Newest OMP history rewrite represented in this SDK query. */
 	historyRewriteAt = 0;
 	/** Stop this SDK query without ending OMP's turn, before replacing its history. */

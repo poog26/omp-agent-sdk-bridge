@@ -359,13 +359,20 @@ function convertAndImportMessages(
 	if (repaired.length) session.importMessages(repaired);
 }
 
-// Pi doesn't pass tool results directly — it appends them to the context and calls
-// the provider again. Thin wrapper over extract-tool-results.js that adds per-turn
-// debug logging at the extraction boundary.
-function extractAllToolResults(context: Context): McpResult[] {
-	const { results, stopIdx } = _extractAllToolResults(context.messages as unknown as Array<{ role: string; [key: string]: unknown }>);
-	debug(`extractAllToolResults: ${results.length} results from ${context.messages.length} msgs, stopped at index ${stopIdx}`);
-	return results;
+/** OMP carries results in history, including on the first call after reopening. */
+function toolResultTail(messages: Context["messages"]) {
+	const { results, stopIdx } = _extractAllToolResults(messages);
+	if (!results.length) return { results, ids: undefined };
+	const assistant = messages[stopIdx];
+	const ids = new Set(results.map((result) => result.toolCallId));
+	const calls = assistant?.role === "assistant"
+		? assistant.content.filter((block) => block.type === "toolCall") : [];
+	const callIds = new Set(calls.map((call) => call.id));
+	if (ids.has(undefined) || ids.has("") || ids.size !== results.length || callIds.size !== calls.length ||
+		callIds.size !== ids.size || calls.some((call) => !ids.has(call.id))) {
+		throw new Error("claude-bridge: tool results do not match the preceding tool calls.");
+	}
+	return { results, ids };
 }
 
 const CAPTURE_OPENING = "Automated capture turn — not a user reply; user has not responded to your previous turn.";
@@ -989,16 +996,11 @@ function mapToolArgs(
 // QueryContext lives in query-state.js so tests can import it without
 // activating the extension.
 
-function contextForToolResults(results: McpResult[]): QueryContext | undefined {
-	const { activeQueryContexts } = bridgeSession();
-	for (const result of results) {
-		const id = result.toolCallId;
-		if (!id) continue;
-		for (const queryCtx of activeQueryContexts) {
-			if (queryCtx.pendingToolCalls.has(id) || queryCtx.pendingResults.has(id) || queryCtx.turnToolCallIds.includes(id)) {
-				return queryCtx;
-			}
-		}
+function contextForToolResults(sessionKey: string, ids: ReadonlySet<string> | undefined): QueryContext | undefined {
+	if (!ids) return undefined;
+	for (const queryCtx of bridgeSession().activeQueryContexts) {
+		if (queryCtx.sessionKey === sessionKey && queryCtx.turnToolCallIds.length === ids.size &&
+			queryCtx.turnToolCallIds.every((id) => ids.has(id))) return queryCtx;
 	}
 	return undefined;
 }
@@ -1611,8 +1613,8 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 	debug(`provider: streamClaudeAgentSdk called, activeContexts=${activeQueryContexts.size}, lastMsgRole=${lastMsgRole}`);
 
 	const pendingRecovery = pendingToolRecoveries.get(sessionKey);
-	const allResults = activeQueryContexts.size > 0 || pendingRecovery ? extractAllToolResults(context) : [];
-	const resultCtx = allResults.length > 0 ? contextForToolResults(allResults) : undefined;
+	const { results: allResults, ids: resultIds } = toolResultTail(context.messages);
+	const resultCtx = contextForToolResults(sessionKey, resultIds);
 	// OMP carries this stamp on its normalized compaction summary. Read the actual
 	// provider context: an extension event may not have run yet, or may belong to
 	// another session. Keeping the old SDK query would ignore the summary entirely.
@@ -1644,10 +1646,9 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 
 	// A failed SDK query may have exited before OMP returned the results. Match
 	// those results even when OMP appends a steer after the batch.
-	const failedRound = !replacement && pendingRecovery &&
-		pendingRecovery.toolIds.length === allResults.length &&
-		pendingRecovery.toolIds.every((id) => allResults.some((result) => result.toolCallId === id))
-		? pendingRecovery : undefined;
+	const failedRound = !replacement && pendingRecovery && resultIds &&
+		pendingRecovery.toolIds.length === resultIds.size &&
+		pendingRecovery.toolIds.every((id) => resultIds.has(id)) ? pendingRecovery : undefined;
 	const lastMsg = context.messages[context.messages.length - 1];
 	if (failedRound?.error !== undefined) {
 		const error = failedRound.error;
@@ -1661,25 +1662,16 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 		return stream;
 	}
 	pendingToolRecoveries.delete(sessionKey);
-	if (!replacement && !failedRound && lastMsg?.role === "toolResult") {
-		if (slot.s) slot.s.cursor = context.messages.length;
-		if (sideConversation) sideConversationMessages.set(sessionKey, messageFingerprints(context.messages));
-		queueMicrotask(() => {
-			stream.push({ type: "done", reason: "stop", message: newAssistantOutput(model, "", "stop") });
-			markStreamComplete(stream);
-			stream.end();
-		});
-		return stream;
-	}
 
 	// --- Fresh query ---
 
 	// Routing and teardown own this context by identity, even between back-to-back turns.
 	const queryCtx = new QueryContext();
+	queryCtx.sessionKey = sessionKey;
 	replacement?.();
 	claimCurrentPiStream(stream, "fresh-query", queryCtx);
 	queryCtx.resetTurnState(model);
-	queryCtx.deliveredToolIds = failedRound?.toolIds;
+	queryCtx.deliveredToolIds = resultIds ? [...resultIds] : undefined;
 	queryCtx.historyRewriteAt = historyRewriteAt;
 
 	const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context, askClaudeToolName);
@@ -1705,7 +1697,7 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 	const { sessionId: resumeSessionId } = syncResult;
 	const freshSessionId = !persistent || resumeSessionId ? undefined : randomUUID();
 	const promptBlocks = extractUserPromptBlocks(context.messages);
-	let promptText = extractUserPrompt(context.messages) ?? ((replacement || failedRound) && lastMsgRole !== "user" ? "[continue]" : "");
+	let promptText = extractUserPrompt(context.messages) ?? (resultIds ? "[continue]" : "");
 
 	// Guard: empty prompt means the last context message isn't a user message.
 	// This should never happen with per-query state — dump diagnostics if it does.

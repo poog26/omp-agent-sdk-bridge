@@ -11,6 +11,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Block AskClaude when OMP’s Hide Secrets is enabled or cannot be checked, in both shared and isolated modes.
 - Keep Claude queries and mirrors scoped to their owning OMP session. Do not overwrite another process’s mirror or save Claude transcripts under `--no-session`.
 - Reject hard output-token caps the SDK cannot enforce, including automatic cache refreshes.
+- Resume a cold turn from its recorded tool results, or report a pairing error without rerunning tools.
 - Keep back-to-back Claude queries isolated and retry failed tool rounds without running their tools again.
 - Use the rejecting Claude query's reset time, distinguish credit requirements from timed limits, and reject malformed billing and permission opt-ins. Explicit billing modes also honor Windows environment-variable casing.
 - Never dispatch incomplete tool calls; side requests such as `/btw` cannot run tools or leave a Claude query waiting for their results.
