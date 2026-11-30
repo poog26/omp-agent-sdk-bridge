@@ -1,7 +1,7 @@
 // Offline SDK-boundary checks: real bridge registration, routing and stream consumption.
 // The SDK query boundary is replaced so these never contact Anthropic or spend usage.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mock } from "bun:test";
@@ -153,6 +153,50 @@ console.log("ok   an immediate successor retains its own MCP tool-result routing
 	assert.equal(queries.at(-1).options.debugFile, undefined, "routine debugging does not enable SDK captures");
 }
 console.log("ok   routine debug logs omit prompts, tool content, and CLI stderr");
+
+{
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const options = { sessionId: "checkpoint-recovery", cwd: agentDir };
+	const prior = { role: "user", content: "first question", timestamp: 1 };
+	const history = { ...context, messages: [prior, ...context.messages] };
+	const initial = await run([success("initial")], history, options);
+	const cleanId = queries.at(-1).options.resume;
+	const cleanPath = sessionPath(cleanId, agentDir);
+	appendFileSync(cleanPath, JSON.stringify({ type: "marker", sessionId: cleanId, note: "CLAUDE-ONLY RECORD" }) + "\n");
+	const followUp = { ...history, messages: [...history.messages, initial, { role: "user", content: "follow-up", timestamp: 3 }] };
+	const broken = await run((async function* () {
+		appendFileSync(cleanPath, '{"partial":');
+		yield assistant("partial turn");
+		throw new Error("offline transport lost");
+	})(), followUp, options);
+	assert.equal(broken.stopReason, "error");
+	assert.match(broken.errorMessage, /transport lost/);
+	const answer = await run([success("recovered")], followUp, options);
+	assert.equal(answer.content[0]?.text, "recovered");
+	const resumed = queries.at(-1).options.resume;
+	assert.notEqual(resumed, cleanId);
+	const mirror = readFileSync(sessionPath(resumed, agentDir), "utf8");
+	assert.match(mirror, /CLAUDE-ONLY RECORD/);
+	assert.doesNotMatch(mirror, /"partial"/);
+}
+console.log("ok   transport errors recover the last verified Claude-written checkpoint");
+
+{
+	const options = { sessionId: "premature-eof", cwd: agentDir };
+	const broken = await run([assistant("partial reply")], context, options);
+	assert.equal(broken.stopReason, "error");
+	assert.match(broken.errorMessage, /terminal result/);
+	assert.equal(broken.content[0]?.text, "partial reply");
+	const before = queries.length;
+	const warm = await registered.streamSimple(model, context, { ...options, maxTokens: 1 }).result();
+	assert.equal(warm.stopReason, "error");
+	assert.equal(queries.length, before, "an interrupted query's mirror cannot be warmed");
+	const summary = await run([assistant("partial summary")], { ...context, tools: [] });
+	assert.equal(summary.stopReason, "error");
+	assert.match(summary.errorMessage, /terminal result/);
+	assert.equal(summary.content[0]?.text, "partial summary");
+}
+console.log("ok   provider and one-shot turns reject EOF without a terminal result");
 
 for (const trailingSteer of [false, true]) {
 	const { sessionPath } = await import("../src/session-extend.ts");

@@ -632,6 +632,7 @@ async function runOneShot(
 
 		let assistantText = "";
 		let finalText = "";
+		let finished = false;
 		let errorText: string | undefined;
 		// The call's usage: priced onto the result so OMP's stats count compaction and titles too.
 		let resultUsage: Record<string, unknown> | undefined;
@@ -646,7 +647,10 @@ async function runOneShot(
 			} else if (message.type === "result") {
 				logServedContextWindow("one-shot", message, model);
 				if (isErrorResult(message)) errorText = resultErrorText(message);
-				else finalText = (message as any).result || assistantText;
+				else {
+					finished = true;
+					finalText = message.subtype === "success" ? message.result || assistantText : assistantText;
+				}
 				resultUsage = message.usage as unknown as Record<string, unknown>;
 				if (resultUsage) recordCall({ ts: startedAt, kind: "one-shot", model: model.id, ...tokensFromReport(resultUsage) });
 			} else if (message.type === "rate_limit_event") {
@@ -666,10 +670,10 @@ async function runOneShot(
 			return;
 		}
 		const text = finalText || assistantText;
-		if (errorText || !text.trim()) {
-			const msg = explainRateLimitFailure(errorText ?? "Claude Code returned empty text", limit);
+		if (errorText || !finished || !text.trim()) {
+			const msg = explainRateLimitFailure(errorText ?? (!finished ? INCOMPLETE_STREAM : "Claude Code returned empty text"), limit);
 			debug("one-shot: error result");
-			const failed = newAssistantOutput(model, "", "error", msg);
+			const failed = newAssistantOutput(model, !finished && !errorText ? assistantText : "", "error", msg);
 			if (resultUsage) updateUsage(failed, resultUsage, model);
 			stream.push({ type: "error", reason: "error", error: failed });
 			stream.end();
@@ -1423,11 +1427,15 @@ async function consumeQuery(
 	meter: QueryMeter,
 ): Promise<{ capturedSessionId?: string }> {
 	let capturedSessionId: string | undefined;
+	let completed = false;
 
 	for await (const message of sdkQuery) {
 		if (wasAborted() || queryCtx.extraUsageBlocked) break;
 		// Every request's usage, whether or not an OMP stream is open to show it.
-		if (message.type === "stream_event") meter.event(message.event);
+		if (message.type === "stream_event") {
+			meter.event(message.event);
+			if (message.event.type === "message_start") completed = false;
+		}
 
 		// Handled whether or not an OMP stream is open: after a tool call the stream is
 		// closed, and a failure or rate limit arriving then must still be recorded.
@@ -1448,8 +1456,8 @@ async function consumeQuery(
 			continue;
 		}
 		// Claude Code took in a steer: it no longer blocks closing the input.
-		if (message.type === "user" && (message as { isReplay?: boolean }).isReplay === true && (message as { uuid?: string }).uuid) {
-			queryCtx.pendingSteerUuids.delete((message as { uuid: string }).uuid);
+		if (message.type === "user" && "isReplay" in message && message.isReplay && message.uuid) {
+			if (queryCtx.pendingSteerUuids.delete(message.uuid)) completed = false;
 			continue;
 		}
 		if (message.type === "result") {
@@ -1459,12 +1467,15 @@ async function consumeQuery(
 			if (unseen) recordCall({ ts: Date.now(), kind: "unattributed", model: model.id, ...unseen });
 			// A result ends a turn, not necessarily the query: a steer not yet taken in
 			// starts another turn. Otherwise close the input so Claude Code exits.
-			if (isErrorResult(message) || queryCtx.pendingSteerUuids.size === 0) queryCtx.promptStream?.end();
+			const moreInput = queryCtx.pendingSteerUuids.size > 0 ||
+				(message.subtype === "success" && (message.queued_turn_count ?? 0) > 0);
+			if (isErrorResult(message) || !moreInput) queryCtx.promptStream?.end();
 			if (isErrorResult(message)) {
 				queryCtx.resultError = resultErrorText(message);
 				debug(`consumeQuery: error result (${message.subtype})`);
-				continue;
+				break;
 			}
+			completed = !moreInput;
 			queryCtx.rateLimitStop = undefined;
 		}
 		if (!queryCtx.currentPiStream || !queryCtx.turnOutput) continue;
@@ -1497,6 +1508,9 @@ async function consumeQuery(
 			sdkQuery.close();
 			break;
 		}
+	}
+	if (!completed && !wasAborted() && !queryCtx.extraUsageBlocked && !queryCtx.terminalToolTurn && !queryCtx.resultError) {
+		queryCtx.resultError = INCOMPLETE_STREAM;
 	}
 
 	// A request cut off by an abort or error still used the plan.
@@ -1840,8 +1854,9 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	const requestAbort = () => {
 		// interrupt() asks the CLI to stop gracefully; close() kills it immediately.
 		// Both are needed — interrupt alone lets the current API call finish.
-		void sdkQuery.interrupt().catch(() => {});
-		try { sdkQuery.close(); } catch {}
+		const active = queryCtx.activeQuery as Query | null;
+		void active?.interrupt().catch(() => {});
+		try { active?.close(); } catch {}
 	};
 	let tornDown = false;
 	const teardown = () => {
@@ -1921,7 +1936,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				const msg = explainRateLimitFailure(queryCtx.extraUsageBlocked ? EXTRA_USAGE_STOP_MESSAGE : queryCtx.resultError!, queryCtx.rateLimitStop);
 				// The CC process was cut off mid-turn (or errored): its JSONL is not a
 				// trustworthy continuation, so the next turn rebuilds from OMP's history.
-				if (slot.s) slot.s = { ...slot.s, needsRebuild: true, forceRotate: queryCtx.extraUsageBlocked };
+				if (slot.s) slot.s = { ...slot.s, needsRebuild: true, forceRotate: queryCtx.extraUsageBlocked || queryCtx.resultError === INCOMPLETE_STREAM || queryCtx.terminalToolTurn };
 				queryCtx.deferredUserMessages = [];
 				teardown();
 				failTurn(queryCtx, sessionKey, msg);
@@ -1946,7 +1961,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			} else if (sessionId) {
 				const cursor = Math.max(context.messages.length, queryCtx.latestCursor, slot.s?.cursor ?? 0);
 				debug(`provider: query done, session=${sessionId.slice(0, 8)}, cursor=${cursor}`);
-				slot.s = { sessionId, cursor, cwd, completed: true };
+				slot.s = { ...slot.s, sessionId, cursor, cwd, completed: true };
 			}
 
 			// --- Replay deferred user messages as continuation queries ---
@@ -1966,6 +1981,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 					const { sessionId: _freshId, ...baseOptions } = queryOptions;
 					const contOptions = { ...baseOptions, resume: resumeId, ...makeCliDebugOptions("continuation") };
 					const contQuery = query({ prompt: steerPrompt, options: contOptions });
+					sdkQuery.close();
 					queryCtx.activeQuery = contQuery;
 
 					debug(`provider: continuation query, model=${cliModel}, resume=${resumeId.slice(0, 8)}, promptLen=${steerPrompt.length}`);
@@ -1974,13 +1990,12 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 					try {
 						const { capturedSessionId: contSid } = await consumeQuery(contQuery, customToolNameToPi, model, () => retired || wasAborted, queryCtx, () => { try { contQuery.close(); } catch {} }, contMeter);
 						if (retired) return;
-						const sid = contSid ?? slot.s?.sessionId;
-						if (sid) {
-							slot.s = { sessionId: sid, cursor: slot.s?.cursor ?? 0, cwd };
+						if (wasAborted) throw new Error("Operation aborted");
+						if (queryCtx.extraUsageBlocked || queryCtx.resultError || queryCtx.terminalToolTurn) {
+							throw new Error(queryCtx.resultError ?? (queryCtx.extraUsageBlocked ? EXTRA_USAGE_STOP_MESSAGE : INCOMPLETE_STREAM));
 						}
-					} catch (contError) {
-						debug("provider: continuation query error");
-						break;
+						const sid = contSid ?? resumeId;
+						slot.s = { ...slot.s, sessionId: sid, cursor: slot.s?.cursor ?? 0, cwd, completed: true };
 					} finally {
 						contMeter.close();
 						contQuery.close();
@@ -1998,10 +2013,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			if (retired) return;
 			debug(`provider: query error, model=${cliModel}, aborted=${Boolean(options?.signal?.aborted)}`);
 			const aborted = wasAborted || Boolean(options?.signal?.aborted);
-			if ((aborted || queryCtx.extraUsageBlocked) && slot.s) {
+			if (slot.s && !syncResult.preserveSharedSession) {
 				slot.s = { ...slot.s, needsRebuild: true, forceRotate: true };
-			} else {
-				slot.s = null;
 			}
 			queryCtx.deferredUserMessages = [];
 			teardown();
