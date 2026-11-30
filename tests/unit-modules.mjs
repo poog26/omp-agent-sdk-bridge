@@ -41,6 +41,22 @@ test("apiKey billing requires a key; inherit leaves auth alone", () => {
 	assert.equal(ccChildEnv({ billing: "inherit" }, { ANTHROPIC_BASE_URL: "http://gw" }).ANTHROPIC_BASE_URL, "http://gw");
 });
 
+test("mixed-case billing variables follow Windows semantics without changing inherit", () => {
+	const parent = { Anthropic_Api_Key: "fixture", anthropic_auth_token: "fixture", Claude_Code_Use_Vertex: "1" };
+	const subscription = ccChildEnv({ billing: "subscription" }, parent);
+	const inherited = ccChildEnv({ billing: "inherit" }, parent);
+	const names = Object.keys(parent);
+	assert.deepEqual(names.filter((name) => Object.hasOwn(inherited, name)), names);
+	if (process.platform === "win32") {
+		assert.deepEqual(names.filter((name) => Object.hasOwn(subscription, name)), []);
+		const apiKey = ccChildEnv({ billing: "apiKey" }, parent);
+		assert.ok(Object.hasOwn(apiKey, "Anthropic_Api_Key"));
+	} else {
+		assert.deepEqual(names.filter((name) => Object.hasOwn(subscription, name)), names);
+		assert.throws(() => ccChildEnv({ billing: "apiKey" }, parent), /ANTHROPIC_API_KEY is not set/);
+	}
+});
+
 test("guards always win, the client app is named, parent CC session markers are dropped", () => {
 	const env = ccChildEnv({ clientApp: "omp-agent-sdk-bridge/1.0.0" }, {
 		DISABLE_AUTO_COMPACT: "0", CLAUDECODE: "1", CLAUDE_CODE_ENTRYPOINT: "cli", CLAUDE_CODE_SESSION_ID: "abc",

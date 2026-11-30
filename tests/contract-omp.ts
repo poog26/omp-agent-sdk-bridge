@@ -5,6 +5,7 @@
 // Needs bun: OMP's sources use bun text imports. This file only reads.
 
 import { join } from "node:path";
+import { ccChildEnv } from "../src/child-env.ts";
 
 const agentDir = process.env.OCB_CONTRACT_DIR;
 if (!agentDir) {
@@ -126,6 +127,20 @@ try {
 	check("a finished tool call has complete arguments and no partial JSON",
 		getStreamingPartialJson(streaming) === undefined && streaming.arguments.content === "Rain taps" && streaming.name === "write",
 		JSON.stringify(streaming));
+
+	if (process.platform === "win32") {
+		const env = { SystemRoot: process.env.SystemRoot, Anthropic_Api_Key: "fixture", Claude_Code_Use_Vertex: "1" };
+		const probe = `
+			const keys = Object.keys(process.env).map((name) => name.toUpperCase());
+			const expected = process.argv[1] !== "subscription";
+			process.exit(keys.includes("ANTHROPIC_API_KEY") === expected &&
+				keys.includes("CLAUDE_CODE_USE_VERTEX") === expected ? 0 : 1);
+		`;
+		for (const billing of ["subscription", "apiKey", "inherit"] as const) {
+			const child = Bun.spawnSync([process.execPath, "-e", probe, billing], { env: ccChildEnv({ billing }, env) });
+			check(`Windows ${billing} delivers the expected billing variable names to a child`, child.exitCode === 0);
+		}
+	}
 } catch (e) {
 	check("contract run", false, String((e as Error)?.stack ?? e));
 }

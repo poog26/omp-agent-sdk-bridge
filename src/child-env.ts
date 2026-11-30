@@ -80,8 +80,22 @@ export function ccChildEnv(opts: ChildEnvOptions = {}, parent: NodeJS.ProcessEnv
 	const billing = opts.billing ?? "inherit";
 	const env: NodeJS.ProcessEnv = { ...parent };
 	if (parent.CLAUDECODE) for (const name of PARENT_SESSION_VARS) delete env[name];
-	if (billing === "subscription") for (const name of NON_SUBSCRIPTION_AUTH_VARS) delete env[name];
-	if (billing === "apiKey" && !env.ANTHROPIC_API_KEY) {
+	let apiKeyName = "ANTHROPIC_API_KEY";
+	if (process.platform === "win32" && billing !== "inherit") {
+		// The copied environment is a plain object, unlike Windows' case-insensitive
+		// environment. Apply explicit billing choices to names, not their spelling.
+		for (const name in env) {
+			const normalized = name.toUpperCase();
+			if (billing === "subscription") {
+				if (NON_SUBSCRIPTION_AUTH_VARS.includes(normalized)) delete env[name];
+			} else if (normalized === "ANTHROPIC_API_KEY" && (!Object.hasOwn(env, apiKeyName) || name < apiKeyName)) {
+				apiKeyName = name;
+			}
+		}
+	} else if (billing === "subscription") {
+		for (const name of NON_SUBSCRIPTION_AUTH_VARS) delete env[name];
+	}
+	if (billing === "apiKey" && !env[apiKeyName]) {
 		throw new Error(
 			'claude-bridge: provider.billing is "apiKey" but ANTHROPIC_API_KEY is not set. ' +
 			'Export a Claude Console key, or set provider.billing to "subscription".',
