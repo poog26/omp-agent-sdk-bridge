@@ -5,7 +5,7 @@
 // whole conversation had to be written to the prompt cache again.
 
 import { randomUUID } from "crypto";
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "fs";
+import { closeSync, mkdirSync, openSync, readFileSync, statSync, writeFileSync } from "fs";
 import { dirname } from "path";
 import { getSessionPath, normalizeProjectPath, openSession, type Session } from "cc-session-io";
 import { convertPiMessages } from "./convert.js";
@@ -16,8 +16,11 @@ export function sessionPath(sessionId: string, cwd: string): string {
 
 export function sessionFileBytes(sessionId: string, cwd: string): number | undefined {
 	try {
-		const stat = statSync(sessionPath(sessionId, cwd));
+		const path = sessionPath(sessionId, cwd);
+		const stat = statSync(path);
 		if (!stat.isFile()) throw new Error("Claude mirror path is not a regular file");
+		// A stat can succeed for a regular file the SDK can't open (ACLs, mode bits).
+		closeSync(openSync(path, "r"));
 		return stat.size;
 	} catch (error) {
 		if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return undefined;
