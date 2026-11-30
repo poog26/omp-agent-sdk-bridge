@@ -9,8 +9,7 @@
 // The state is kept in a small JSON file (percentages, reset times, the account's
 // email and plan name; nothing secret) so the panel survives an OMP restart.
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "fs";
-import { dirname } from "path";
+import { readFileSync } from "node:fs";
 
 export interface ObservedWindow {
 	/** Fraction used, 0..1, as Claude Code reports it. */
@@ -71,7 +70,7 @@ export function recordRateLimit(state: UsageState, info: ReportedRateLimit | und
 	if (breakdown && typeof breakdown === "object") {
 		for (const [type, window] of Object.entries(breakdown as Record<string, unknown>)) {
 			const w = window as { utilization?: unknown; resetsAt?: unknown } | null;
-			if (!w || !isFraction(w.utilization)) continue;
+			if (Object.hasOwn(Object.prototype, type) || !w || !isFraction(w.utilization) || (state.windows[type]?.seenAt ?? 0) > now) continue;
 			state.windows[type] = {
 				utilization: w.utilization,
 				...(isFraction(w.resetsAt) ? { resetsAt: w.resetsAt } : {}),
@@ -80,7 +79,8 @@ export function recordRateLimit(state: UsageState, info: ReportedRateLimit | und
 			changed = true;
 		}
 	}
-	if (info.rateLimitType && isFraction(info.utilization)) {
+	if (info.rateLimitType && !Object.hasOwn(Object.prototype, info.rateLimitType) &&
+		isFraction(info.utilization) && (state.windows[info.rateLimitType]?.seenAt ?? 0) <= now) {
 		state.windows[info.rateLimitType] = {
 			utilization: info.utilization,
 			...(isFraction(info.resetsAt) ? { resetsAt: info.resetsAt } : {}),
@@ -191,23 +191,31 @@ export function buildUsageReport(provider: string, state: UsageState, now = Date
 }
 
 export function loadUsageState(path: string): UsageState {
+	const state = emptyUsageState();
 	try {
-		if (!existsSync(path)) return emptyUsageState();
 		const parsed = JSON.parse(readFileSync(path, "utf8"));
-		if (!parsed || typeof parsed !== "object" || typeof parsed.windows !== "object") return emptyUsageState();
-		return { windows: parsed.windows ?? {}, ...(parsed.account ? { account: parsed.account } : {}) };
-	} catch {
-		return emptyUsageState();
+		if (!parsed || typeof parsed !== "object") return state;
+		if (parsed.windows && typeof parsed.windows === "object" && !Array.isArray(parsed.windows)) {
+			for (const [type, value] of Object.entries(parsed.windows)) {
+				if (Object.hasOwn(Object.prototype, type) || !value || typeof value !== "object") continue;
+				const { utilization, seenAt, resetsAt, status } = value as Partial<ObservedWindow>;
+				if (!isFraction(utilization) || !isFraction(seenAt)) continue;
+				state.windows[type] = {
+					utilization, seenAt,
+					...(isFraction(resetsAt) ? { resetsAt } : {}),
+					...(typeof status === "string" ? { status } : {}),
+				};
+			}
+		}
+		const { email, subscriptionType } = parsed.account ?? {};
+		if (typeof email === "string" || typeof subscriptionType === "string") {
+			state.account = {
+				...(typeof email === "string" ? { email } : {}),
+				...(typeof subscriptionType === "string" ? { subscriptionType } : {}),
+			};
+		}
+	} catch (error) {
+		if (!(error instanceof SyntaxError) && !(error && typeof error === "object" && "code" in error && error.code === "ENOENT")) throw error;
 	}
-}
-
-export function saveUsageState(path: string, state: UsageState): void {
-	try {
-		mkdirSync(dirname(path), { recursive: true });
-		const tmp = `${path}.tmp`;
-		writeFileSync(tmp, JSON.stringify(state));
-		renameSync(tmp, path);
-	} catch {
-		// Display-only state: losing it just means the panel waits for the next turn.
-	}
+	return state;
 }

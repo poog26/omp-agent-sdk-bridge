@@ -28,6 +28,7 @@ try {
 	for (const [command, args] of [
 		["bun", ["tests/contract-omp.ts"]],
 		["bun", ["tests/contract-bridge.mjs"]],
+		["bun", ["tests/contract-usage-storage.mjs"]],
 		[process.execPath, ["--test", "tests/contract-config.mjs"]],
 	]) {
 		const run = spawnSync(command, args, {

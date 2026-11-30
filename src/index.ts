@@ -34,10 +34,11 @@ import { jsonSchemaToZodSchema } from "./typebox-to-zod.js";
 import { applyClaudeUsage, type UsageTarget } from "./usage.js";
 import { subscriptionWarmingAction } from "./cache-warming.js";
 import { cacheReadableAt } from "./cache-settle.js";
-import { buildUsageReport, loadUsageState, recordAccount, recordRateLimit, saveUsageState } from "./usage-report.js";
+import { buildUsageReport, loadUsageState, recordAccount, recordRateLimit } from "./usage-report.js";
 import { buildActionSummary, type ToolCallState } from "./askclaude-ui.js";
 import { explainRateLimitFailure, isExtraUsage, isPlanLimitMessage, newRateLimitTracker, rateLimitNotice } from "./rate-limit.js";
-import { QueryMeter, appendLedger, detectMiss, formatReport, formatTokens, promptTokens, readLedger, summarizeLedger, tokensFromReport, type Fingerprint, type LedgerEntry, type PrevCall, type SyncPath } from "./usage-ledger.js";
+import { QueryMeter, detectMiss, formatReport, formatTokens, promptTokens, readLedger, summarizeLedger, tokensFromReport, type Fingerprint, type LedgerEntry, type PrevCall, type SyncPath } from "./usage-ledger.js";
+import { appendLedger, updateUsageState } from "./usage-storage.js";
 import { instructionReader, INSTRUCTION_READ_TOOL } from "./instruction-reader.js";
 
 // OMP 19.2 replaced pi-tui: `Text` is gone and renderers return rows objects instead.
@@ -696,8 +697,8 @@ async function runOneShot(
 function reportRateLimit(info: SDKRateLimitInfo | undefined): SDKRateLimitInfo | undefined {
 	if (!info) return undefined;
 	debug(`rate_limit_event: status=${info.status} window=${info.rateLimitType ?? "-"} resetsAt=${info.resetsAt ?? "-"} utilization=${info.utilization ?? "-"} overage=${isExtraUsage(info)}`);
-	const state = loadUsageState(USAGE_STATE_PATH);
-	if (recordRateLimit(state, info)) saveUsageState(USAGE_STATE_PATH, state);
+	const seenAt = Date.now();
+	updateUsageState(USAGE_STATE_PATH, (state) => recordRateLimit(state, info, seenAt));
 	const notice = rateLimitNotice(info, rateLimitTracker, activeProvider?.());
 	if (notice) piUI?.notify(notice.message, notice.level);
 	if (info.status === "rejected" || info.errorCode === "credits_required" || (isExtraUsage(info) && !providerSettings.allowExtraUsage)) return info;
@@ -1882,8 +1883,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// Once per process: the account label for OMP's Usage panel, from the SDK's own accountInfo().
 		accountInfoRequested = true;
 		void sdkQuery.accountInfo().then((info) => {
-			const state = loadUsageState(USAGE_STATE_PATH);
-			if (recordAccount(state, info, accountObservationsSince)) saveUsageState(USAGE_STATE_PATH, state);
+			updateUsageState(USAGE_STATE_PATH, (state) => recordAccount(state, info, accountObservationsSince));
 		}).catch(() => debug("accountInfo failed"));
 	}
 
@@ -2437,7 +2437,10 @@ export default async function (pi: ExtensionAPI) {
 		// the latest figures Claude Code reported, whichever process ran the turn.
 		usage: {
 			id: PROVIDER_ID,
-			fetchUsage: async () => buildUsageReport(PROVIDER_ID, loadUsageState(USAGE_STATE_PATH)),
+			fetchUsage: async () => {
+				try { return buildUsageReport(PROVIDER_ID, loadUsageState(USAGE_STATE_PATH)); }
+				catch { return null; }
+			},
 		},
 	});
 

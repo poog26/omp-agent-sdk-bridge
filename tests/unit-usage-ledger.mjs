@@ -4,7 +4,7 @@ import { appendFileSync, mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 
-import { QueryMeter, appendLedger, detectMiss, formatReport, readLedger, summarizeLedger } from "../src/usage-ledger.ts";
+import { QueryMeter, detectMiss, formatReport, readLedger, summarizeLedger } from "../src/usage-ledger.ts";
 
 const FP = { system: "s1", tools: "t1", thinking: "k1" };
 const prev = (over = {}) => ({ endedAt: 1_000_000, prompt: 100_000, model: "claude-opus-5-5", fingerprint: FP, ...over });
@@ -148,9 +148,7 @@ test("the ledger reads back entries from a time on, skipping a torn line", () =>
 	const dir = mkdtempSync(join(tmpdir(), "ledger-"));
 	try {
 		const path = join(dir, "usage-ledger.jsonl");
-		appendLedger(path, { ts: 10, kind: "turn", model: "m", input: 1, cacheRead: 0, cacheWrite: 0, output: 0 });
-		appendLedger(path, { ts: 20, kind: "one-shot", model: "m", input: 2, cacheRead: 0, cacheWrite: 0, output: 0 });
-		appendFileSync(path, '{"ts": 30, "kind": "tu');
+		appendFileSync(path, '{"ts":10,"kind":"turn"}\n{"ts":20,"kind":"one-shot"}\n{"ts": 30, "kind": "tu');
 		assert.deepEqual(readLedger(path, 15).map((e) => e.kind), ["one-shot"]);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

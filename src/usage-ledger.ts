@@ -2,8 +2,7 @@
 // differences between reported and streamed main-loop usage.
 // Conversation requests are also checked for cache misses within the cache lifetime.
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync } from "fs";
-import { dirname } from "path";
+import { readFileSync } from "node:fs";
 import { CACHE_SETTLE_MS, LARGE_CACHE_WRITE_TOKENS } from "./cache-settle.js";
 
 export type CallKind = "turn" | "turn-summary" | "one-shot" | "warm" | "askclaude" | "unattributed";
@@ -205,17 +204,6 @@ export class QueryMeter {
 }
 
 // --- The ledger file ---
-
-const MAX_LEDGER_BYTES = 8 * 1024 * 1024;
-
-/** Append one entry; the file rolls over to `<path>.1` past 8 MB. Never throws. */
-export function appendLedger(path: string, entry: LedgerEntry): void {
-	try {
-		mkdirSync(dirname(path), { recursive: true });
-		if (existsSync(path) && statSync(path).size > MAX_LEDGER_BYTES) renameSync(path, `${path}.1`);
-		appendFileSync(path, JSON.stringify(entry) + "\n");
-	} catch { /* the ledger must never take a turn down */ }
-}
 
 /** Entries from `sinceMs` on, oldest first, including the rolled-over file. */
 export function readLedger(path: string, sinceMs = 0): LedgerEntry[] {

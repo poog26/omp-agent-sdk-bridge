@@ -1,0 +1,61 @@
+// The usage panel and ledger are shared by all OMP processes for one agent dir.
+// Use OMP's process-owned lock so a crash cannot strand either writer.
+import { withFileLockSync } from "@oh-my-pi/pi-utils";
+import { closeSync, mkdirSync, openSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { dirname } from "node:path";
+import type { LedgerEntry } from "./usage-ledger.js";
+import { loadUsageState, type UsageState } from "./usage-report.js";
+
+const failedPaths = new Set<string>();
+const MAX_LEDGER_BYTES = 8 * 1024 * 1024;
+const LOCK_WAIT = { retries: 25, retryDelayMs: 10 };
+const lastByte = Buffer.allocUnsafe(1); // accessed only inside synchronous writes
+
+function writeUsage(path: string, write: () => void): void {
+	try {
+		mkdirSync(dirname(path), { recursive: true });
+		withFileLockSync(path, write, LOCK_WAIT);
+		failedPaths.delete(path);
+	} catch {
+		if (failedPaths.has(path)) return;
+		failedPaths.add(path);
+		console.error(`claude-bridge: could not update ${path}; usage on disk may be stale`);
+	}
+}
+
+export function updateUsageState(path: string, update: (state: UsageState) => boolean): void {
+	writeUsage(path, () => {
+		const state = loadUsageState(path);
+		if (!update(state)) return;
+		const tmp = `${path}.${randomUUID()}.tmp`;
+		try {
+			writeFileSync(tmp, JSON.stringify(state), { flag: "wx", mode: 0o600 });
+			renameSync(tmp, path);
+		} catch (error) {
+			rmSync(tmp, { force: true });
+			throw error;
+		}
+	});
+}
+
+export function appendLedger(path: string, entry: LedgerEntry): void {
+	const line = `${JSON.stringify(entry)}\n`;
+	writeUsage(path, () => {
+		let size = statSync(path, { throwIfNoEntry: false })?.size ?? 0;
+		if (size > MAX_LEDGER_BYTES) {
+			renameSync(path, `${path}.1`);
+			size = 0;
+		}
+		const fd = openSync(path, "a+", 0o600);
+		try {
+			let prefix = "";
+			if (size > 0 && readSync(fd, lastByte, 0, 1, size - 1) === 1 && lastByte[0] !== 0x0a) {
+				prefix = "\n";
+			}
+			writeFileSync(fd, prefix + line);
+		} finally {
+			closeSync(fd);
+		}
+	});
+}
