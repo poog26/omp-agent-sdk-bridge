@@ -1,6 +1,8 @@
 // Environment for every Claude Code subprocess the bridge spawns (provider,
 // one-shot summaries, AskClaude). One builder so a guard is added once.
 
+import type { AccountInfo } from "@anthropic-ai/claude-agent-sdk";
+
 export type BillingMode = "subscription" | "apiKey" | "inherit";
 export type PromptCacheTtl = "5m" | "1h" | "default";
 
@@ -43,10 +45,35 @@ const PARENT_SESSION_VARS = [
 // Claude Code forbid removing or restricting any of its built-in auth methods, so the
 // bridge only *reports* them (authRouteNotice). "subscription" removes them, as the
 // user's own explicit choice.
-const NON_SUBSCRIPTION_AUTH_VARS = [
-	"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+const ROUTE_VARS = [
+	"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
 	"CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+	"CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD", "CLAUDE_CODE_USE_MANTLE",
 ];
+const NON_SUBSCRIPTION_AUTH_VARS = ["ANTHROPIC_API_KEY", ...ROUTE_VARS];
+
+function envName(name: string): string {
+	return process.platform === "win32" ? name.toUpperCase() : name;
+}
+
+function conflictingRoute(name: string, value: string | undefined): boolean {
+	if (!value || !ROUTE_VARS.includes(name)) return false;
+	if (name === "ANTHROPIC_BASE_URL") {
+		try { return new URL(value).origin !== "https://api.anthropic.com"; } catch { return true; }
+	}
+	return name.startsWith("CLAUDE_CODE_USE_") ? /^(1|true|yes|on)$/i.test(value) : true;
+}
+
+/** Only use metadata; never read a saved login, invoke a key helper, or report values. */
+export function checkBillingRoute(billing: Exclude<BillingMode, "inherit">, env: NodeJS.ProcessEnv, info: AccountInfo): void {
+	const conflict = Object.keys(env).find((name) => conflictingRoute(envName(name), env[name]));
+	const verified = !conflict && info.apiProvider === "firstParty" && (billing === "apiKey"
+		? info.apiKeySource === "ANTHROPIC_API_KEY"
+		: info.apiKeySource === "none" && Boolean(info.subscriptionType));
+	if (!verified) {
+		throw new Error(`claude-bridge: billing "${billing}" could not be verified${conflict ? ` (${envName(conflict)} conflicts)` : " from SDK account metadata"}; no prompt was sent.`);
+	}
+}
 
 export interface ChildEnvOptions {
 	billing?: BillingMode;
@@ -62,18 +89,14 @@ export interface ChildEnvOptions {
  * is Anthropic's own API is not a different route.
  */
 export function authRouteNotice(env: NodeJS.ProcessEnv = process.env): string | undefined {
-	const found = NON_SUBSCRIPTION_AUTH_VARS.filter((name) => {
-		const value = env[name];
-		if (!value) return false;
-		if (name === "ANTHROPIC_BASE_URL") {
-			try { return new URL(value).hostname !== "api.anthropic.com"; } catch { return true; }
-		}
-		return true;
-	});
+	const found: string[] = [];
+	for (const [key, value] of Object.entries(env)) {
+		const name = envName(key);
+		if ((name === "ANTHROPIC_API_KEY" && value) || conflictingRoute(name, value)) found.push(name);
+	}
 	if (!found.length) return undefined;
-	return `claude-bridge: ${found.join(", ")} ${found.length === 1 ? "is" : "are"} set, so Claude Code will use ` +
-		`${found.length === 1 ? "it" : "them"} instead of your Claude login (and bill accordingly). ` +
-		`Set provider.billing to "subscription" in claude-bridge.json to use only your Claude login.`;
+	return `claude-bridge: ${found.join(", ")} may route Claude Code away from your Claude login. ` +
+		`Set provider.billing to "subscription" to require SDK subscription metadata before sending a prompt.`;
 }
 
 export function ccChildEnv(opts: ChildEnvOptions = {}, parent: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
@@ -98,7 +121,7 @@ export function ccChildEnv(opts: ChildEnvOptions = {}, parent: NodeJS.ProcessEnv
 	if (billing === "apiKey" && !env[apiKeyName]) {
 		throw new Error(
 			'claude-bridge: provider.billing is "apiKey" but ANTHROPIC_API_KEY is not set. ' +
-			'Export a Claude Console key, or set provider.billing to "subscription".',
+			'Export a Claude Console key or choose a different billing mode.',
 		);
 	}
 	// Identify the bridge in Claude Code's User-Agent, the way the Agent SDK documents

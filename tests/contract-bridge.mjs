@@ -18,6 +18,8 @@ process.env.CLAUDE_BRIDGE_DEBUG = "1";
 process.env.CLAUDE_BRIDGE_DEBUG_PATH = debugPath;
 delete process.env.CLAUDE_BRIDGE_CLI_DEBUG;
 let messages = [];
+let accountInfo = {};
+let eagerPrompt = false;
 const queries = [];
 mock.module("@anthropic-ai/claude-agent-sdk", () => ({
 	createSdkMcpServer,
@@ -26,17 +28,21 @@ mock.module("@anthropic-ai/claude-agent-sdk", () => ({
 		const closed = Promise.withResolvers();
 		const batch = typeof messages === "function" ? messages(closed.promise) : messages;
 		const call = { options, closed: false, delivered: [], input: prompt };
+		const pull = async () => {
+			if (typeof prompt !== "string") call.input = (await prompt[Symbol.asyncIterator]().next()).value?.message.content;
+		};
+		call.pulled = eagerPrompt ? pull() : undefined;
 		queries.push(call);
 		return {
 			async *[Symbol.asyncIterator]() {
-				if (typeof prompt !== "string") call.input = (await prompt[Symbol.asyncIterator]().next()).value?.message.content;
+				await (call.pulled ?? pull());
 				for await (const message of batch) {
 					if (call.closed) return;
 					call.delivered.push(message.type);
 					yield message;
 				}
 			},
-			accountInfo: async () => ({}),
+			accountInfo: async () => accountInfo,
 			interrupt: async () => {},
 			close() { call.closed = true; closed.resolve(); },
 		};
@@ -722,4 +728,60 @@ console.log("ok   /btw follow-ups resume their mirror until the main conversatio
 	assert.equal(queries.length, before, "a late replay after teardown must not spawn a fresh Claude turn");
 }
 console.log("ok   session switches evict warm recipes, drop side mirrors and retain ordinary mirrors");
+{
+	const configPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
+	const original = readFileSync(configPath, "utf8");
+	const bindBilling = async (billing) => {
+		const config = JSON.parse(original);
+		config.provider = { ...config.provider, billing };
+		writeFileSync(configPath, JSON.stringify(config));
+		return (await bind()).extensions[0].tools.get("AskClaude").definition;
+	};
+	const savedKey = process.env.ANTHROPIC_API_KEY;
+	const savedToken = process.env.ANTHROPIC_AUTH_TOKEN;
+	try {
+		eagerPrompt = true;
+		process.env.ANTHROPIC_API_KEY = "fixture-key";
+		process.env.ANTHROPIC_AUTH_TOKEN = "fixture-bearer";
+		const apiAsk = await bindBilling("apiKey");
+		accountInfo = { apiProvider: "firstParty", apiKeySource: "ANTHROPIC_API_KEY" };
+		const apiFailure = await run([success("must not run")], context, { sessionId: "billing-bearer" });
+		assert.match(apiFailure.errorMessage, /billing.*apiKey/i);
+		const apiAskFailure = await apiAsk.execute("billing", { prompt: "must not run", isolated: true }, undefined, undefined, askContext);
+		assert.match(apiAskFailure.content[0].text, /billing.*apiKey/i);
+		delete process.env.ANTHROPIC_AUTH_TOKEN;
+		accountInfo = { apiProvider: "anthropicGoogleCloud" };
+		assert.match((await run([success("must not run")], { ...context, tools: [] })).errorMessage, /billing.*apiKey/i);
+
+		const subAsk = await bindBilling("subscription");
+		accountInfo = { apiProvider: "firstParty", apiKeySource: "none", subscriptionType: "pro" };
+		const options = { sessionId: "billing-subscription" };
+		assert.equal((await run([success("verified")], context, options)).content[0]?.text, "verified");
+		accountInfo = { apiProvider: "firstParty", apiKeySource: "apiKeyHelper", subscriptionType: "pro" };
+		for (const [ctx, opts] of [[context, { sessionId: "billing-helper" }], [{ ...context, tools: [] }, {}], [context, { ...options, maxTokens: 1 }]]) {
+			const before = queries.length;
+			const failure = await run([success("must not run")], ctx, opts);
+			assert.match(failure.errorMessage, /billing.*subscription/i);
+			assert.equal(queries.length, before + 1);
+			assert.equal(queries.at(-1).delivered.length, 0);
+			await queries.at(-1).pulled;
+			assert.equal(queries.at(-1).input, undefined, "the prompt remains behind the gate");
+		}
+		const subFailure = await subAsk.execute("billing", { prompt: "must not run", isolated: true }, undefined, undefined, askContext);
+		assert.match(subFailure.content[0].text, /billing.*subscription/i);
+		assert.equal(queries.at(-1).delivered.length, 0);
+		await queries.at(-1).pulled;
+		assert.equal(queries.at(-1).input, undefined);
+	} finally {
+		eagerPrompt = false;
+		accountInfo = {};
+		if (savedKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+		else process.env.ANTHROPIC_API_KEY = savedKey;
+		if (savedToken === undefined) delete process.env.ANTHROPIC_AUTH_TOKEN;
+		else process.env.ANTHROPIC_AUTH_TOKEN = savedToken;
+		writeFileSync(configPath, original);
+		await bind();
+	}
+}
+console.log("ok   explicit billing withholds prompts on conflicting environment and SDK routes");
 auth.close();

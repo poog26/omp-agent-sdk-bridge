@@ -10,7 +10,7 @@ An [Oh My Pi](https://omp.sh) extension that uses the official [Claude Agent SDK
 
 - **Claude in `/model`**: every Claude model in OMP's Anthropic catalog appears automatically (Fable, Opus, Sonnet, Haiku), including new ones from OMP's daily catalog refresh, at 1M wherever your plan includes it.
 - **Your OMP setup reaches Claude**: your `PERSONALITY.md`, skills, rules, AGENTS.md/context files and `APPEND_SYSTEM.md` are forwarded verbatim.
-- **No surprise billing**: a warning when your environment would bill something other than your Claude login, and the bridge stops a turn that would be billed to Extra Usage unless you opt in.
+- **Billing guardrails**: explicit billing modes check the SDK's reported route before sending your prompt, and the bridge stops on an Extra Usage event unless you opt in.
 - **AskClaude tool**: when another provider is active, delegate a review or question to Claude (read-only by default).
 
 Requires OMP ≥ 18.15 and a working Claude Code login. Made for OMP 19.3.0; tested on Windows 11 with OMP 19.1.1, 19.2.0 and 19.3.0 and Claude Code 2.1.308.
@@ -30,7 +30,7 @@ This fork stays inside Anthropic's published terms, and the design choices below
 | **Documented interfaces only** | Claude Code is configured only through options, CLI flags, settings and environment variables that Anthropic documents. Undocumented internal flags are never set, and a unit test enforces that for the environment. |
 | **For personal use** | The terms forbid *developers* offering claude.ai login to *their users*, or routing requests through other people's plans. Use this with your own login on your own machine. Don't host it for others or share a login. |
 
-Usage limits on Pro/Max/Ultra *"assume ordinary, individual usage of Claude Code and the Agent SDK"*, and Anthropic reserves the right to enforce without notice. If you want zero ambiguity, set `"billing": "apiKey"` and use a Claude Console key.
+Usage limits on Pro/Max/Ultra *"assume ordinary, individual usage of Claude Code and the Agent SDK"*, and Anthropic reserves the right to enforce without notice. For direct API billing, use `"billing": "apiKey"` with a Claude Console key.
 
 **Using it within the terms in OMP**
 
@@ -121,8 +121,8 @@ Kept **out** of bridge turns by default, because OMP owns these:
 
 ## Billing and limits
 
-- `provider.billing: "inherit"` (default) leaves Claude Code's environment as it is, so it chooses its login exactly as when you run `claude` yourself. If `ANTHROPIC_API_KEY`, a non-Anthropic `ANTHROPIC_BASE_URL` or a cloud-provider switch is set, the bridge warns once per session that requests will bill that instead of your Claude login.
-- `provider.billing: "subscription"` removes `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` and cloud-provider switches from Claude Code's environment, so a key exported for some other tool can't silently redirect (and bill) the bridge. `"apiKey"` requires a Claude Console key; `"inherit"` passes the environment through unchanged.
+- `provider.billing: "inherit"` (default) leaves Claude Code's authentication environment alone. If known API key, custom endpoint or cloud-provider variables are set, the bridge warns that they may affect billing.
+- `provider.billing: "subscription"` removes known competing route variables from the child environment. The bridge sends the prompt only if the SDK reports its first-party backend, a subscription, and no API key. `provider.billing: "apiKey"` requires a Claude Console key in `ANTHROPIC_API_KEY` and checks that the SDK reports that source on its first-party backend. Conflicting or missing metadata stops the request. This check is based on what the SDK reports, not an invoice or a guarantee about endpoint changes the SDK doesn't report.
 - Rate-limit toasts at 80%+ of a window (5-hour / weekly), with the real reset time.
 - **OMP's Usage panel** (`/usage`, `omp usage`) lists *Claude Bridge* with your 5-hour and weekly limits and your account. The figures are the ones Claude Code reports with each Claude turn, so they update when you use Claude rather than on a timer. The bridge never reads your login to ask Anthropic for them.
 - **Cost shown in the footer and stats** is an *API-equivalent estimate*: each turn's tokens priced at OMP's list prices for the Claude model, the same way OMP prices every other model. Your Claude plan doesn't bill per token, so this is what the usage would cost on the API, not a charge. Cache writes are priced at the 5-minute or 1-hour rate Claude Code reports.

@@ -27,7 +27,7 @@ import { makePromptStream, userMessage } from "./prompt-stream.js";
 import { loadConfig, type Config, type ForwardSettings } from "./config.js";
 import { composeAppend, extractOmpPromptParts, isAgentPrompt } from "./omp-prompt.js";
 import { ensurePersonaStyle, type PersonaStyle } from "./persona-style.js";
-import { authRouteNotice, ccChildEnv, promptCacheSeconds } from "./child-env.js";
+import { authRouteNotice, ccChildEnv, checkBillingRoute, promptCacheSeconds } from "./child-env.js";
 import { planThinking, type ThinkingPlan } from "./effort.js";
 import { askClaudeToolPolicy, resolveAskClaudeMode, type AskClaudeMode } from "./askclaude-tools.js";
 import { jsonSchemaToZodSchema } from "./typebox-to-zod.js";
@@ -169,6 +169,31 @@ function cliModelFor(model: { id: string }): string {
 
 function childEnv(): NodeJS.ProcessEnv {
 	return ccChildEnv({ billing: providerSettings.billing, clientApp: CLIENT_APP, promptCacheTtl: providerSettings.promptCacheTtl });
+}
+
+/** The SDK exposes initialization/account metadata independently of streaming input.
+ * Keep every user message parked until the same subprocess reports its route. */
+function startQuery(args: Parameters<typeof query>[0]) {
+	const billing = providerSettings.billing ?? "inherit";
+	if (billing === "inherit") return { sdkQuery: query(args), ready: undefined };
+	const input = args.prompt;
+	const gated = async function* () {
+		// A transport may pull synchronously inside query(), before ready is assigned.
+		await Promise.resolve();
+		if (!await ready.catch(() => false)) return;
+		if (typeof input === "string") yield userMessage(input);
+		else yield* input;
+	};
+	const sdkQuery = query({ ...args, prompt: gated() });
+	const ready = sdkQuery.accountInfo().catch(() => {
+		throw new Error(`claude-bridge: billing "${billing}" could not be verified from SDK account metadata; no prompt was sent.`);
+	}).then((account) => {
+		checkBillingRoute(billing, args.options?.env ?? {}, account);
+		return true;
+	});
+	// The consumer observes the rejection even if the SDK never pulls input.
+	void ready.catch(() => {});
+	return { sdkQuery, ready };
 }
 
 // Claude Code settings applied to every bridge-spawned process (flag tier, so they
@@ -515,7 +540,7 @@ async function runCacheWarm(
 		const warmContext = new QueryContext();
 		warmContext.toolsDisabled = true;
 		const mcpServers = buildMcpServers(recipe.mcpTools, warmContext);
-		sdkQuery = query({
+		const started = startQuery({
 			prompt: WARM_PROMPT,
 			options: {
 				...base,
@@ -531,8 +556,10 @@ async function runCacheWarm(
 				...makeCliDebugOptions("cache-warm"),
 			},
 		});
+		sdkQuery = started.sdkQuery;
 		if (options?.signal?.aborted) onAbort();
 		else options?.signal?.addEventListener("abort", onAbort, { once: true });
+		await started.ready;
 		for await (const message of sdkQuery) {
 			if (options?.signal?.aborted) throw new Error("Operation aborted");
 			if (message.type === "rate_limit_event") {
@@ -616,7 +643,7 @@ async function runOneShot(
 		if (thinking.display) extraArgs["thinking-display"] = thinking.display;
 		debug(`one-shot: spawn model=${cliModel} registered=${model.id} msgs=${context.messages.length} effort=${thinking.effort ?? (thinking.disabled ? "off" : "default")} promptLen=${promptText.length}`);
 
-		sdkQuery = query({
+		const started = startQuery({
 			prompt: promptText,
 			options: {
 				cwd,
@@ -637,11 +664,13 @@ async function runOneShot(
 				...makeCliDebugOptions("one-shot"),
 			},
 		});
+		sdkQuery = started.sdkQuery;
 
 		if (options?.signal) {
 			if (options.signal.aborted) onAbort();
 			else options.signal.addEventListener("abort", onAbort, { once: true });
 		}
+		await started.ready;
 
 		let assistantText = "";
 		let finalText = "";
@@ -1773,7 +1802,9 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	const cwd = (options as { cwd?: string } | undefined)?.cwd ?? process.cwd();
 	if (sideConversation) checkSideConversation(slot, sessionKey, context.messages.slice(0, -1));
 	let syncResult: SyncResult;
+	let env: NodeJS.ProcessEnv;
 	try {
+		env = childEnv();
 		syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModelFor(model), sessionKey, replacement !== undefined);
 	} catch (error) {
 		failTurn(queryCtx, sessionKey, errorMessage(error));
@@ -1831,7 +1862,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 
 	const queryOptions: NonNullable<Parameters<typeof query>[0]["options"]> = {
 		cwd,
-		env: childEnv(),
+		env,
 		// Claude Code's built-in tools are off: OMP executes every tool, served over MCP.
 		tools: [],
 		// Least privilege: only OMP's MCP tools are allowed, everything else is denied
@@ -1906,7 +1937,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	let mirrorId = resumeSessionId ?? freshSessionId!;
 	queryCtx.mirrorSessionId = mirrorId;
 	const accountObservationsSince = Date.now();
-	const sdkQuery = query({ prompt: promptStream.stream, options: queryOptions });
+	const { sdkQuery, ready } = startQuery({ prompt: promptStream.stream, options: queryOptions });
 	queryCtx.activeQuery = sdkQuery;
 	activeQueryContexts.add(queryCtx);
 	if (!accountInfoRequested) {
@@ -1980,7 +2011,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	};
 
 	// Background consumer — runs until query ends
-	consumeQuery(sdkQuery, customToolNameToPi, model, () => retired || wasAborted || epoch !== sessionEpoch, queryCtx, stopForExtraUsage, turnMeter)
+	(ready ?? Promise.resolve()).then(() =>
+		consumeQuery(sdkQuery, customToolNameToPi, model, () => retired || wasAborted || epoch !== sessionEpoch, queryCtx, stopForExtraUsage, turnMeter))
 		.then(async ({ capturedSessionId }) => {
 			mirrorId = capturedSessionId ?? mirrorId;
 			if (retired) return;
@@ -2053,13 +2085,14 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 					const { sessionId: _freshId, ...baseOptions } = queryOptions;
 					const contOptions = { ...baseOptions, resume: resumeId, ...makeCliDebugOptions("continuation") };
 					sdkQuery.close();
-					const contQuery = query({ prompt: steerPrompt, options: contOptions });
+					const { sdkQuery: contQuery, ready: continuationReady } = startQuery({ prompt: steerPrompt, options: contOptions });
 					queryCtx.activeQuery = contQuery;
 
 					debug(`provider: continuation query, model=${cliModel}, resume=${resumeId.slice(0, 8)}, promptLen=${steerPrompt.length}`);
 
 					const contMeter = newTurnMeter("continuation");
 					try {
+						await continuationReady;
 						const { capturedSessionId: contSid } = await consumeQuery(contQuery, customToolNameToPi, model, () => retired || wasAborted, queryCtx, () => { try { contQuery.close(); } catch {} }, contMeter);
 						if (retired) return;
 						if (wasAborted || epoch !== sessionEpoch) throw new Error("Operation aborted");
@@ -2204,7 +2237,7 @@ async function promptAndWait(
 		`isolated=${options.isolated ?? false} resume=${resumeSessionId?.slice(0, 8) ?? "none"}`,
 		`append=${append?.length ?? 0}ch promptLen=${prompt.length}`);
 
-	const sdkQuery = query({
+	const { sdkQuery, ready } = startQuery({
 		prompt,
 		options: {
 			cwd,
@@ -2247,6 +2280,7 @@ async function promptAndWait(
 	try {
 		signal?.addEventListener("abort", close, { once: true });
 		if (signal?.aborted) throw new Error("AskClaude cancelled");
+		await ready;
 		for await (const message of sdkQuery) {
 			if (signal?.aborted) break;
 			sdkMessageCount++;
