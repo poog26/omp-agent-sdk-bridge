@@ -918,7 +918,8 @@ console.log("ok   session switches drop side mirrors and retain ordinary mirrors
 	}
 	const { CacheWarmer } = await import("@oh-my-pi/pi-coding-agent/session/cache-warmer");
 	const onDecision = parent.extensions[0].handlers.get("cache_warming_decision")[0];
-	const decided = Promise.withResolvers();
+	let decided = Promise.withResolvers();
+	let pendingDecision;
 	let streams = 0;
 	const warmer = new CacheWarmer({
 		getMode: () => "streaming",
@@ -926,6 +927,7 @@ console.log("ok   session switches drop side mirrors and retain ordinary mirrors
 		stream: (model, ctx, opts) => { streams++; return registered.streamSimple(model, ctx, opts); },
 		decide: async (event) => {
 			decided.resolve(event.action);
+			if (pendingDecision) return pendingDecision.promise;
 			return (await onDecision(event, { model }))?.action ?? event.action;
 		},
 	});
@@ -935,26 +937,41 @@ console.log("ok   session switches drop side mirrors and retain ordinary mirrors
 		// Run the real decision at its scheduled slot without waiting for the cache TTL
 		// or racing the warmer's strict wall-clock expiry margin.
 		const schedule = globalThis.setTimeout;
-		let tick;
-		let timer;
-		globalThis.setTimeout = (task) => { tick = task; return timer = schedule(() => {}, 60_000); };
-		try {
-			warmer.start({ model: warmModel, context, options: { cacheRetention: "short" } }, () => undefined);
-		} finally {
-			globalThis.setTimeout = schedule;
-			clearTimeout(timer);
-		}
-		tick();
+		const startAtScheduledSlot = () => {
+			let tick;
+			let timer;
+			globalThis.setTimeout = (task) => { tick = task; return timer = schedule(() => {}, 60_000); };
+			try {
+				warmer.start({ model: warmModel, context, options: { cacheRetention: "short" } }, () => undefined);
+			} finally {
+				globalThis.setTimeout = schedule;
+				clearTimeout(timer);
+			}
+			tick();
+		};
+		startAtScheduledSlot();
 		assert.equal(await decided.promise, "warm", "OMP otherwise would replay");
 		await new Promise(setImmediate);
 		assert.equal(streams, 0);
+		assert.equal(queries.length, before);
+		// Cancel while OMP is waiting on an extension decision. Even approving the
+		// stale decision must not dispatch a refresh.
+		decided = Promise.withResolvers();
+		pendingDecision = Promise.withResolvers();
+		startAtScheduledSlot();
+		await new Promise(setImmediate);
+		assert.equal(await Promise.race([decided.promise, Promise.resolve(undefined)]), "warm");
+		warmer.cancel();
+		pendingDecision.resolve("warm");
+		await new Promise(setImmediate);
+		assert.equal(streams, 0, "late approval cannot replay after cancellation");
 		assert.equal(queries.length, before);
 	} finally {
 		clearTimeout(timeout);
 		warmer.cancel();
 	}
 }
-console.log("ok   bridge models reject hard output caps and stop a real OMP cache warmer before dispatch");
+console.log("ok   bridge models reject hard caps and a real OMP warmer cannot dispatch after veto or cancellation");
 {
 	const directory = join(agentDir, "journal-lifecycle");
 	const main = await hostBinding(parent, SessionManager.create(agentDir, directory));
