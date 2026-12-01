@@ -25,15 +25,20 @@ try {
 	}));
 	writeFileSync(join(bridgeDir, "skill", "SKILL.md"), "SKILL FIXTURE BODY\n");
 	writeFileSync(join(bridgeDir, "skill", "reference.txt"), "REFERENCE FIXTURE BODY\n");
-	for (const [command, args] of [
+	// The bridge's real /move contract rediscovers globally installed extensions.
+	const bridgeHome = {
+		HOME: bridgeDir, USERPROFILE: bridgeDir,
+		XDG_DATA_HOME: bridgeDir, XDG_STATE_HOME: bridgeDir, XDG_CACHE_HOME: bridgeDir,
+	};
+	for (const [command, args, env] of [
 		["bun", ["tests/contract-omp.ts"]],
-		["bun", ["tests/contract-bridge.mjs"]],
+		["bun", ["tests/contract-bridge.mjs"], bridgeHome],
 		["bun", ["tests/contract-mirror-ownership.mjs"]],
 		["bun", ["tests/contract-usage-storage.mjs"]],
 		[process.execPath, ["--test", "tests/contract-config.mjs"]],
 	]) {
 		const run = spawnSync(command, args, {
-			cwd: root, stdio: "inherit", env: { ...process.env, OCB_CONTRACT_DIR: dir },
+			cwd: root, stdio: "inherit", env: { ...process.env, ...env, OCB_CONTRACT_DIR: dir },
 		});
 		process.exitCode = run.status ?? 1;
 		if (process.exitCode !== 0) break;
