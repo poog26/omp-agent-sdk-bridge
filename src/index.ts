@@ -452,22 +452,28 @@ function systemPromptText(systemPrompt: Context["systemPrompt"] | string | undef
 }
 
 
-// --- One-shot calls (compaction, titles, recaps, handoffs, /btw) ---
-//
-// OMP makes tool-less side calls through the active model: compaction summaries
-// (same sessionId as the live conversation), titles, idle recaps, handoffs. They
-// must never touch the conversation's Claude Code session, so they run as an
-// isolated, non-persisted, single-turn Claude Code query with OMP's own system
-// prompt for that call. Routing them here replaces the old session_before_compact
-// takeover, which raced OMP's extension-handler timeout.
+// --- One-shot calls (compaction, titles, recaps, handoffs) ---
 
-/** True for calls that are not a turn of the main agent loop. */
-function isOneShotCall(context: Context): boolean {
-	return !context.tools?.length || !isAgentPrompt(context.systemPrompt);
-}
-
-/** The whole transcript as one prompt: the last user turn verbatim, earlier turns labelled. */
-function oneShotPrompt(messages: Context["messages"]): string {
+/** The whole transcript as one prompt, retaining image blocks in their original order. */
+function oneShotPrompt(messages: Context["messages"]): string | ContentBlockParam[] {
+	const image = (block: unknown): block is { type: "image"; data: string; mimeType: Base64ImageSource["media_type"] } => {
+		const value = block as { type?: string; mimeType?: string; data?: string } | null;
+		return value?.type === "image" && Boolean(value.data) && /^(image\/(jpeg|png|gif|webp))$/.test(value.mimeType ?? "");
+	};
+	const label: Record<string, string> = { user: "User", developer: "System note", assistant: "Assistant", toolResult: "Tool result" };
+	if (messages.some((m) => Array.isArray(m.content) && m.content.some(image))) {
+		const blocks: ContentBlockParam[] = [];
+		for (const message of messages) {
+			if (messages.length > 1) blocks.push({ type: "text", text: `## ${label[message.role] ?? message.role}\n` });
+			const content = typeof message.content === "string" ? [{ type: "text" as const, text: message.content }] : message.content;
+			for (const block of content) {
+				if (image(block)) blocks.push({ type: "image", source: { type: "base64", media_type: block.mimeType, data: block.data } });
+				else if (block.type === "text" && block.text) blocks.push({ type: "text", text: block.text });
+				else if (block.type === "toolCall") blocks.push({ type: "text", text: `[tool call ${block.name} ${JSON.stringify(block.arguments)}]` });
+			}
+		}
+		return blocks;
+	}
 	const text = (m: Context["messages"][number]): string => {
 		if (m.role === "assistant") {
 			return (Array.isArray(m.content) ? m.content : [])
@@ -478,7 +484,6 @@ function oneShotPrompt(messages: Context["messages"]): string {
 		return typeof content === "string" ? content : messageContentToText(content as any);
 	};
 	if (messages.length === 1) return text(messages[0]);
-	const label: Record<string, string> = { user: "User", developer: "System note", assistant: "Assistant", toolResult: "Tool result" };
 	return messages.map((m) => `## ${label[m.role] ?? m.role}\n${text(m)}`).join("\n\n");
 }
 
@@ -514,18 +519,18 @@ async function runOneShot(
 	owner.stopQueries.add(onAbort);
 
 	try {
-		const promptText = oneShotPrompt(context.messages);
-		if (!promptText.trim()) throw new Error("claude-bridge: one-shot call has an empty prompt");
+		const prompt = oneShotPrompt(context.messages);
+		if (typeof prompt === "string" && !prompt.trim()) throw new Error("claude-bridge: one-shot call has an empty prompt");
 		const cwd = (options as { cwd?: string } | undefined)?.cwd ?? process.cwd();
 		const cliModel = cliModelFor(model);
 		const thinking = planThinking(model as any, options ?? {});
 		const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
 		const extraArgs: Record<string, string | null> = {};
 		if (thinking.display) extraArgs["thinking-display"] = thinking.display;
-		debug(`one-shot: spawn model=${cliModel} registered=${model.id} msgs=${context.messages.length} effort=${thinking.effort ?? (thinking.disabled ? "off" : "default")} promptLen=${promptText.length}`);
+		debug(`one-shot: spawn model=${cliModel} registered=${model.id} msgs=${context.messages.length} effort=${thinking.effort ?? (thinking.disabled ? "off" : "default")} promptLength=${prompt.length}`);
 
 		const started = startQuery({
-			prompt: promptText,
+			prompt: typeof prompt === "string" ? prompt : (async function* () { yield userMessage(prompt); })(),
 			options: {
 				cwd,
 				env: childEnv(),
@@ -556,6 +561,8 @@ async function runOneShot(
 		let assistantText = "";
 		let finalText = "";
 		let finished = false;
+		let stopReason: "stop" | "length" = "stop";
+		let assistantStop: string | undefined;
 		let errorText: string | undefined;
 		// The call's usage: priced onto the result so OMP's stats count compaction and titles too.
 		let resultUsage: Record<string, unknown> | undefined;
@@ -563,7 +570,8 @@ async function runOneShot(
 
 		for await (const message of sdkQuery) {
 			if (wasAborted) break;
-			if (message.type === "assistant") {
+			if (message.type === "assistant" && !message.parent_tool_use_id) {
+				assistantStop = message.message.stop_reason ?? assistantStop;
 				for (const block of (message as any).message?.content ?? []) {
 					if (block.type === "text" && typeof block.text === "string") assistantText += block.text;
 				}
@@ -571,8 +579,13 @@ async function runOneShot(
 				logServedContextWindow("one-shot", message, model);
 				if (isErrorResult(message)) errorText = resultErrorText(message);
 				else {
-					finished = true;
-					finalText = message.subtype === "success" ? message.result || assistantText : assistantText;
+					const stop = mapStopReason(message.stop_reason ?? assistantStop);
+					if (stop === "error" || stop === "toolUse") errorText = "Claude Code ended the one-shot request without an answer";
+					else {
+						finished = true;
+						stopReason = stop;
+						finalText = message.subtype === "success" ? message.result || assistantText : assistantText;
+					}
 				}
 				resultUsage = message.usage as unknown as Record<string, unknown>;
 				if (resultUsage) recordCall({ ts: startedAt, kind: "one-shot", model: model.id, ...tokensFromReport(resultUsage) });
@@ -593,7 +606,7 @@ async function runOneShot(
 			return;
 		}
 		const text = finalText || assistantText;
-		if (errorText || !finished || !text.trim()) {
+		if (errorText || !finished || (!text.trim() && stopReason !== "length")) {
 			const msg = explainRateLimitFailure(errorText ?? (!finished ? INCOMPLETE_STREAM : "Claude Code returned empty text"), limit);
 			debug("one-shot: error result");
 			const failed = newAssistantOutput(model, !finished && !errorText ? assistantText : "", "error", msg);
@@ -603,9 +616,11 @@ async function runOneShot(
 			return;
 		}
 		debug(`one-shot: done textLen=${text.length}`);
-		const done = newAssistantOutput(model, text, "stop");
+		const done = newAssistantOutput(model, "", stopReason);
 		if (resultUsage) updateUsage(done, resultUsage, model);
-		stream.push({ type: "done", reason: "stop", message: done });
+		stream.push({ type: "start", partial: done });
+		emitTextBlock(stream, done, text);
+		stream.push({ type: "done", reason: stopReason, message: done });
 		stream.end();
 	} catch (err) {
 		const msg = explainRateLimitFailure(errorMessage(err), limit);
@@ -1096,12 +1111,36 @@ function logServedContextWindow(label: string, message: SDKMessage, model: Model
 
 // --- Provider helpers: misc ---
 
-function mapStopReason(reason: string | undefined): "stop" | "length" | "toolUse" {
+type BridgeStop = "stop" | "length" | "toolUse" | "error";
+
+function mapStopReason(reason: string | undefined): BridgeStop {
 	switch (reason) {
 		case "tool_use": return "toolUse";
-		case "max_tokens": return "length";
-		case "end_turn": default: return "stop";
+		case "max_tokens":
+		case "model_context_window_exceeded": return "length";
+		case "refusal": return "error";
+		default: return "stop";
 	}
+}
+
+function emitTextBlock(stream: AssistantMessageEventStream, output: AssistantMessage, text: string): void {
+	if (!text) return;
+	const contentIndex = output.content.length;
+	output.content.push({ type: "text", text });
+	stream.push({ type: "text_start", contentIndex, partial: output });
+	stream.push({ type: "text_delta", contentIndex, delta: text, partial: output });
+	stream.push({ type: "text_end", contentIndex, content: text, partial: output });
+}
+
+const REPLACEMENT_MISMATCH = "Claude Code replaced a cut-off reply after streaming different text; the partial reply is not final.";
+
+function responseText(c: QueryContext): string {
+	let text = "";
+	for (let i = c.responseStart; i < c.turnBlocks.length; i++) {
+		const block = c.turnBlocks[i];
+		if (block.type === "text") text += block.text;
+	}
+	return text;
 }
 
 function toolArguments(value: unknown): Record<string, unknown> | undefined {
@@ -1115,12 +1154,12 @@ function finalToolArguments(json: string | undefined, input: unknown): Record<st
 
 function finishToolBatch(c: QueryContext): void {
 	const output = c.turnOutput!;
-	if (c.toolsDisabled || output.stopReason === "length" || c.turnBlocks.some((block) =>
+	if (c.toolsDisabled || output.stopReason === "length" || c.resultError || c.turnBlocks.some((block) =>
 		block.type === "toolCall" && block.index !== undefined)) {
 		output.content = output.content.filter((block) => block.type !== "toolCall");
 		c.terminalToolTurn = true;
 		if (c.toolsDisabled) c.resultError = SIDE_TOOL_ERROR;
-		else if (output.stopReason !== "length") c.resultError = "Claude Code returned incomplete or invalid tool arguments";
+		else if (output.stopReason !== "length") c.resultError ??= "Claude Code returned incomplete or invalid tool arguments";
 		return;
 	}
 	output.stopReason = "toolUse";
@@ -1142,7 +1181,7 @@ function finishToolBatch(c: QueryContext): void {
 // 4. Pi executes the tool, calls streamSimple again. We swap in the new stream,
 //    resolve the MCP handler, and the generator unblocks — events flow to new stream.
 //
-// Note: resetTurnState clears turnSawStreamEvent while the generator may still
+// Note: resetTurnState clears the response state while the generator may still
 // have queued messages from the previous turn. This is safe because step 3 nulls
 // currentPiStream, so any leftover messages hit the `!queryCtx.currentPiStream` guard
 // in consumeQuery and are skipped before resetTurnState runs.
@@ -1188,10 +1227,14 @@ function processStreamEvent(
 	c: QueryContext,
 ): void {
 	if (!c.currentPiStream || !c.turnOutput) return;
-	c.turnSawStreamEvent = true;
 	const event = (message as SDKMessage & { event: any }).event;
 
 	if (event?.type === "message_start") {
+		c.responseStart = c.turnBlocks.length;
+		c.streamResponseId = event.message?.id;
+		c.streamedResponse = true;
+		c.streamedStop = false;
+		c.replacementPrefix = undefined;
 		c.turnToolCallIds = [];
 		c.nextHandlerIdx = 0;
 		if (event.message?.usage) updateUsage(c.turnOutput, event.message.usage, model);
@@ -1199,6 +1242,7 @@ function processStreamEvent(
 	}
 
 	if (event?.type === "content_block_start") {
+		c.streamedResponse = true;
 		ensureTurnStarted(c);
 		if (event.content_block?.type === "text") {
 			c.turnBlocks.push({ type: "text", text: "", index: event.index });
@@ -1275,12 +1319,16 @@ function processStreamEvent(
 	}
 
 	if (event?.type === "message_delta") {
-		if (event.delta?.stop_reason) c.turnOutput.stopReason = mapStopReason(event.delta.stop_reason);
+		if (event.delta?.stop_reason) {
+			c.streamedStop = true;
+			c.turnOutput.stopReason = mapStopReason(event.delta.stop_reason);
+			if (c.turnOutput.stopReason === "error") c.resultError = "Claude Code refused the request";
+		}
 		if (event.usage) updateUsage(c.turnOutput, event.usage, model);
 		return;
 	}
 
-	if (event?.type === "message_stop" && c.turnSawToolCall) {
+	if (event?.type === "message_stop" && c.turnSawToolCall && c.streamedStop) {
 		finishToolBatch(c);
 		return;
 	}
@@ -1290,27 +1338,52 @@ function processStreamEvent(
 	}
 }
 
-// The SDK always yields `assistant` messages (completed content blocks) after streaming.
-// When stream_events already delivered the content, this is a no-op. But after
-// resetTurnState (e.g. tool result delivery), if the next turn's assistant message
-// arrives before any stream_events, this is the primary content path. Must maintain
-// the same stream lifecycle as processStreamEvent — including ending the stream on
-// tool_use to prevent deadlock with the MCP handler.
-function processAssistantMessage(message: SDKMessage, model: Model<any>, customToolNameToPi: Map<string, string>, c: QueryContext): void {
-	if (c.turnSawStreamEvent) return;
-	const assistantMsg = (message as any).message;
+function processAssistantMessage(message: Extract<SDKMessage, { type: "assistant" }>, model: Model<any>, customToolNameToPi: Map<string, string>, c: QueryContext): void {
+	if (message.parent_tool_use_id) return;
+	const assistantMsg = message.message;
 	if (!assistantMsg?.content) return;
+	const stream = c.currentPiStream!;
+	const output = c.turnOutput!;
+	if (c.streamedResponse) {
+		// The SDK emits each complete block before that block's stop event.
+		if (!assistantMsg.id || assistantMsg.id === c.streamResponseId) {
+			const completed = assistantMsg.content[0];
+			let index = c.turnBlocks.length - 1;
+			while (index >= c.responseStart && c.turnBlocks[index].index === undefined) index--;
+			const open = index >= c.responseStart ? c.turnBlocks[index] : undefined;
+			if (assistantMsg.content.length === 1 && completed?.type === "text" && open?.type === "text") {
+				if (!completed.text.startsWith(open.text)) throw new Error(REPLACEMENT_MISMATCH);
+				const delta = completed.text.slice(open.text.length);
+				if (delta) {
+					open.text = completed.text;
+					stream.push({ type: "text_delta", contentIndex: index, delta, partial: output });
+				}
+			}
+			return;
+		}
+		c.replacementPrefix = responseText(c);
+		c.streamedResponse = false;
+		c.turnSawToolCall = false;
+		output.content = output.content.filter((block) => block.type !== "toolCall");
+	}
+	if (assistantMsg.stop_reason != null) {
+		output.stopReason = mapStopReason(assistantMsg.stop_reason);
+		if (output.stopReason === "error") c.resultError = "Claude Code refused the request";
+	}
 	c.turnToolCallIds = [];
 	c.nextHandlerIdx = 0;
-	debug(`processAssistantMessage fallback: ${assistantMsg.content.length} blocks, types=${assistantMsg.content.map((b: any) => b.type).join(",")}`);
 	for (const block of assistantMsg.content) {
 		if (block.type === "text" && block.text) {
+			let text = block.text;
+			const prefix = c.replacementPrefix;
+			if (prefix) {
+				const shared = Math.min(prefix.length, text.length);
+				if (prefix.slice(0, shared) !== text.slice(0, shared)) throw new Error(REPLACEMENT_MISMATCH);
+				c.replacementPrefix = prefix.slice(shared);
+				text = text.slice(shared);
+			}
 			ensureTurnStarted(c);
-			c.turnBlocks.push({ type: "text", text: block.text });
-			const idx = c.turnBlocks.length - 1;
-			c.currentPiStream?.push({ type: "text_start", contentIndex: idx, partial: c.turnOutput });
-			c.currentPiStream?.push({ type: "text_delta", contentIndex: idx, delta: block.text, partial: c.turnOutput });
-			c.currentPiStream?.push({ type: "text_end", contentIndex: idx, content: block.text, partial: c.turnOutput });
+			emitTextBlock(stream, output, text);
 		} else if (block.type === "thinking") {
 			ensureTurnStarted(c);
 			c.turnBlocks.push({ type: "thinking", thinking: block.thinking ?? "", thinkingSignature: block.signature ?? "" });
@@ -1319,6 +1392,11 @@ function processAssistantMessage(message: SDKMessage, model: Model<any>, customT
 			if (block.thinking) c.currentPiStream?.push({ type: "thinking_delta", contentIndex: idx, delta: block.thinking, partial: c.turnOutput });
 			c.currentPiStream?.push({ type: "thinking_end", contentIndex: idx, content: block.thinking ?? "", partial: c.turnOutput });
 		} else if (block.type === "tool_use") {
+			// A fallback is delivered one block at a time with no documented
+			// tool-batch boundary. It is unsafe to release just its first call.
+			if (c.replacementPrefix !== undefined && output.stopReason !== "length") {
+				throw new Error("Claude Code replaced a cut-off reply with an unframed tool batch; no tools were run.");
+			}
 			ensureTurnStarted(c);
 			c.turnSawToolCall = true;
 			c.turnToolCallIds.push(block.id);
@@ -1337,12 +1415,9 @@ function processAssistantMessage(message: SDKMessage, model: Model<any>, customT
 			debug("processAssistantMessage: unhandled block type", block.type);
 		}
 	}
-	if (assistantMsg.usage && c.turnOutput) updateUsage(c.turnOutput, assistantMsg.usage, model);
+	if (assistantMsg.usage) updateUsage(output, assistantMsg.usage as unknown as Record<string, unknown>, model);
 
-	if (c.turnSawToolCall && c.currentPiStream && c.turnOutput) {
-		if (assistantMsg.stop_reason) c.turnOutput.stopReason = mapStopReason(assistantMsg.stop_reason);
-		finishToolBatch(c);
-	}
+	if (c.turnSawToolCall) finishToolBatch(c);
 }
 
 /** Background consumer: iterates the SDK generator, pushing events to currentPiStream.
@@ -1426,14 +1501,32 @@ async function consumeQuery(
 				processAssistantMessage(message, model, customToolNameToPi, queryCtx);
 				break;
 			case "result":
-				if (!queryCtx.turnSawStreamEvent && queryCtx.turnBlocks.length === 0) {
-					ensureTurnStarted(queryCtx);
-					const text = (message as any).result || "";
-					queryCtx.turnBlocks.push({ type: "text", text });
-					const idx = queryCtx.turnBlocks.length - 1;
-					queryCtx.currentPiStream?.push({ type: "text_start", contentIndex: idx, partial: queryCtx.turnOutput });
-					queryCtx.currentPiStream?.push({ type: "text_delta", contentIndex: idx, delta: text, partial: queryCtx.turnOutput });
-					queryCtx.currentPiStream?.push({ type: "text_end", contentIndex: idx, content: text, partial: queryCtx.turnOutput });
+				if (message.stop_reason != null) queryCtx.turnOutput.stopReason = mapStopReason(message.stop_reason);
+				const reason = queryCtx.turnOutput.stopReason;
+				if (reason === "error") throw new Error("Claude Code refused the request");
+				if (reason === "length") {
+					queryCtx.turnOutput.content = queryCtx.turnOutput.content.filter((block) => block.type !== "toolCall");
+				} else if (reason === "toolUse" || queryCtx.turnSawToolCall) {
+					throw new Error("Claude Code ended before returning a complete tool batch; no tools were run.");
+				}
+				if (message.subtype === "success" && message.result) {
+					const emitted = responseText(queryCtx);
+					const checkReplacement = (queryCtx.streamedResponse && !queryCtx.streamedStop) || queryCtx.replacementPrefix !== undefined;
+					if (!emitted || checkReplacement) {
+						if (!message.result.startsWith(emitted)) throw new Error(REPLACEMENT_MISMATCH);
+						ensureTurnStarted(queryCtx);
+						emitTextBlock(queryCtx.currentPiStream, queryCtx.turnOutput, message.result.slice(emitted.length));
+					}
+				} else if (queryCtx.replacementPrefix) {
+					throw new Error(REPLACEMENT_MISMATCH);
+				} else if (queryCtx.streamedResponse && !queryCtx.streamedStop && !message.stop_reason) {
+					throw new Error("Claude Code ended a cut-off reply without final text or a stop reason.");
+				}
+				if (!completed) {
+					queryCtx.responseStart = queryCtx.turnBlocks.length;
+					queryCtx.streamedResponse = false;
+					queryCtx.streamedStop = false;
+					queryCtx.replacementPrefix = undefined;
 				}
 				break;
 			case "user":
@@ -1589,23 +1682,23 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 	if (options?.maxTokens !== undefined) {
 		throw new Error("claude-bridge: Claude Agent SDK cannot enforce an output token cap (maxTokens); no request was sent.");
 	}
-	// Compaction, titles, recaps and other side calls never touch a session mirror.
-	if (isOneShotCall(context)) {
+	const parentSessionId = options?.parentSessionId;
+	const sideRequest = !!parentSessionId && sessionKey.startsWith(`${parentSessionId}:side:`);
+	const persistent = ctx?.sessionManager
+		? Boolean(ctx.sessionManager.getSessionFile())
+		: owner === detachedSession && !options?.providerSessionState && !options?.onPayload;
+	// Utility calls own their system prompt. In-memory side turns can supply their
+	// snapshot as labelled input because they never need to execute tools.
+	if (sideRequest ? !persistent : !isAgentPrompt(context.systemPrompt)) {
 		void runOneShot(model, context, options, stream);
 		return stream;
 	}
-
 	const slot = sessionSlot(sessionKey);
 	// Side requests (OMP sets parentSessionId) get their own short-lived mirror,
 	// dropped when they finish so their session files don't pile up. A continued
 	// side conversation (/btw follow-ups) keeps its mirror: see side-conversation.ts.
-	const parentSessionId = options?.parentSessionId;
-	const sideRequest = !!parentSessionId && sessionKey.startsWith(`${parentSessionId}:side:`);
 	const sideConversation = sideRequest && isSideConversation(sessionKey);
 	const ephemeral = sideRequest && !sideConversation;
-	const persistent = ctx?.sessionManager
-		? Boolean(ctx.sessionManager.getSessionFile())
-		: owner === detachedSession && !options?.providerSessionState && !options?.onPayload;
 
 	// OMP 18 starts some runs with a "developer" message (auto-continue); it is a prompt like a user message.
 	const lastRole = context.messages[context.messages.length - 1]?.role;
@@ -2026,21 +2119,21 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 
 function failTurn(queryCtx: QueryContext, sessionKey: string, msg: string): void {
 	const planLimit = isPlanLimitMessage(msg);
-	if (queryCtx.turnOutput) {
+	const stream = queryCtx.currentPiStream;
+	if (stream && queryCtx.turnOutput) {
 		// A plan-limit refusal is not assistant output, but Claude Code streams its
 		// text, and OMP refuses to replay a failed turn that committed text — the
 		// limit would end the turn instead of waiting for the reset. Drop the
 		// refusal's own text so the failed turn has no content, like Codex's; real
 		// partial work that is not part of the message stays in the transcript.
-		if (planLimit) {
+		if (planLimit || queryCtx.turnSawToolCall) {
 			queryCtx.turnOutput.content = queryCtx.turnOutput.content.filter(
-				(block) => !(block.type === "text" && msg.includes(block.text.trim())),
+				(block) => block.type !== "toolCall" && !(planLimit && block.type === "text" && msg.includes(block.text.trim())),
 			);
 		}
 		queryCtx.turnOutput.stopReason = "error";
 		queryCtx.turnOutput.errorMessage = msg;
 	}
-	const stream = queryCtx.currentPiStream;
 	const toolIds = stream ? queryCtx.deliveredToolIds : queryCtx.turnToolCallIds;
 	if (toolIds?.length) bridgeSession().pendingToolRecoveries.set(sessionKey, { toolIds, error: stream ? undefined : msg });
 	if (!stream) return;
@@ -2066,7 +2159,6 @@ async function promptAndWait(
 		cwd: string;
 		systemPrompt?: string[];
 		forward?: ForwardSettings;
-		onStreamUpdate?: (responseText: string) => void;
 		model?: string;
 		thinking?: string;
 		isolated?: boolean;
@@ -2145,6 +2237,8 @@ async function promptAndWait(
 	};
 
 	let responseText = "";
+	let assistantText = "";
+	let finalReason: BridgeStop = "stop";
 	let sdkMessageCount = 0;
 	let textDeltaCount = 0;
 	let resultSubtype: string | undefined;
@@ -2170,7 +2264,8 @@ async function promptAndWait(
 					if (event?.type === "content_block_delta" && event.delta?.type === "text_delta") {
 						responseText += event.delta.text;
 						textDeltaCount++;
-						options.onStreamUpdate?.(responseText);
+					} else if (event?.type === "message_delta" && event.delta?.stop_reason) {
+						finalReason = mapStopReason(event.delta.stop_reason);
 					}
 					if (event?.type === "content_block_start" && event.content_block?.type === "tool_use") {
 						toolCalls.set(event.content_block.id, { name: mapToolName(event.content_block.name), status: "running" });
@@ -2178,8 +2273,9 @@ async function promptAndWait(
 					break;
 				}
 				case "assistant": {
-					for (const block of (message as any).message?.content ?? []) {
-						if (block.type === "tool_use") {
+					for (const block of message.message.content) {
+						if (block.type === "text" && !message.parent_tool_use_id) assistantText += block.text;
+						else if (block.type === "tool_use") {
 							toolCalls.set(block.id, { name: mapToolName(block.name), status: "complete", rawInput: block.input });
 						}
 					}
@@ -2202,7 +2298,10 @@ async function promptAndWait(
 						recordCall({ ts: Date.now(), kind: "askclaude", model: cliModel, ...tokensFromReport(r.usage) });
 					}
 					if (isErrorResult(message)) failure ??= resultErrorText(message);
-					else if (!responseText && r.result) responseText = r.result;
+					else if (message.subtype === "success") {
+						if (message.stop_reason != null) finalReason = mapStopReason(message.stop_reason);
+						responseText = message.result || assistantText || responseText;
+					}
 					break;
 				}
 			}
@@ -2212,6 +2311,8 @@ async function promptAndWait(
 		if (signal?.aborted || epoch !== owner.epoch) throw new Error("AskClaude cancelled");
 		if (failure) throw new Error(failure);
 		if (resultSubtype !== "success") throw new Error(INCOMPLETE_STREAM);
+		if (finalReason === "length") throw new Error("AskClaude reply was truncated");
+		if (finalReason === "error") throw new Error("Claude Code refused the AskClaude request");
 		return responseText;
 	} catch (error) {
 		if (signal?.aborted || epoch !== owner.epoch) throw new Error("AskClaude cancelled");

@@ -78,6 +78,7 @@ const context = {
 	tools: [{ name: "read", description: "read", parameters: { type: "object", properties: {} } }],
 	messages: [{ role: "user", content: "test", timestamp: 1 }],
 };
+const summaryContext = { ...context, tools: [], systemPrompt: ["Summarize the input."] };
 async function run(batch, ctx = context, options = {}) {
 	messages = batch;
 	const result = await registered.streamSimple(model, ctx, options).result();
@@ -89,7 +90,7 @@ async function expectRegisteredAnswer(label, selectedModel) {
 	const apiKey = await registry.getApiKey(selectedModel);
 	assert.ok(apiKey, `${label} can resolve the bridge credential`);
 	messages = [success(label)];
-	const answer = await streamSimple(selectedModel, { ...context, tools: [] }, { apiKey, sessionId: label }).result();
+	const answer = await streamSimple(selectedModel, summaryContext, { apiKey, sessionId: label }).result();
 	assert.equal(answer.content[0]?.text, label);
 }
 
@@ -109,6 +110,56 @@ console.log("ok   overlapping subagent loads preserve Claude provider access for
 const fallback = await run([assistant("ONE ANSWER"), success("ONE ANSWER")]);
 assert.equal(fallback.content.map((block) => block.text ?? "").join(""), "ONE ANSWER");
 console.log("ok   completed assistant + result fallback emits the answer once");
+{
+	const event = (ev) => ({ type: "stream_event", event: ev });
+	const text = (id, value) => ({ type: "assistant", message: { id, content: [{ type: "text", text: value }] } });
+	const start = event({ type: "message_start", message: { id: "msg_original" } });
+	const openText = (index) => event({ type: "content_block_start", index, content_block: { type: "text", text: "" } });
+	const delta = (index, value) => event({ type: "content_block_delta", index, delta: { type: "text_delta", text: value } });
+	const close = (index) => event({ type: "content_block_stop", index });
+	const end = event({ type: "message_stop" });
+	const stop = (reason) => event({ type: "message_delta", delta: { stop_reason: reason } });
+	const collect = async (batch) => {
+		messages = batch;
+		const stream = registered.streamSimple(model, context, { sessionId: "stream-reconciliation" });
+		let emitted = "";
+		for await (const ev of stream) if (ev.type === "text_delta") emitted += ev.delta;
+		const result = await stream.result();
+		return { result, emitted, final: result.content.filter((b) => b.type === "text").map((b) => b.text).join("") };
+	};
+	const ordinary = await collect([start, openText(0), delta(0, "one"), text("msg_original", "one"), close(0),
+		openText(1), delta(1, " two"), text("msg_original", " two"), close(1), stop("end_turn"), end, success("one two")]);
+	assert.equal(ordinary.emitted, "one two");
+	assert.equal(ordinary.final, "one two");
+	const cut = [start, openText(0), delta(0, "old"), close(0), end];
+	for (const frames of [[], [text("msg_replacement", "old plus new")]]) {
+		const extended = await collect([...cut, ...frames, success("old plus new")]);
+		assert.equal(extended.result.stopReason, "stop");
+		assert.equal(extended.emitted, "old plus new");
+		assert.equal(extended.final, "old plus new");
+	}
+	const conflicting = await collect([...cut, text("msg_replacement", "different answer"), success("different answer")]);
+	assert.equal(conflicting.emitted, "old");
+	assert.equal(conflicting.result.stopReason, "error");
+	assert.match(conflicting.result.errorMessage, /replaced a cut-off reply/);
+	const fallbackTool = toolRequest("replacement");
+	fallbackTool.message.id = "msg_replacement";
+	const replacedWithTools = await collect([...cut, fallbackTool]);
+	assert.equal(replacedWithTools.result.stopReason, "error");
+	assert.match(replacedWithTools.result.errorMessage, /unframed tool batch/);
+	assert.ok(!replacedWithTools.result.content.some((b) => b.type === "toolCall"));
+	const terminalToolCap = await collect([start, event({ type: "content_block_start", index: 0, content_block: {
+		type: "tool_use", id: "truncated", name: "mcp__custom-tools__read", input: {},
+	} }), end, { ...success(""), stop_reason: "max_tokens" }]);
+	assert.equal(terminalToolCap.result.stopReason, "length");
+	assert.ok(!terminalToolCap.result.content.some((b) => b.type === "toolCall"));
+	const length = await collect([start, openText(0), delta(0, "truncated"), close(0), stop("model_context_window_exceeded"), end, success("truncated")]);
+	assert.equal(length.result.stopReason, "length");
+	for (const ctx of [context, summaryContext]) {
+		assert.equal((await run([{ ...success("terminal cap"), stop_reason: "max_tokens" }], ctx)).stopReason, "length");
+	}
+}
+console.log("ok   SDK block interleaving, replacement replies, and truncation preserve the stream contract");
 
 {
 	const ledgerPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge", "usage-ledger.jsonl");
@@ -234,7 +285,7 @@ console.log("ok   even the first interrupted turn rotates its mirror, without ac
 	assert.equal(broken.stopReason, "error");
 	assert.match(broken.errorMessage, /terminal result/);
 	assert.equal(broken.content[0]?.text, "partial reply");
-	const summary = await run([assistant("partial summary")], { ...context, tools: [] });
+	const summary = await run([assistant("partial summary")], summaryContext);
 	assert.equal(summary.stopReason, "error");
 	assert.match(summary.errorMessage, /terminal result/);
 	assert.equal(summary.content[0]?.text, "partial summary");
@@ -488,7 +539,7 @@ console.log("ok   fresh queries recover from previous limit, upstream and Extra 
 }
 console.log("ok   in-turn compaction replaces the live SDK query and retains every tool result");
 
-const oneShot = await run([overage, assistant("must not continue"), success("must not continue")], { ...context, tools: [] });
+const oneShot = await run([overage, assistant("must not continue"), success("must not continue")], summaryContext);
 assert.equal(oneShot.stopReason, "error");
 assert.match(oneShot.errorMessage, /Extra Usage/);
 assert.deepEqual(queries.at(-1).delivered, ["rate_limit_event"]);
@@ -740,7 +791,7 @@ console.log("ok   session switches drop side mirrors and retain ordinary mirrors
 	const { supportsOutputTokenLimit } = await import("@oh-my-pi/pi-catalog/compat/output-limits");
 	assert.equal(supportsOutputTokenLimit(model), false, "OMP must not advertise a hard cap for this model");
 	const before = queries.length;
-	for (const [ctx, maxTokens] of [[context, 1], [{ ...context, tools: [] }, 64]]) {
+	for (const [ctx, maxTokens] of [[context, 1], [summaryContext, 64]]) {
 		const capped = await run([success("not sent")], ctx, { maxTokens });
 		assert.match(capped.errorMessage, /cannot enforce an output token cap/);
 		assert.equal(queries.length, before);
@@ -884,14 +935,14 @@ console.log("ok   AskClaude fails closed under the owning session's Hide Secrets
 		assert.match(apiAskFailure.content[0].text, /billing.*apiKey/i);
 		delete process.env.ANTHROPIC_AUTH_TOKEN;
 		accountInfo = { apiProvider: "anthropicGoogleCloud" };
-		assert.match((await run([success("must not run")], { ...context, tools: [] })).errorMessage, /billing.*apiKey/i);
+		assert.match((await run([success("must not run")], summaryContext)).errorMessage, /billing.*apiKey/i);
 
 		const subAsk = await bindBilling("subscription");
 		accountInfo = { apiProvider: "firstParty", apiKeySource: "none", subscriptionType: "pro" };
 		const options = { sessionId: "billing-subscription" };
 		assert.equal((await run([success("verified")], context, options)).content[0]?.text, "verified");
 		accountInfo = { apiProvider: "firstParty", apiKeySource: "apiKeyHelper", subscriptionType: "pro" };
-		for (const [ctx, opts] of [[context, { sessionId: "billing-helper" }], [{ ...context, tools: [] }, {}]]) {
+		for (const [ctx, opts] of [[context, { sessionId: "billing-helper" }], [summaryContext, {}]]) {
 			const before = queries.length;
 			const failure = await run([success("must not run")], ctx, opts);
 			assert.match(failure.errorMessage, /billing.*subscription/i);
@@ -917,4 +968,37 @@ console.log("ok   AskClaude fails closed under the owning session's Hide Secrets
 	}
 }
 console.log("ok   explicit billing withholds prompts on conflicting environment and SDK routes");
+{
+	const { createAgentSession } = await import("@oh-my-pi/pi-coding-agent");
+	const { initializeExtensions } = await import("@oh-my-pi/pi-coding-agent/modes/runtime-init");
+	const { session } = await createAgentSession({
+		cwd: agentDir, agentDir: process.env.PI_CODING_AGENT_DIR,
+		model, modelRegistry: registry, authStorage: auth,
+		sessionManager: SessionManager.inMemory(agentDir),
+		settings: Settings.isolated({ "secrets.enabled": false }),
+		preloadedPreparedExtensions: prepared, disableExtensionDiscovery: true, cacheWarming: "off",
+		deferStartupModelCacheHydration: true, deferInteractiveStartupWork: true, deferRetryFallbackValidation: true,
+	});
+	try {
+		await initializeExtensions(session, { reportSendError: (_, error) => { throw error; }, reportRuntimeError: (error) => { throw error; } });
+		const before = queries.length;
+		await assert.rejects(session.runEphemeralTurn({ promptText: "capped", tools: false, maxTokens: 16 }), /does not support maxTokens/);
+		assert.equal(queries.length, before);
+		const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWvQAAAAASUVORK5CYII=";
+		for (const promptText of ["describe the image", ""]) {
+			messages = [success("A pixel.")];
+			const reply = await session.runEphemeralTurn({ promptText, promptImages: [{ type: "image", mimeType: "image/png", data }], tools: false });
+			assert.equal(reply.replyText, "A pixel.");
+			const last = queries.at(-1);
+			assert.deepEqual(last.options.tools, []);
+			assert.equal(last.options.persistSession, false);
+			assert.ok(last.input.some((block) => block.type === "image" && /^image\/(gif|jpeg|png|webp)$/.test(block.source.media_type) && block.source.data),
+				`expected a supported image, saw ${last.input.map((block) => block.type).join(", ")}`);
+			if (promptText) assert.ok(last.input.some((block) => block.type === "text" && block.text.includes(promptText)));
+		}
+	} finally {
+		await session.dispose();
+	}
+}
+console.log("ok   real OMP tool-free side turns return replyText, retain images, and decline hard caps");
 auth.close();
