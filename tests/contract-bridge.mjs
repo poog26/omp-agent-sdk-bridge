@@ -1158,15 +1158,23 @@ console.log("ok   AskClaude fails closed under the owning session's Hide Secrets
 		assert.match((await run([success("must not run")], summaryContext)).errorMessage, /billing.*apiKey/i);
 
 		const subAsk = await bindBilling("subscription");
-		accountInfo = { apiProvider: "firstParty", apiKeySource: "none", subscriptionType: "pro" };
+		accountInfo = { apiProvider: "firstParty", subscriptionType: "Claude Pro" };
 		const options = { sessionId: "billing-subscription" };
 		assert.equal((await run([success("verified")], context, options)).content[0]?.text, "verified");
-		accountInfo = { apiProvider: "firstParty", apiKeySource: "apiKeyHelper", subscriptionType: "pro" };
-		const warm = await run([warmUsage, warmThinking], context, { ...options, maxTokens: 1 });
-		assert.match(warm.errorMessage, /billing.*subscription/i);
-		assert.deepEqual(queries.at(-1).delivered, []);
-		await queries.at(-1).pulled;
-		assert.equal(queries.at(-1).input, undefined, "a warm replay must also verify billing before sending its prompt");
+		const replay = () => run([warmUsage, warmThinking], context, { ...options, maxTokens: 1 });
+		assert.equal((await replay()).usage.cacheRead, 5000, "a verified SDK subscription may omit the key source");
+		for (const info of [
+			{ apiProvider: "firstParty" },
+			{ apiProvider: "firstParty", subscriptionType: "Claude Pro", tokenSource: "ANTHROPIC_AUTH_TOKEN" },
+			{ apiProvider: "firstParty", subscriptionType: "Claude Pro", apiKeySource: "apiKeyHelper" },
+		]) {
+			accountInfo = info;
+			const warm = await replay();
+			assert.match(warm.errorMessage, /billing.*subscription/i);
+			assert.deepEqual(queries.at(-1).delivered, []);
+			await queries.at(-1).pulled;
+			assert.equal(queries.at(-1).input, undefined, "a warm replay must verify billing before sending its prompt");
+		}
 		for (const [ctx, opts] of [[context, { sessionId: "billing-helper" }], [summaryContext, {}]]) {
 			const before = queries.length;
 			const failure = await run([success("must not run")], ctx, opts);
