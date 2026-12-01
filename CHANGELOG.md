@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
+- Report the requested OMP model to provider hooks when the initiating session's Claude context window is not yet known.
+- Keep API refusals and raw provider errors out of shared AskClaude history while retaining that an affected tool did not run.
 - After `/move`, AskClaude follows the destination workspace’s settings without gaining permissions beyond those approved when the tool was registered.
 - Include compaction summaries, branch summaries, and model-visible journal notes in shared AskClaude history.
 - Keep imported tool-call IDs valid and distinct when rebuilding or extending Claude history, so recorded results still answer the right calls.

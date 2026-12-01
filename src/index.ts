@@ -1,6 +1,7 @@
 import { StringEnum, Type, calculateCost, getModels, type AssistantMessage, type AssistantMessageEventStream, type Context, type Model, type SimpleStreamOptions, type Tool, type Usage } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
 import * as piAi from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { filterProviderReplayMessages } from "@oh-my-pi/pi-agent-core";
 import { normalizeAnthropicToolSchema } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { createModelManager } from "@oh-my-pi/pi-catalog";
 import { anthropicModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models";
@@ -3027,7 +3028,8 @@ export default async function (pi: ExtensionAPI) {
 					};
 				}
 				const isolated = askParams.isolated ?? liveAskConf?.defaultIsolated ?? false;
-				const branch = isolated ? undefined : convertToLlm(buildSessionContext(ctx.sessionManager.getBranch()).messages);
+				const branch = isolated ? undefined
+					: filterProviderReplayMessages(convertToLlm(buildSessionContext(ctx.sessionManager.getBranch()).messages));
 				const history = branch && cfgImagesBlockImages.get(privacy)
 					? replaceLlmImagesWithText(branch, "Image reading is disabled.")
 					: branch;

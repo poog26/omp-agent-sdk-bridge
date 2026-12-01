@@ -1285,6 +1285,42 @@ console.log("ok   shared delegations keep separate mirrors, rebuild missing file
 }
 console.log("ok   shared AskClaude replays OMP journal summaries and eligible custom messages");
 {
+	const { createSyntheticToolResultMessage } = await import("@oh-my-pi/pi-agent-core");
+	const { INTERRUPTED_THINKING_MESSAGE_TYPE } = await import("@oh-my-pi/pi-coding-agent/session/messages");
+	const manager = SessionManager.create(askContext.cwd, join(agentDir, "journal-ask-provider-errors"));
+	const ctx = { ...askContext, sessionManager: manager };
+	await startBinding(parent, ctx);
+	const provider = { api: "openai-responses", provider: "openai" };
+	// Normal restores drop failed turns. A saved continuity marker can retain
+	// a failed turn, in which case the outbound replay policy still applies.
+	const retainForContinuity = () => manager.appendCustomMessageEntry(INTERRUPTED_THINKING_MESSAGE_TYPE, "saved continuity note", false);
+	manager.appendMessage({ role: "user", content: "first question", timestamp: 1 });
+	manager.appendMessage({ ...provider, role: "assistant", timestamp: 2, stopReason: "error",
+		stopDetails: { type: "refusal" }, content: [{ type: "text", text: "fixture refusal explanation" }] });
+	retainForContinuity();
+	manager.appendMessage({ role: "user", content: "second question", timestamp: 3 });
+	const call = { type: "toolCall", id: "toolu_provider_error", name: "read", arguments: { path: "fixture.txt" } };
+	manager.appendMessage({ ...provider, role: "assistant", timestamp: 4, stopReason: "error", content: [call] });
+	retainForContinuity();
+	manager.appendMessage(createSyntheticToolResultMessage(call, "error", "fixture upstream error"));
+	manager.appendCustomMessageEntry("fixture", "eligible note after failure", false);
+	messages = [success("delegation answer")];
+	const answer = await ask.execute("provider-errors", { prompt: "test", isolated: false }, undefined, undefined, ctx);
+	assert.equal(answer.content[0].text, "delegation answer");
+	const mirror = readFileSync(askMirrorPath(queries.at(-1).options.resume, ctx.cwd), "utf8");
+	assert.match(mirror, /eligible note after failure/);
+	assert.doesNotMatch(mirror, /fixture refusal explanation|fixture upstream error/);
+	const results = mirror.trim().split("\n").flatMap((line) => {
+		const content = JSON.parse(line).message?.content;
+		return Array.isArray(content) ? content.filter((block) => block.type === "tool_result") : [];
+	});
+	assert.deepEqual(results, [{
+		type: "tool_result", tool_use_id: call.id, is_error: true,
+		content: "Tool call was not executed because the provider stream ended with an error before the tool could run.",
+	}]);
+}
+console.log("ok   shared AskClaude follows OMP's replay policy for refusals and synthetic provider errors");
+{
 	const manager = SessionManager.create(askContext.cwd, join(agentDir, "journal-ask-tool-ids"));
 	const ctx = { ...askContext, sessionManager: manager };
 	await startBinding(parent, ctx);
