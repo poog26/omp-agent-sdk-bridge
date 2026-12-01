@@ -1,6 +1,7 @@
 import { StringEnum, Type, calculateCost, getModels, type AssistantMessage, type AssistantMessageEventStream, type Context, type Model, type SimpleStreamOptions, type Tool, type Usage } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
 import * as piAi from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { normalizeAnthropicToolSchema } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { createModelManager } from "@oh-my-pi/pi-catalog";
 import { anthropicModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models";
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
@@ -1258,7 +1259,10 @@ function buildMcpServers(tools: Tool[], queryCtx: QueryContext): Record<string, 
 	const mcpTools = tools.map((tool) => ({
 		name: tool.name,
 		description: tool.description,
-		inputSchema: jsonSchemaToZodSchema(tool.parameters),
+		// Project root intersections for Claude's tools/list; OMP still
+		// validates calls against the original schema.
+		inputSchema: jsonSchemaToZodSchema(Array.isArray(tool.parameters?.allOf)
+			? normalizeAnthropicToolSchema(tool.parameters) : tool.parameters),
 		handler: async (): Promise<McpResult> => {
 			if (queryCtx.toolsDisabled) return { isError: true, content: [{ type: "text", text: SIDE_TOOL_ERROR }] };
 			const toolCallId = queryCtx.turnToolCallIds[queryCtx.nextHandlerIdx++];

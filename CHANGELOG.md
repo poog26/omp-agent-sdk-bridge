@@ -9,6 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 - Keep AskClaude from reading another workspace's instructions. Delegation omits OMP skills and rules when it can't read them through the calling session.
 - Keep a cancelled cache refresh's usage out of the next conversation. The bridge ledger still records the charge.
+- Show Claude all required arguments for tools whose input schema combines object schemas with `allOf`.
 - Keep ordinary `--no-session` follow-ups in the same unsaved Claude conversation without creating a transcript.
 - Report cache-refresh usage already received before cancellation without renewing the cache, and respect OMP's streaming refresh spend limit.
 - Retain separate Usage windows for a verified Claude login even when Claude omits the key-source field.

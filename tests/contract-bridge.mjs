@@ -197,6 +197,32 @@ async function withToolClient(server, action) {
 }
 
 {
+	const { validateToolArguments } = await import("@oh-my-pi/pi-ai");
+	for (const withRoot of [false, true]) {
+		const parameters = {
+			...(withRoot ? { type: "object", properties: { intent: { type: "string" } }, required: ["intent"] } : {}),
+			allOf: [
+				{ type: "object", properties: { source: { type: "string" } }, required: ["source"] },
+				{ type: "object", properties: { count: { type: "integer" } }, required: ["count"] },
+			],
+		};
+		const tool = { name: "fixture_intersection", description: "An intersected tool", parameters };
+		const answer = await run([success("schema listed")], { ...context, tools: [tool] });
+		assert.equal(answer.stopReason, "stop", answer.errorMessage);
+		const { tools: listed } = await withToolClient(queries.at(-1).options.mcpServers["custom-tools"], (client) => client.listTools());
+		const schema = listed.find((entry) => entry.name === tool.name).inputSchema;
+		assert.equal(schema.allOf, undefined);
+		assert.deepEqual(schema.properties, { ...(withRoot ? { intent: { type: "string" } } : {}),
+			source: { type: "string" }, count: { type: "integer" },
+		});
+		assert.deepEqual([...schema.required].sort(), withRoot ? ["count", "intent", "source"] : ["count", "source"]);
+		const args = { ...(withRoot ? { intent: "inspect fixture" } : {}), source: "fixture", count: 2 };
+		assert.deepEqual(validateToolArguments(tool, { type: "toolCall", name: tool.name, arguments: args }), args);
+	}
+}
+console.log("ok   root intersections list both branches' required inputs and keep OMP validation");
+
+{
 	const options = { sessionId: "back-to-back", parentSessionId: "regular-subagent-parent", cwd: agentDir };
 	messages = [success("first reply")];
 	const first = registered.streamSimple(model, context, options);
