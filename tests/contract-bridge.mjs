@@ -27,6 +27,7 @@ mock.module("@anthropic-ai/claude-agent-sdk", () => ({
 		options.stderr?.("fixture-private-stderr");
 		const closed = Promise.withResolvers();
 		const batch = typeof messages === "function" ? messages(closed.promise) : messages;
+		const profile = accountInfo;
 		const call = { options, closed: false, delivered: [], input: prompt };
 		const pull = async () => {
 			if (typeof prompt !== "string") call.input = (await prompt[Symbol.asyncIterator]().next()).value?.message.content;
@@ -42,7 +43,7 @@ mock.module("@anthropic-ai/claude-agent-sdk", () => ({
 					yield message;
 				}
 			},
-			accountInfo: async () => accountInfo,
+			accountInfo: async () => profile,
 			interrupt: async () => {},
 			close() { call.closed = true; closed.resolve(); },
 		};
@@ -679,6 +680,50 @@ console.log("ok   AskClaude does not spawn when cancelled, closes blocked work, 
 	assert.match(result.content[0].text, /Delegation failed offline/);
 }
 console.log("ok   OMP’s registered tool adapter receives a failed AskClaude result");
+{
+	const firstDir = process.env.CLAUDE_CONFIG_DIR;
+	const firstInfo = { apiProvider: "firstParty", apiKeySource: "none", email: "first@example.invalid", subscriptionType: "pro" };
+	const secondInfo = { apiProvider: "firstParty", apiKeySource: "none", email: "second@example.invalid", subscriptionType: "max" };
+	const limit = (rateLimitType, utilization) => ({ type: "rate_limit_event", rate_limit_info: { status: "allowed", rateLimitType, utilization } });
+	const panel = async (email, rows) => {
+		const report = await registered.usage.fetchUsage();
+		assert.equal(report?.metadata.email, email);
+		assert.deepEqual(report?.limits.map((l) => [l.label, l.amount.usedFraction]), rows);
+	};
+	const old = Promise.withResolvers();
+	const observed = Promise.withResolvers();
+	try {
+		accountInfo = old.promise;
+		messages = async function* () {
+			yield limit("seven_day_opus", 0.8);
+			observed.resolve();
+			yield success("older query");
+		};
+		const older = registered.streamSimple(model, summaryContext).result();
+		await observed.promise;
+		await Bun.sleep(5);
+		accountInfo = firstInfo;
+		await run([limit("five_hour", 0.2), success("first account")], summaryContext);
+		old.resolve(secondInfo);
+		await older;
+		await new Promise(setImmediate);
+		await panel("first@example.invalid (pro)", [["5 hours", 0.2]]);
+
+		process.env.CLAUDE_CONFIG_DIR = join(agentDir, "only-ask-profile");
+		accountInfo = secondInfo;
+		messages = [limit("seven_day", 0.4), success("delegation only")];
+		const result = await ask.execute("usage", { prompt: "test", isolated: true }, undefined, undefined, askContext);
+		assert.notEqual(result.isError, true);
+		await panel("second@example.invalid (max)", [["7 days", 0.4]]);
+		process.env.CLAUDE_CONFIG_DIR = firstDir;
+		await panel("first@example.invalid (pro)", [["5 hours", 0.2]]);
+	} finally {
+		old.resolve(undefined);
+		process.env.CLAUDE_CONFIG_DIR = firstDir;
+		accountInfo = {};
+	}
+}
+console.log("ok   Usage uses each query’s own identity and keeps Claude configuration directories separate");
 messages = [success("read-only answer")];
 const defaultRead = await ask.execute("read", { prompt: "test", isolated: true }, undefined, undefined, askContext);
 assert.equal(defaultRead.details.error, undefined);

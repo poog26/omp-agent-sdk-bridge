@@ -10,6 +10,7 @@
 // email and plan name; nothing secret) so the panel survives an OMP restart.
 
 import { readFileSync } from "node:fs";
+import type { AccountInfo } from "@anthropic-ai/claude-agent-sdk";
 
 export interface ObservedWindow {
 	/** Fraction used, 0..1, as Claude Code reports it. */
@@ -23,7 +24,9 @@ export interface ObservedWindow {
 
 export interface UsageState {
 	windows: Record<string, ObservedWindow>;
-	account?: { email?: string; subscriptionType?: string };
+	account?: { email: string; organization?: string; subscriptionType: string };
+	/** Timestamp of the newest attributed observation in this snapshot. */
+	seenAt?: number;
 }
 
 export interface ReportedRateLimit {
@@ -92,31 +95,20 @@ export function recordRateLimit(state: UsageState, info: ReportedRateLimit | und
 	return changed;
 }
 
-/**
- * Record Claude Code's account label. A different known email invalidates old
- * account-bound windows, but observations from the query requesting accountInfo
- * may have arrived first and must survive its asynchronous response.
- */
-export function recordAccount(
-	state: UsageState,
-	info: { email?: string; subscriptionType?: string; apiProvider?: string } | undefined,
-	observationsSince?: number,
-): boolean {
-	if (!info || (info.apiProvider && info.apiProvider !== "firstParty")) return false;
-	const changedIdentity = !!state.account?.email && !!info.email
-		&& state.account.email.toLowerCase() !== info.email.toLowerCase();
-	const next = {
-		...(!changedIdentity ? state.account : {}),
-		...(info.email ? { email: info.email } : {}),
-		...(info.subscriptionType ? { subscriptionType: info.subscriptionType } : {}),
-	};
-	if (JSON.stringify(next) === JSON.stringify(state.account ?? {})) return false;
-	if (changedIdentity) {
-		for (const [type, window] of Object.entries(state.windows)) {
-			if (observationsSince === undefined || window.seenAt < observationsSince) delete state.windows[type];
-		}
-	}
-	state.account = next;
+/** Apply an observation together with the account metadata from its own query.
+ * Never infer the account from time overlap or from a previous query's label. */
+export function recordUsageObservation(state: UsageState, info: ReportedRateLimit, owner: AccountInfo | undefined, now = Date.now()): boolean {
+	const account = owner?.apiProvider === "firstParty" && owner.apiKeySource === "none" && owner.email && owner.subscriptionType
+		? { email: owner.email, ...(owner.organization ? { organization: owner.organization } : {}), subscriptionType: owner.subscriptionType } : undefined;
+	const sameAccount = account && state.account &&
+		account.email.toLowerCase() === state.account.email.toLowerCase() && account.organization === state.account.organization;
+	if (!sameAccount && now < (state.seenAt ?? 0)) return false;
+	const next = sameAccount ? state : emptyUsageState();
+	if (!recordRateLimit(next, info, now)) return false;
+	state.windows = next.windows;
+	state.seenAt = Math.max(state.seenAt ?? 0, now);
+	if (account) state.account = account;
+	else delete state.account;
 	return true;
 }
 
@@ -182,7 +174,8 @@ export function buildUsageReport(provider: string, state: UsageState, now = Date
 		provider,
 		fetchedAt: latest,
 		limits,
-		notes: [`As Claude Code reported it during your last Claude turn (${ago(now - latest)}); it updates with each turn.`],
+		notes: [`As Claude Code reported it during your last Claude turn (${ago(now - latest)}); it updates with each turn.`,
+			...(!email ? ["Account unknown: the SDK did not identify a subscription for these observations."] : [])],
 		metadata: {
 			source: "claude-code-rate-limit-events",
 			...(email ? { email: plan ? `${email} (${plan})` : email } : {}),
@@ -207,12 +200,10 @@ export function loadUsageState(path: string): UsageState {
 				};
 			}
 		}
-		const { email, subscriptionType } = parsed.account ?? {};
-		if (typeof email === "string" || typeof subscriptionType === "string") {
-			state.account = {
-				...(typeof email === "string" ? { email } : {}),
-				...(typeof subscriptionType === "string" ? { subscriptionType } : {}),
-			};
+		if (isFraction(parsed.seenAt)) state.seenAt = parsed.seenAt;
+		const { email, organization, subscriptionType } = parsed.account ?? {};
+		if (typeof email === "string" && typeof subscriptionType === "string") {
+			state.account = { email, ...(typeof organization === "string" ? { organization } : {}), subscriptionType };
 		}
 	} catch (error) {
 		if (!(error instanceof SyntaxError) && !(error && typeof error === "object" && "code" in error && error.code === "ENOENT")) throw error;

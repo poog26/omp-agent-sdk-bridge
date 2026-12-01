@@ -5,16 +5,16 @@ import { createModelManager } from "@oh-my-pi/pi-catalog";
 import { anthropicModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models";
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import * as ompSettings from "@oh-my-pi/pi-coding-agent/config/settings";
-import { createSdkMcpServer, query, type McpSdkServerConfigWithInstance, type Query, type SDKMessage, type SDKRateLimitInfo, type SDKUserMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
+import { createSdkMcpServer, query, type AccountInfo, type McpSdkServerConfigWithInstance, type Query, type SDKMessage, type SDKRateLimitInfo, type SDKUserMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
 import type { Base64ImageSource, ContentBlockParam, MessageParam } from "@anthropic-ai/sdk/resources";
 import * as piTui from "@oh-my-pi/pi-tui";
 import { getAgentDir, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
 import { clearStreamingPartialJson, getStreamingPartialJson, kStreamingLastParseLen, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
-import { createSession, deleteSession, repairToolPairing } from "cc-session-io";
+import { createSession, deleteSession, getClaudeDir, repairToolPairing } from "cc-session-io";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { extendCleanSession as _extendCleanSession, sessionFileBytes, sessionPath, type ToolRound } from "./session-extend.js";
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
-import { dirname, join } from "path";
+import { dirname, join, resolve } from "path";
 import { fileURLToPath } from "url";
 import { createHash, randomUUID } from "crypto";
 import { PROVIDER_ID, messageContentToText, convertPiMessages } from "./convert.js";
@@ -34,7 +34,7 @@ import { askClaudeToolPolicy, resolveAskClaudeMode, type AskClaudeMode } from ".
 import { jsonSchemaToZodSchema } from "./typebox-to-zod.js";
 import { applyClaudeUsage, type UsageTarget } from "./usage.js";
 import { cacheReadableAt } from "./cache-settle.js";
-import { buildUsageReport, loadUsageState, recordAccount, recordRateLimit } from "./usage-report.js";
+import { buildUsageReport, loadUsageState, recordUsageObservation } from "./usage-report.js";
 import { buildActionSummary, type ToolCallState } from "./askclaude-ui.js";
 import { explainRateLimitFailure, isExtraUsage, isPlanLimitMessage, newRateLimitTracker, rateLimitNotice } from "./rate-limit.js";
 import { QueryMeter, detectMiss, formatReport, formatTokens, promptTokens, readLedger, summarizeLedger, tokensFromReport, type Fingerprint, type LedgerEntry, type PrevCall, type SyncPath } from "./usage-ledger.js";
@@ -166,29 +166,44 @@ function childEnv(): NodeJS.ProcessEnv {
 	return ccChildEnv({ billing: providerSettings.billing, clientApp: CLIENT_APP, promptCacheTtl: providerSettings.promptCacheTtl });
 }
 
-/** The SDK exposes initialization/account metadata independently of streaming input.
- * Keep every user message parked until the same subprocess reports its route. */
-function startQuery(args: Parameters<typeof query>[0]) {
+interface StartedQuery {
+	sdkQuery: Query;
+	ready?: Promise<boolean>;
+	reportLimit(info: SDKRateLimitInfo | undefined): SDKRateLimitInfo | undefined;
+}
+
+/** Explicit billing holds input until this subprocess reports its route. Usage
+ * observations share that metadata request where applicable but never control it. */
+function startQuery(args: Parameters<typeof query>[0]): StartedQuery {
 	const billing = providerSettings.billing ?? "inherit";
-	if (billing === "inherit") return { sdkQuery: query(args), ready: undefined };
 	const input = args.prompt;
 	const gated = async function* () {
 		// A transport may pull synchronously inside query(), before ready is assigned.
 		await Promise.resolve();
-		if (!await ready.catch(() => false)) return;
+		if (!await ready!.catch(() => false)) return;
 		if (typeof input === "string") yield userMessage(input);
 		else yield* input;
 	};
-	const sdkQuery = query({ ...args, prompt: gated() });
-	const ready = sdkQuery.accountInfo().catch(() => {
-		throw new Error(`claude-bridge: billing "${billing}" could not be verified from SDK account metadata; no prompt was sent.`);
-	}).then((account) => {
-		checkBillingRoute(billing, args.options?.env ?? {}, account);
+	const sdkQuery = query(billing === "inherit" ? args : { ...args, prompt: gated() });
+	let account: Promise<AccountInfo | undefined> | undefined;
+	const accountInfo = () => account ??= sdkQuery.accountInfo().catch(() => undefined);
+	const ready = billing === "inherit" ? undefined : accountInfo().then((info) => {
+		checkBillingRoute(billing, args.options?.env ?? {}, info ?? {});
 		return true;
 	});
-	// The consumer observes the rejection even if the SDK never pulls input.
-	void ready.catch(() => {});
-	return { sdkQuery, ready };
+	void ready?.catch(() => {});
+	let path: string | undefined;
+	const env = args.options?.env ?? process.env;
+	return { sdkQuery, ready, reportLimit(info) {
+		if (info) {
+			path ??= usageStatePath(env, args.options?.cwd);
+			const seenAt = Date.now();
+			void accountInfo().then((owner) => {
+				updateUsageState(path!, (state) => recordUsageObservation(state, info, owner, seenAt));
+			});
+		}
+		return reportRateLimit(info);
+	} };
 }
 
 // Claude Code settings applied to every bridge-spawned process (flag tier, so they
@@ -216,8 +231,15 @@ function claudeSettings(opts: { gitInstructions?: boolean; outputStyle?: string 
 // terminal-tone section) unless the user opted into Claude Code's own style or
 // into plain appending. Falls back to appending if the style can't be written.
 const PERSONA_PLUGIN_DIR = join(getAgentDir(), "claude-bridge", "persona-plugin");
-const USAGE_STATE_PATH = join(getAgentDir(), "claude-bridge", "usage.json");
-let accountInfoRequested = false;
+const USAGE_STATE_DIR = join(getAgentDir(), "claude-bridge", "usage");
+
+function usageStatePath(env: NodeJS.ProcessEnv, cwd = process.cwd()): string {
+	const configured = process.platform === "win32"
+		? Object.keys(env).find((name) => name.toUpperCase() === "CLAUDE_CONFIG_DIR") : "CLAUDE_CONFIG_DIR";
+	const dir = resolve(cwd, getClaudeDir(configured ? env[configured] : undefined));
+	const identity = process.platform === "win32" ? dir.toLowerCase() : dir;
+	return join(USAGE_STATE_DIR, `${createHash("sha256").update(identity).digest("hex")}.json`);
+}
 function personaStyleFor(personality: string | undefined, forward: ForwardSettings): PersonaStyle | undefined {
 	if (!personality || forward.personality === false) return undefined;
 	if (providerSettings.claudeOutputStyle || providerSettings.personaAs === "append") return undefined;
@@ -591,7 +613,7 @@ async function runOneShot(
 				if (resultUsage) recordCall({ ts: startedAt, kind: "one-shot", model: model.id, ...tokensFromReport(resultUsage) });
 			} else if (message.type === "rate_limit_event") {
 				const info = message.rate_limit_info;
-				limit = reportRateLimit(info) ?? limit;
+				limit = started.reportLimit(info) ?? limit;
 				if (isExtraUsage(info) && !providerSettings.allowExtraUsage) {
 					errorText = EXTRA_USAGE_STOP_MESSAGE;
 					try { sdkQuery.close(); } catch {}
@@ -638,8 +660,6 @@ async function runOneShot(
 function reportRateLimit(info: SDKRateLimitInfo | undefined): SDKRateLimitInfo | undefined {
 	if (!info) return undefined;
 	debug(`rate_limit_event: status=${info.status} window=${info.rateLimitType ?? "-"} resetsAt=${info.resetsAt ?? "-"} utilization=${info.utilization ?? "-"} overage=${isExtraUsage(info)}`);
-	const seenAt = Date.now();
-	updateUsageState(USAGE_STATE_PATH, (state) => recordRateLimit(state, info, seenAt));
 	const { ctx, rateLimitTracker } = bridgeSession();
 	const notice = rateLimitNotice(info, rateLimitTracker, ctx?.model?.provider);
 	if (notice) ctx?.ui?.notify(notice.message, notice.level);
@@ -1426,7 +1446,7 @@ function processAssistantMessage(message: Extract<SDKMessage, { type: "assistant
  *  whichever path handles it first (processStreamEvent or processAssistantMessage),
  *  and the MCP handler blocks the generator until pi delivers the tool result. */
 async function consumeQuery(
-	sdkQuery: ReturnType<typeof query>,
+	started: StartedQuery,
 	customToolNameToPi: Map<string, string>,
 	model: Model<any>,
 	wasAborted: () => boolean,
@@ -1434,6 +1454,7 @@ async function consumeQuery(
 	onExtraUsage: () => void,
 	meter: QueryMeter,
 ): Promise<{ capturedSessionId?: string }> {
+	const { sdkQuery } = started;
 	let capturedSessionId: string | undefined;
 	let completed = false;
 
@@ -1456,7 +1477,7 @@ async function consumeQuery(
 		}
 		if (message.type === "rate_limit_event") {
 			const info = message.rate_limit_info;
-			queryCtx.rateLimitStop = reportRateLimit(info) ?? queryCtx.rateLimitStop;
+			queryCtx.rateLimitStop = started.reportLimit(info) ?? queryCtx.rateLimitStop;
 			if (isExtraUsage(info) && !providerSettings.allowExtraUsage) {
 				queryCtx.extraUsageBlocked = true;
 				onExtraUsage();
@@ -1918,17 +1939,10 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 	let retired = false;
 	let mirrorId = resumeSessionId ?? freshSessionId;
 	queryCtx.mirrorSessionId = mirrorId;
-	const accountObservationsSince = Date.now();
-	const { sdkQuery, ready } = startQuery({ prompt: promptStream.stream, options: queryOptions });
+	const started = startQuery({ prompt: promptStream.stream, options: queryOptions });
+	const { sdkQuery, ready } = started;
 	queryCtx.activeQuery = sdkQuery;
 	activeQueryContexts.add(queryCtx);
-	if (!accountInfoRequested) {
-		// Once per process: the account label for OMP's Usage panel, from the SDK's own accountInfo().
-		accountInfoRequested = true;
-		void sdkQuery.accountInfo().then((info) => {
-			updateUsageState(USAGE_STATE_PATH, (state) => recordAccount(state, info, accountObservationsSince));
-		}).catch(() => debug("accountInfo failed"));
-	}
 
 	// 4. Capture context for abort handling
 	const abortCtx = queryCtx;
@@ -1996,7 +2010,7 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 
 	// Background consumer — runs until query ends
 	(ready ?? Promise.resolve()).then(() =>
-		consumeQuery(sdkQuery, customToolNameToPi, model, () => retired || wasAborted || epoch !== owner.epoch, queryCtx, stopForExtraUsage, turnMeter))
+		consumeQuery(started, customToolNameToPi, model, () => retired || wasAborted || epoch !== owner.epoch, queryCtx, stopForExtraUsage, turnMeter))
 		.then(async ({ capturedSessionId }) => {
 			mirrorId = capturedSessionId ?? mirrorId;
 			if (retired) return;
@@ -2066,7 +2080,8 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 					const { sessionId: _freshId, ...baseOptions } = queryOptions;
 					const contOptions = { ...baseOptions, resume: resumeId, ...makeCliDebugOptions("continuation") };
 					sdkQuery.close();
-					const { sdkQuery: contQuery, ready: continuationReady } = startQuery({ prompt: steerPrompt, options: contOptions });
+					const continuation = startQuery({ prompt: steerPrompt, options: contOptions });
+					const { sdkQuery: contQuery, ready: continuationReady } = continuation;
 					queryCtx.activeQuery = contQuery;
 
 					debug(`provider: continuation query, model=${cliModel}, resume=${resumeId.slice(0, 8)}, promptLen=${steerPrompt.length}`);
@@ -2074,7 +2089,7 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 					const contMeter = newTurnMeter("continuation");
 					try {
 						await continuationReady;
-						const { capturedSessionId: contSid } = await consumeQuery(contQuery, customToolNameToPi, model, () => retired || wasAborted, queryCtx, () => { try { contQuery.close(); } catch {} }, contMeter);
+						const { capturedSessionId: contSid } = await consumeQuery(continuation, customToolNameToPi, model, () => retired || wasAborted, queryCtx, () => { try { contQuery.close(); } catch {} }, contMeter);
 						if (retired) return;
 						if (wasAborted || epoch !== owner.epoch) throw new Error("Operation aborted");
 						if (queryCtx.extraUsageBlocked || queryCtx.resultError || queryCtx.terminalToolTurn) {
@@ -2217,7 +2232,7 @@ async function promptAndWait(
 		`isolated=${options.isolated ?? false} resume=${resumeSessionId?.slice(0, 8) ?? "none"}`,
 		`append=${append?.length ?? 0}ch promptLen=${prompt.length}`);
 
-	const { sdkQuery, ready } = startQuery({
+	const { sdkQuery, ready, reportLimit } = startQuery({
 		prompt,
 		options: {
 			cwd,
@@ -2296,7 +2311,7 @@ async function promptAndWait(
 				}
 				case "rate_limit_event": {
 					const info = message.rate_limit_info;
-					limit = reportRateLimit(info) ?? limit;
+					limit = reportLimit(info) ?? limit;
 					if (isExtraUsage(info) && !providerSettings.allowExtraUsage) {
 						close();
 						throw new Error(EXTRA_USAGE_STOP_MESSAGE);
@@ -2489,7 +2504,7 @@ export default async function (pi: ExtensionAPI) {
 		usage: {
 			id: PROVIDER_ID,
 			fetchUsage: async () => {
-				try { return buildUsageReport(PROVIDER_ID, loadUsageState(USAGE_STATE_PATH)); }
+				try { return buildUsageReport(PROVIDER_ID, loadUsageState(usageStatePath(process.env, owner.ctx?.cwd))); }
 				catch { return null; }
 			},
 		},

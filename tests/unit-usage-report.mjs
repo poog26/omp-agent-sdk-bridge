@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
-	buildUsageReport, emptyUsageState, loadUsageState, recordAccount, recordRateLimit,
+	buildUsageReport, emptyUsageState, loadUsageState, recordUsageObservation, recordRateLimit,
 } from "../src/usage-report.ts";
 
 const NOW = Date.UTC(2026, 10, 9, 12, 0, 0);
@@ -76,13 +76,17 @@ test("events without a window type or utilization are ignored", () => {
 	assert.equal(recordRateLimit(state, undefined, NOW), false);
 });
 
-test("the account label comes from accountInfo, and only for a claude.ai login", () => {
+const account = (email, subscriptionType = "max", organization) =>
+	({ email, subscriptionType, organization, apiProvider: "firstParty", apiKeySource: "none" });
+
+test("only an observation from a known subscription carries that account label", () => {
 	const state = emptyUsageState();
-	recordRateLimit(state, { rateLimitType: "five_hour", utilization: 0.1 }, NOW);
-	assert.equal(recordAccount(state, { email: "me@example.com", subscriptionType: "max", apiProvider: "bedrock" }), false);
-	assert.ok(recordAccount(state, { email: "me@example.com", subscriptionType: "max", apiProvider: "firstParty" }));
-	assert.equal(recordAccount(state, { email: "me@example.com", subscriptionType: "max", apiProvider: "firstParty" }), false);
-	assert.equal(buildUsageReport("claude-bridge", state, NOW).metadata.email, "me@example.com (max)");
+	const event = { rateLimitType: "five_hour", utilization: 0.1 };
+	recordUsageObservation(state, event, { ...account("me@example.invalid"), apiProvider: "bedrock" }, NOW);
+	assert.equal(buildUsageReport("claude-bridge", state, NOW).metadata.email, undefined);
+	assert.match(buildUsageReport("claude-bridge", state, NOW).notes.join(" "), /account unknown/i);
+	recordUsageObservation(state, event, account("me@example.invalid"), NOW + 1);
+	assert.equal(buildUsageReport("claude-bridge", state, NOW + 1).metadata.email, "me@example.invalid (max)");
 });
 
 test("the usage reader skips malformed nested windows without losing valid ones", () => {
@@ -91,8 +95,7 @@ test("the usage reader skips malformed nested windows without losing valid ones"
 		const path = join(dir, "usage.json");
 		assert.deepEqual(loadUsageState(path), emptyUsageState());
 		const state = emptyUsageState();
-		recordRateLimit(state, { rateLimitType: "seven_day", utilization: 0.3, resetsAt: inHours(10) }, NOW);
-		recordAccount(state, { email: "me@example.com", subscriptionType: "pro" });
+		recordUsageObservation(state, { rateLimitType: "seven_day", utilization: 0.3, resetsAt: inHours(10) }, account("me@example.invalid", "pro"), NOW);
 		writeFileSync(path, JSON.stringify({ ...state, windows: { ...state.windows, five_hour: null, overage: { utilization: "99%", seenAt: 1 } } }));
 		assert.deepEqual(loadUsageState(path), state);
 		assert.equal(buildUsageReport("claude-bridge", loadUsageState(path), NOW).limits[0].amount.usedFraction, 0.3);
@@ -103,36 +106,31 @@ test("the usage reader skips malformed nested windows without losing valid ones"
 	}
 });
 
-test("a true account change discards the previous account's windows", () => {
+test("delayed observations from a different account never get the newer account's label", () => {
 	const state = emptyUsageState();
-	recordAccount(state, { email: "old@example.com", subscriptionType: "pro" });
-	recordRateLimit(state, { rateLimitType: "seven_day", utilization: 0.9 }, NOW);
-	assert.ok(recordAccount(state, { email: "new@example.com", subscriptionType: "max" }));
-	assert.deepEqual(state.windows, {});
-	assert.equal(buildUsageReport("claude-bridge", state, NOW), null);
+	const old = account("old@example.invalid", "pro");
+	const next = account("new@example.invalid");
+	const observe = (type, value, owner, time) => recordUsageObservation(state, { rateLimitType: type, utilization: value }, owner, NOW + time);
+	observe("seven_day", 0.8, old, 0);
+	observe("five_hour", 0.1, next, 3);
+	assert.equal(observe("seven_day", 0.9, old, 2), false);
+	const known = buildUsageReport("claude-bridge", state, NOW + 4);
+	assert.equal(known.metadata.email, "new@example.invalid (max)");
+	assert.deepEqual(known.limits.map((limit) => [limit.label, limit.amount.usedFraction]), [["5 hours", 0.1]]);
+	observe("seven_day", 0.4, undefined, 5);
+	const unknown = buildUsageReport("claude-bridge", state, NOW + 5);
+	assert.equal(unknown.metadata.email, undefined);
+	assert.deepEqual(unknown.limits.map((limit) => [limit.label, limit.amount.usedFraction]), [["7 days", 0.4]]);
 });
 
-test("delayed accountInfo keeps new query observations but drops the old account's other windows", () => {
+test("same-account observations accumulate, but accounts with different organizations do not share windows", () => {
 	const state = emptyUsageState();
-	recordAccount(state, { email: "old@example.com", subscriptionType: "pro" });
-	recordRateLimit(state, {
-		unifiedWindows: { five_hour: { utilization: 0.9 }, seven_day: { utilization: 0.8 } },
-	}, NOW - 1000);
-	const queryStartedAt = NOW;
-	recordRateLimit(state, { rateLimitType: "five_hour", utilization: 0.1 }, NOW + 1);
-	assert.ok(recordAccount(state, { email: "new@example.com", subscriptionType: "max" }, queryStartedAt));
-	const report = buildUsageReport("claude-bridge", state, NOW + 2);
-	assert.equal(report.metadata.email, "new@example.com (max)");
-	assert.deepEqual(report.limits.map((limit) => limit.label), ["5 hours"]);
-	assert.equal(report.limits[0].amount.usedFraction, 0.1);
-});
-
-test("initial labels, plan updates, email casing and partial accountInfo do not invalidate observations", () => {
-	const state = emptyUsageState();
-	recordRateLimit(state, { rateLimitType: "five_hour", utilization: 0.3 }, NOW);
-	recordAccount(state, { email: "me@example.com", subscriptionType: "pro" });
-	recordAccount(state, { email: "ME@example.com", subscriptionType: "max" });
-	recordAccount(state, { subscriptionType: "pro" });
-	assert.equal(state.account.email, "ME@example.com");
-	assert.equal(buildUsageReport("claude-bridge", state, NOW).limits[0].amount.usedFraction, 0.3);
+	const observe = (type, owner, time) => recordUsageObservation(state, { rateLimitType: type, utilization: 0.3 }, owner, NOW + time);
+	observe("five_hour", account("me@example.invalid", "pro", "Personal"), 0);
+	observe("seven_day", account("ME@example.invalid", "max", "Personal"), 1);
+	const known = buildUsageReport("claude-bridge", state, NOW + 1);
+	assert.equal(known.metadata.email, "ME@example.invalid (max)");
+	assert.deepEqual(known.limits.map((limit) => limit.label), ["5 hours", "7 days"]);
+	observe("seven_day_opus", account("me@example.invalid", "max", "Work"), 2);
+	assert.deepEqual(buildUsageReport("claude-bridge", state, NOW + 2).limits.map((limit) => limit.label), ["7 days (Opus)"]);
 });
