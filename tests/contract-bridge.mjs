@@ -983,6 +983,34 @@ for (const sessionId of ["omp-a", "omp-b"]) {
 }
 console.log("ok   shared delegations keep separate mirrors, rebuild missing files, and surface other I/O failures");
 {
+	const manager = SessionManager.create(askContext.cwd, join(agentDir, "journal-ask-pending"));
+	const ctx = { ...askContext, sessionManager: manager };
+	await startBinding(parent, ctx);
+	manager.appendMessage({ role: "user", content: "delegation history", timestamp: 1 });
+	const ids = ["toolu_early", "toolu_late"];
+	manager.appendMessage({ role: "assistant", provider: "claude-bridge", timestamp: 2,
+		content: ids.map((id) => ({ type: "toolCall", id, name: "read", arguments: {} })),
+	});
+	const results = async () => {
+		messages = [success("delegation answer")];
+		const result = await ask.execute("pending-batch", { prompt: "test", isolated: false }, undefined, undefined, ctx);
+		assert.equal(result.content[0].text, "delegation answer");
+		const file = askMirrorPath(queries.at(-1).options.resume, ctx.cwd);
+		const blocks = readFileSync(file, "utf8").trim().split("\n").flatMap((line) => {
+			const content = JSON.parse(line).message?.content;
+			return Array.isArray(content) ? content : [];
+		});
+		return blocks.filter((block) => block.type === "tool_result").map((block) => [block.tool_use_id, block.content]);
+	};
+	// OMP prunes unpaired calls from the branch snapshot before the bridge sees it.
+	assert.deepEqual(await results(), []);
+	manager.appendMessage(toolResult(ids[0], "first actual result"));
+	assert.deepEqual(await results(), [[ids[0], "first actual result"]]);
+	manager.appendMessage(toolResult(ids[1], "second actual result"));
+	assert.deepEqual(await results(), [[ids[0], "first actual result"], [ids[1], "second actual result"]]);
+}
+console.log("ok   shared mirrors contain only real results as OMP journals an unfinished tool batch");
+{
 	const id = "shared-block-images";
 	const bytes = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWvQAAAAASUVORK5CYII=";
 	const image = { type: "image", mimeType: "image/png", data: bytes };
