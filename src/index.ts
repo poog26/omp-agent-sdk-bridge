@@ -1261,7 +1261,7 @@ function buildMcpServers(tools: Tool[], queryCtx: QueryContext): Record<string, 
 		description: tool.description,
 		// Project root intersections for Claude's tools/list; OMP still
 		// validates calls against the original schema.
-		inputSchema: jsonSchemaToZodSchema(Array.isArray(tool.parameters?.allOf)
+		inputSchema: jsonSchemaToZodSchema(tool.parameters && "allOf" in tool.parameters && Array.isArray(tool.parameters.allOf)
 			? normalizeAnthropicToolSchema(tool.parameters) : tool.parameters),
 		handler: async (): Promise<McpResult> => {
 			if (queryCtx.toolsDisabled) return { isError: true, content: [{ type: "text", text: SIDE_TOOL_ERROR }] };
