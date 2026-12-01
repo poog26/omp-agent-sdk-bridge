@@ -1,7 +1,7 @@
 // Two offline OMP processes, the same provider key/project/Claude config, and a
 // writer that keeps its old mirror open while the successor builds its history.
 import assert from "node:assert/strict";
-import { appendFileSync, closeSync, openSync, readFileSync } from "node:fs";
+import { appendFileSync, closeSync, openSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
@@ -33,7 +33,14 @@ if (process.argv[2] === "writer") {
 	try {
 		const [chunk] = await once(child.stdout, "data", { signal: AbortSignal.timeout(10000) });
 		const first = chunk.toString().trim();
-		const second = mirror("second writer's history");
+		const umask = process.platform === "win32" ? undefined : process.umask(0o022);
+		let second;
+		try {
+			second = mirror("second writer's history");
+		} finally {
+			if (umask !== undefined) process.umask(umask);
+		}
+		if (umask !== undefined) assert.equal(statSync(sessionPath(second, cwd)).mode & 0o777, 0o600, "cold mirrors are private even under umask 022");
 		assert.notEqual(first, second);
 		child.stdin.end("close\n");
 		assert.equal((await exit)[0], 0);

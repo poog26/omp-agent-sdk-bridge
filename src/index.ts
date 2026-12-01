@@ -15,7 +15,7 @@ import { getAgentDir, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
 import { clearStreamingPartialJson, getStreamingPartialJson, kStreamingLastParseLen, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { createSession, deleteSession, getClaudeDir, repairToolPairing } from "cc-session-io";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { extendCleanSession as _extendCleanSession, sessionFileBytes, sessionPath, type ToolRound } from "./session-extend.js";
+import { extendCleanSession as _extendCleanSession, sessionFileBytes, sessionPath, writeNewMirror, type ToolRound } from "./session-extend.js";
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
 import { dirname, join, resolve } from "path";
 import { fileURLToPath } from "url";
@@ -1070,7 +1070,7 @@ function syncSharedSession(
 		...(modelId ? { model: modelId } : {}),
 	});
 	convertAndImportMessages(session, priorMessages, customToolNameToSdk);
-	session.save();
+	writeNewMirror(session);
 	verifyWrittenSession(session.jsonlPath, session.sessionId, session.messages.length, cwd);
 	slot.s = { sessionId: session.sessionId, cursor: priorMessages.length, cwd, history, cleanBytes: sessionFileBytes(session.sessionId, cwd), cleanCursor: priorMessages.length };
 	if (previousSessionId && !preserveId && !replaceActiveQuery) removeMirror(previousSessionId, cwd);

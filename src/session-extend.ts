@@ -7,11 +7,22 @@
 import { randomUUID } from "crypto";
 import { closeSync, mkdirSync, openSync, readFileSync, statSync, writeFileSync } from "fs";
 import { dirname } from "path";
-import { getSessionPath, normalizeProjectPath, openSession, type Session } from "cc-session-io";
+import { getSessionPath, normalizeProjectPath, openSession, serializeRecord, type Session } from "cc-session-io";
 import { convertPiMessages } from "./convert.js";
 
 export function sessionPath(sessionId: string, cwd: string): string {
 	return getSessionPath(sessionId, normalizeProjectPath(cwd), process.env.CLAUDE_CONFIG_DIR);
+}
+
+function writeMirror(path: string, data: string, flag: "w" | "wx"): void {
+	mkdirSync(dirname(path), { recursive: true });
+	writeFileSync(path, data, { encoding: "utf-8", mode: 0o600, flag });
+}
+
+/** cc-session-io's save() has no mode option for a newly imported session. */
+export function writeNewMirror(session: Session): void {
+	const records = session.records;
+	if (records.length > 0) writeMirror(session.jsonlPath, records.map(serializeRecord).join("\n") + "\n", "wx");
 }
 
 export function sessionFileBytes(sessionId: string, cwd: string): number | undefined {
@@ -137,9 +148,7 @@ export function extendCleanSession<M extends { role?: string }>(
 			if ("sessionId" in record) record.sessionId = targetId;
 			return JSON.stringify(record);
 		});
-		const targetPath = sessionPath(targetId, cwd);
-		mkdirSync(dirname(targetPath), { recursive: true });
-		writeFileSync(targetPath, lines.join("\n") + "\n", "utf-8");
+		writeMirror(sessionPath(targetId, cwd), lines.join("\n") + "\n", state.forceRotate ? "wx" : "w");
 	} else {
 		return undefined;
 	}

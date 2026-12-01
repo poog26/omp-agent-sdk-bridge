@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -48,11 +48,23 @@ test("after a completed query, CC's own records stay byte-for-byte and OMP's new
 });
 
 test("after an abort, the bytes measured at the turn's start are kept in a fresh session", () => {
-	writeCc(JSON.stringify({ type: "user", sessionId: sid, uuid: "late", message: { role: "user", content: "[Request interrupted by user]" } }) + "\n");
+	const oldPath = writeCc(JSON.stringify({ type: "user", sessionId: sid, uuid: "late", message: { role: "user", content: "[Request interrupted by user]" } }) + "\n");
 	const state = { sessionId: sid, cursor: 2, cleanCursor: 2, cleanBytes: Buffer.byteLength(ccText), needsRebuild: true, forceRotate: true };
-	const result = extendCleanSession(state, [...history, omp("assistant", "")], cwd, importTail);
+	const umask = process.platform === "win32" ? undefined : process.umask(0o022);
+	const oldMode = statSync(oldPath).mode;
+	let result;
+	try {
+		result = extendCleanSession(state, [...history, omp("assistant", "")], cwd, importTail);
+	} finally {
+		if (umask !== undefined) process.umask(umask);
+	}
 	assert.notEqual(result.sessionId, sid, "an orphan writer may still flush to the old id");
-	const text = readFileSync(sessionPath(result.sessionId, cwd), "utf-8");
+	const path = sessionPath(result.sessionId, cwd);
+	if (umask !== undefined) {
+		assert.equal(statSync(path).mode & 0o777, 0o600, "rotated mirrors are private even under umask 022");
+		assert.equal(statSync(oldPath).mode, oldMode, "do not change the original transcript's permissions");
+	}
+	const text = readFileSync(path, "utf-8");
 	assert.ok(text.includes("CC-ONLY ATTACHMENT"));
 	assert.ok(text.includes("second question"));
 	assert.ok(!text.includes("[Request interrupted by user]"), "records after the turn start are dropped");
