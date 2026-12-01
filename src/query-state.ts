@@ -20,7 +20,7 @@ export class QueryContext {
 	/** A session-owned SDK query that keeps its history only in memory. */
 	memory?: {
 		requestKey: string;
-		history: string[];
+		finalAssistant?: string;
 		idle: boolean;
 		setSignal: (signal: AbortSignal | undefined) => void;
 	};
@@ -31,7 +31,8 @@ export class QueryContext {
 	/** The session file this query resumed, whose tool rounds a rollback can keep. */
 	mirrorSessionId: string | undefined;
 	currentPiStream: AssistantMessageEventStream | null = null;
-	latestCursor = 0;
+	history: readonly string[] = [];
+	toolAssistant?: string;
 	lastRequestMessage?: Context["messages"][number];
 	pendingToolCalls = new Map<string, PendingToolCall>();
 	pendingResults = new Map<string, McpResult>();

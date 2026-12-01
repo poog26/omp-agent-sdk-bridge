@@ -600,6 +600,46 @@ console.log("ok   fresh queries recover from previous limit, upstream and Extra 
 	await new Promise(setImmediate);
 }
 console.log("ok   in-turn compaction replaces the live SDK query and retains every tool result");
+{
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const old = { role: "user", content: "old fixture", timestamp: 1 };
+	const redacted = { ...old, content: "new fixture" };
+	const prompt = { role: "user", content: "continue this conversation", timestamp: 2 };
+	const original = { ...context, messages: [old, prompt] };
+	for (const [suffix, next] of [
+		["reuse", []],
+		["extend", [{ role: "user", content: "intervening message", timestamp: 3 }]],
+	]) {
+		const options = { sessionId: `redacted-fresh-turn-${suffix}`, cwd: agentDir };
+		const answer = await run([success("initial")], original, options);
+		const followup = { ...context, messages: [redacted, prompt, answer, ...next, { ...prompt, timestamp: 4 }] };
+		assert.equal((await run([success("continued")], followup, options)).stopReason, "stop");
+		const mirror = readFileSync(sessionPath(queries.at(-1).options.resume, options.cwd), "utf8");
+		assert.match(mirror, /new fixture/);
+		assert.doesNotMatch(mirror, /old fixture/);
+	}
+
+	const options = { sessionId: "redacted-parked-turn", cwd: agentDir };
+	messages = async function* (closed) {
+		yield toolRequest("toolu_redacted");
+		await closed;
+	};
+	const call = await registered.streamSimple(model, original, options).result();
+	assert.equal(call.stopReason, "toolUse");
+	const parked = queries.at(-1);
+	const filtered = { ...context, messages: [redacted, prompt, call, toolResult("toolu_redacted", "approved output")] };
+	messages = [success("continued")];
+	const continued = registered.streamSimple(model, filtered, options);
+	assert.equal(parked.closed, true, "no tool result can release the old query");
+	const replacement = queries.at(-1);
+	assert.notEqual(replacement.options.resume, parked.options.resume);
+	const mirror = readFileSync(sessionPath(replacement.options.resume, options.cwd), "utf8");
+	assert.match(mirror, /new fixture/);
+	assert.match(mirror, /approved output/);
+	assert.doesNotMatch(mirror, /old fixture/);
+	assert.equal((await continued.result()).stopReason, "stop");
+}
+console.log("ok   changed outbound history replaces stale mirrors and parked tool rounds");
 
 const oneShot = await run([overage, assistant("must not continue"), success("must not continue")], summaryContext);
 assert.equal(oneShot.stopReason, "error");
@@ -640,6 +680,73 @@ async function hostBinding(binding, manager, identity, settings = askSettings) {
 	};
 }
 await startBinding(parent, askContext);
+{
+	let hookCalls = 0;
+	const replacePayload = (pi) => pi.on("before_provider_request", () => {
+		hookCalls++;
+		return { fixture: "replacement payload" };
+	});
+	const cwd = process.env.PI_CODING_AGENT_DIR;
+	const replacement = { path: "fixture-payload-replacer", resolvedPath: "fixture-payload-replacer", factory: replacePayload, error: null };
+	const binding = await bindPreparedExtensions([replacement, ...prepared], cwd);
+	const { runner, options } = await hostBinding(binding, SessionManager.create(cwd, join(agentDir, "journal-provider-replacement")));
+	try {
+		let history = { ...context, messages: [{ role: "user", content: "persisted fixture", timestamp: 1 }, ...context.messages] };
+		const before = queries.length;
+		let dispatches = 0;
+		const request = { ...options, sessionId: "overridden-provider-key",
+			onPayload: (...args) => {
+				assert.equal(queries.length, before + dispatches, "notify before the SDK starts the request");
+				dispatches++;
+				return options.onPayload(...args);
+			},
+		};
+		for (const text of ["first", "second"]) {
+			const answer = await run([success(text)], history, request);
+			assert.equal(answer.stopReason, "stop", answer.errorMessage);
+			assert.equal(answer.content[0].text, text);
+			assert.ok(queries.at(-1).options.resume);
+			history = { ...history, messages: [...history.messages, answer, { role: "user", content: "next fixture", timestamp: 2 }] };
+		}
+		assert.equal(dispatches, 2);
+		assert.equal(hookCalls, 2);
+	} finally {
+		await runner.emit({ type: "session_shutdown" });
+	}
+}
+{
+	const { createAgentSession } = await import("@oh-my-pi/pi-coding-agent");
+	const { initializeExtensions } = await import("@oh-my-pi/pi-coding-agent/modes/runtime-init");
+	const cwd = process.env.PI_CODING_AGENT_DIR;
+	for (const [kind, text] of [
+		["customSystemPrompt", "CLI prompt: keep this exact fixture"],
+		["systemPrompt", "SDK fixed prompt: keep this exact fixture"],
+	]) {
+		const { session } = await createAgentSession({
+			cwd, agentDir: cwd, model, modelRegistry: registry, authStorage: auth, [kind]: text,
+			sessionManager: SessionManager.create(cwd, join(agentDir, `journal-${kind}`)),
+			settings: Settings.isolated({ "secrets.enabled": false }),
+			preloadedPreparedExtensions: prepared, disableExtensionDiscovery: true, cacheWarming: "off",
+			deferStartupModelCacheHydration: true, deferInteractiveStartupWork: true, deferRetryFallbackValidation: true,
+		});
+		try {
+			await initializeExtensions(session, { reportSendError: (_, error) => { throw error; }, reportRuntimeError: (error) => { throw error; } });
+			messages = [success("agent path")];
+			const before = queries.length;
+			await session.prompt("fixture conversation");
+			assert.equal(queries.length, before + 1);
+			const sdk = queries.at(-1).options;
+			assert.ok(sdk.systemPrompt.append.includes(text));
+			const tools = await withToolClient(sdk.mcpServers["custom-tools"], (client) => client.listTools());
+			assert.ok(tools.tools.some((tool) => tool.name === "read"));
+		} finally {
+			await session.dispose();
+		}
+	}
+	await run([success("utility path")], summaryContext);
+	assert.equal(queries.at(-1).options.systemPrompt, "Summarize the input.");
+	assert.equal(queries.at(-1).options.mcpServers, undefined);
+}
 {
 	const invoke = (signal) => ask.execute("cancelled", { prompt: "test cancellation", isolated: true }, signal, undefined, askContext);
 	const before = queries.length;

@@ -19,6 +19,7 @@
 import { MCP_TOOL_PREFIX } from "./skills.js";
 
 export interface OmpPromptParts {
+	customText?: string;
 	personality?: string;
 	skillsAndRules?: string;
 	projectContext?: string;
@@ -51,6 +52,13 @@ function sliceSection(text: string, start: string, ends: string[]): string | und
 export function extractOmpPromptParts(systemPrompt: string[] | string | undefined): OmpPromptParts {
 	const blocks = Array.isArray(systemPrompt) ? systemPrompt : systemPrompt ? [systemPrompt] : [];
 	const parts: OmpPromptParts = {};
+	// --system-prompt renders user text in the leading block, then emits
+	// the same trailing project block. The custom head has no harness runtime.
+	const head = blocks[0];
+	if (head && blocks.slice(1).some((block) => block.includes("<project-context>")) &&
+		!SECTION_ENDS.some((end) => head.includes(`${end}Runtime`))) {
+		parts.customText = head;
+	}
 	for (const block of blocks) {
 		// Personality ends only at the next OMP section: PERSONALITY.md may use its own headings.
 		parts.personality ??= sliceSection(block, "# Personality\n", SECTION_ENDS);
@@ -76,6 +84,7 @@ const READ_TOOL = `${MCP_TOOL_PREFIX}read`;
 /** Compose the text appended to Claude Code's preset. Undefined when nothing applies. */
 export function composeAppend(parts: OmpPromptParts, opts: ProjectionOptions = {}): string | undefined {
 	const sections: string[] = [];
+	if (parts.customText) sections.push(parts.customText);
 	if (opts.personality !== false && parts.personality) sections.push(parts.personality);
 	if (opts.skills !== false && parts.skillsAndRules) {
 		sections.push(
