@@ -7,6 +7,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
+- Include compaction summaries, branch summaries, and model-visible journal notes in shared AskClaude history.
 - Keep tool rounds in the same Claude conversation when OMP adds a tool-intent label, including under `--no-session`.
 - Preserve the arguments of registered tools that replace a built-in tool, such as `read`.
 - Keep Claude billing verification and Extra Usage policy tied to the OMP session that started the request.

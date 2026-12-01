@@ -1102,6 +1102,27 @@ for (const sessionId of ["omp-a", "omp-b"]) {
 }
 console.log("ok   shared delegations keep separate mirrors, rebuild missing files, and surface other I/O failures");
 {
+	const manager = SessionManager.create(askContext.cwd, join(agentDir, "journal-ask-summaries"));
+	const ctx = { ...askContext, sessionManager: manager };
+	await startBinding(parent, ctx);
+	manager.appendMessage({ role: "user", content: "discarded before compaction", timestamp: 1 });
+	const kept = manager.appendMessage({ role: "user", content: "retained journal tail", timestamp: 2 });
+	const compacted = manager.appendCompaction("compacted journal summary", undefined, kept, 100);
+	manager.appendMessage({ role: "user", content: "discarded on the old branch", timestamp: 3 });
+	manager.branchWithSummary(compacted, "branched journal summary");
+	manager.appendCustomMessageEntry("fixture", "visible journal note", false);
+	manager.appendCustomMessageEntry("fixture", "private journal note", true, undefined, undefined, undefined, true);
+	messages = [success("delegation answer")];
+	const answer = await ask.execute("summaries", { prompt: "test", isolated: false }, undefined, undefined, ctx);
+	assert.equal(answer.content[0].text, "delegation answer");
+	const mirror = readFileSync(askMirrorPath(queries.at(-1).options.resume, ctx.cwd), "utf8");
+	for (const marker of ["compacted journal summary", "branched journal summary", "retained journal tail", "visible journal note"]) {
+		assert.equal(mirror.split(marker).length - 1, 1, marker);
+	}
+	assert.doesNotMatch(mirror, /discarded before compaction|discarded on the old branch|private journal note/);
+}
+console.log("ok   shared AskClaude replays OMP journal summaries and eligible custom messages");
+{
 	const manager = SessionManager.create(askContext.cwd, join(agentDir, "journal-ask-pending"));
 	const ctx = { ...askContext, sessionManager: manager };
 	await startBinding(parent, ctx);

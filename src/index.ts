@@ -7,7 +7,7 @@ import { anthropicModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-mode
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import * as ompSettings from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgImagesBlockImages } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { replaceLlmImagesWithText } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, replaceLlmImagesWithText } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { createSdkMcpServer, query, type AccountInfo, type McpSdkServerConfigWithInstance, type Query, type SDKMessage, type SDKRateLimitInfo, type SDKUserMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
 import type { Base64ImageSource, ContentBlockParam, MessageParam } from "@anthropic-ai/sdk/resources";
 import * as piTui from "@oh-my-pi/pi-tui";
@@ -2540,7 +2540,7 @@ async function promptAndWait(
 		if (!options.sessionId) throw new Error("AskClaude shared context requires an OMP session identity");
 		const contextWithPrompt = [...options.context, { role: "user" as const, content: prompt, timestamp: Date.now() }];
 		const sessionKey = `askclaude:${options.sessionId}`;
-		resumeSessionId = syncSharedSession(contextWithPrompt as Context["messages"], cwd, undefined, cliModel, sessionKey).sessionId;
+		resumeSessionId = syncSharedSession(contextWithPrompt, cwd, undefined, cliModel, sessionKey).sessionId;
 	}
 
 	const policy = askClaudeToolPolicy(mode);
@@ -2976,10 +2976,10 @@ export default async function (pi: ExtensionAPI) {
 					};
 				}
 				const isolated = askParams.isolated ?? defaultIsolated;
-				const branch = isolated ? undefined : buildSessionContext(ctx.sessionManager.getBranch()).messages;
+				const branch = isolated ? undefined : convertToLlm(buildSessionContext(ctx.sessionManager.getBranch()).messages);
 				const history = branch && cfgImagesBlockImages.get(privacy)
-					? replaceLlmImagesWithText(branch as Context["messages"], "Image reading is disabled.")
-					: branch as Context["messages"] | undefined;
+					? replaceLlmImagesWithText(branch, "Image reading is disabled.")
+					: branch;
 				const toolCalls = new Map<string, ToolCallState>();
 				const start = Date.now();
 
