@@ -21,7 +21,7 @@ import { dirname, join, resolve } from "path";
 import { fileURLToPath } from "url";
 import { createHash, randomUUID } from "crypto";
 import { PROVIDER_ID, messageContentToText, convertPiMessages } from "./convert.js";
-import { buildVariantModels, buildModels, claudeCodeModelId, parseVariantId, type LongContextSettings, resolveModel as _resolveModel } from "./models.js";
+import { buildVariantModels, buildModels, claudeCodeModelId, parseVariantId, type LongContextSettings, resolveModel } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
 import { isSideConversation } from "./side-conversation.js";
@@ -33,7 +33,7 @@ import { loadConfig, type Config, type ForwardSettings } from "./config.js";
 import { composeAppend, extractOmpPromptParts, isAgentPrompt } from "./omp-prompt.js";
 import { ensurePersonaStyle, type PersonaStyle } from "./persona-style.js";
 import { authRouteNotice, ccChildEnv, checkBillingRoute, promptCacheSeconds } from "./child-env.js";
-import { planThinking, type ThinkingPlan } from "./effort.js";
+import { planThinking, type ThinkingModel, type ThinkingPlan } from "./effort.js";
 import { askClaudeToolPolicy, resolveAskClaudeMode, type AskClaudeMode } from "./askclaude-tools.js";
 import { jsonSchemaToZodSchema } from "./typebox-to-zod.js";
 import { applyClaudeUsage, type UsageTarget } from "./usage.js";
@@ -146,27 +146,30 @@ const SDK_TO_PI_TOOL_NAME: Record<string, string> = {
 	read: "read", write: "write", edit: "edit", bash: "bash",
 };
 
-// Base (unsuffixed) models projected from OMP's Anthropic catalog: the bundled one until
-// the extension loads, then OMP's live catalog as of its last refresh (liveAnthropicCatalog).
-let MODELS = buildModels(getModels("anthropic"));
-let providerSettings: NonNullable<Config["provider"]> = {};
-let longContextSettings: LongContextSettings = { plan: "pro", longContextExtraUsage: false, contextWindow: "auto" };
-
-function resolveModel(input: string) {
-	return _resolveModel(MODELS, input);
+type ProviderSettings = Readonly<NonNullable<Config["provider"]>>;
+interface ProviderBinding {
+	readonly settings: ProviderSettings;
+	readonly longContext: LongContextSettings;
+	readonly models: Array<ThinkingModel & { id: string; contextWindow: number }>;
 }
 
-/** Catalog window for a registered (possibly "-1m"/"-200k") id; decides the window of models the bridge has no measurement for. */
-function catalogWindow(registeredId: string): number | undefined {
-	const { baseId } = parseVariantId(registeredId);
-	return MODELS.find((m) => m.id === baseId)?.contextWindow;
+function longContextFor(settings: ProviderSettings): LongContextSettings {
+	return {
+		plan: settings.plan ?? "pro",
+		longContextExtraUsage: settings.longContextExtraUsage ?? false,
+		contextWindow: settings.contextWindow ?? "auto",
+		forceTwoHundredK: settings.forceTwoHundredK,
+	};
 }
 
-function cliModelFor(model: { id: string }): string {
-	return claudeCodeModelId(model, longContextSettings, catalogWindow(model.id));
+function cliModelFor(model: { id: string }, { models, longContext }: ProviderBinding): string {
+	const { baseId } = parseVariantId(model.id);
+	const catalogWindow = models.find((m) => m.id === baseId)?.contextWindow;
+	return claudeCodeModelId(model, longContext, catalogWindow);
 }
 
 function childEnv(): NodeJS.ProcessEnv {
+	const { settings: providerSettings } = bridgeSession().provider;
 	return ccChildEnv({ billing: providerSettings.billing, clientApp: CLIENT_APP, promptCacheTtl: providerSettings.promptCacheTtl });
 }
 
@@ -179,7 +182,7 @@ interface StartedQuery {
 
 /** Explicit billing holds input until this subprocess reports its route. Usage
  * observations share that metadata request where applicable but never control it. */
-function startQuery(args: Parameters<typeof query>[0], billing = providerSettings.billing ?? "inherit"): StartedQuery {
+function startQuery(args: Parameters<typeof query>[0], billing = bridgeSession().provider.settings.billing ?? "inherit"): StartedQuery {
 	const input = args.prompt;
 	const gated = async function* () {
 		// A transport may pull synchronously inside query(), before ready is assigned.
@@ -222,6 +225,7 @@ function startQuery(args: Parameters<typeof query>[0], billing = providerSetting
 //     system block, so commits and staging don't bust the prompt cache.
 const CLAUDE_MD_EXCLUDES = ["**/CLAUDE.md", "**/AGENTS.md", "**/.claude/rules/**"];
 function claudeSettings(opts: { gitInstructions?: boolean; outputStyle?: string } = {}) {
+	const { settings: providerSettings } = bridgeSession().provider;
 	return {
 		claudeMdExcludes: CLAUDE_MD_EXCLUDES,
 		autoMemoryEnabled: providerSettings.autoMemoryEnabled ?? false,
@@ -246,6 +250,7 @@ function usageStatePath(env: NodeJS.ProcessEnv, cwd = process.cwd()): string {
 }
 function personaStyleFor(personality: string | undefined, forward: ForwardSettings): PersonaStyle | undefined {
 	if (!personality || forward.personality === false) return undefined;
+	const { settings: providerSettings } = bridgeSession().provider;
 	if (providerSettings.claudeOutputStyle || providerSettings.personaAs === "append") return undefined;
 	try {
 		return ensurePersonaStyle(personality, PERSONA_PLUGIN_DIR);
@@ -339,10 +344,13 @@ class BridgeSession {
 	settings?: ompSettings.Settings;
 	epoch = 0;
 	closed = false;
+	detached?: BridgeSession;
+
+	constructor(readonly provider: ProviderBinding, readonly isDetached = false) {}
 }
 
 const bridgeScope = new AsyncLocalStorage<BridgeSession>();
-const detachedSession = new BridgeSession();
+let testSession: BridgeSession | undefined;
 // The host invokes the binding's hook in this scope. Replacing the payload
 // cannot change which runner executes the hook.
 const bindingScope = new AsyncLocalStorage<{ owner?: BridgeSession }>();
@@ -350,7 +358,7 @@ type NotifyDispatch = () => Promise<void>;
 const byProviderState = new WeakMap<object, BridgeSession>();
 
 function bridgeSession(): BridgeSession {
-	return bridgeScope.getStore() ?? detachedSession;
+	return bridgeScope.getStore() ?? (testSession ??= new BridgeSession({ settings: {}, longContext: longContextFor({}), models: [] }, true));
 }
 
 interface SessionSlot { s: SessionState | null }
@@ -562,6 +570,7 @@ async function runCacheWarm(
 	stream: AssistantMessageEventStream,
 ): Promise<void> {
 	const owner = bridgeSession();
+	const { settings: providerSettings } = owner.provider;
 	const journal = owner.ctx?.sessionManager;
 	const journalId = journal?.getSessionId();
 	const leafId = journal?.getLeafId();
@@ -697,13 +706,14 @@ async function runOneShot(
 		try { sdkQuery?.close(); } catch {}
 	};
 	const owner = bridgeSession();
+	const { settings: providerSettings } = owner.provider;
 	owner.stopQueries.add(onAbort);
 
 	try {
 		const prompt = oneShotPrompt(context.messages);
 		if (typeof prompt === "string" && !prompt.trim()) throw new Error("claude-bridge: one-shot call has an empty prompt");
 		const cwd = (options as { cwd?: string } | undefined)?.cwd ?? process.cwd();
-		const cliModel = cliModelFor(model);
+		const cliModel = cliModelFor(model, owner.provider);
 		const thinking = planThinking(model as any, options ?? {});
 		const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
 		const extraArgs: Record<string, string | null> = {};
@@ -820,7 +830,7 @@ async function runOneShot(
 function reportRateLimit(info: SDKRateLimitInfo | undefined): SDKRateLimitInfo | undefined {
 	if (!info) return undefined;
 	debug(`rate_limit_event: status=${info.status} window=${info.rateLimitType ?? "-"} resetsAt=${info.resetsAt ?? "-"} utilization=${info.utilization ?? "-"} overage=${isExtraUsage(info)}`);
-	const { ctx, rateLimitTracker } = bridgeSession();
+	const { ctx, rateLimitTracker, provider: { settings: providerSettings } } = bridgeSession();
 	const notice = rateLimitNotice(info, rateLimitTracker, ctx?.model?.provider);
 	if (notice) ctx?.ui?.notify(notice.message, notice.level);
 	if (info.status === "rejected" || info.errorCode === "credits_required" || (isExtraUsage(info) && !providerSettings.allowExtraUsage)) return info;
@@ -849,7 +859,7 @@ function callFingerprint(system: unknown, tools: Tool[], thinking: unknown): Fin
 
 /** Ledger an observation; conversation requests also get cache-miss diagnostics. */
 function recordCall(entry: LedgerEntry, sessionKey?: string, fingerprint?: Fingerprint): void {
-	const { ctx, lastCalls, rewrittenSessions, rolledBackSessions } = bridgeSession();
+	const { ctx, lastCalls, rewrittenSessions, rolledBackSessions, provider: { settings: providerSettings } } = bridgeSession();
 	if (sessionKey !== undefined) {
 		const prev = lastCalls.get(sessionKey);
 		// "default" leaves the lifetime to Claude Code, which uses 1h on a plan.
@@ -1147,15 +1157,6 @@ function recordToolRound(slot: SessionSlot, queryCtx: QueryContext, messages: Co
 
 // @internal
 export const __test = {
-	resetSharedSession(key: string = DEFAULT_SESSION_KEY) {
-		detachedSession.sessions.delete(key);
-	},
-	setSharedSession(state: SessionState | null, key: string = DEFAULT_SESSION_KEY) {
-		sessionSlot(key).s = state;
-	},
-	getSharedSession(key: string = DEFAULT_SESSION_KEY) {
-		return detachedSession.sessions.get(key) ?? null;
-	},
 	syncSharedSession,
 	processStreamEvent,
 	deliverToolResults,
@@ -1640,6 +1641,7 @@ async function consumeQuery(
 	meter: QueryMeter,
 ): Promise<{ capturedSessionId?: string }> {
 	const { sdkQuery } = started;
+	const { settings: providerSettings } = bridgeSession().provider;
 	let capturedSessionId: string | undefined;
 	let completed = false;
 	const memory = queryCtx.memory;
@@ -1869,7 +1871,7 @@ async function deliverToolResults(c: QueryContext, results: McpResult[], steer: 
 
 /** Provider entry point. Pi calls this for each new prompt and each tool result.
  *  Two cases: tool result delivery (active query) or fresh query. */
-function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
+function streamClaudeAgentSdk(registration: BridgeSession, model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
 	const stream = newAssistantMessageEventStream();
 	const providerState = options?.providerSessionState;
 	let owner = providerState && byProviderState.get(providerState);
@@ -1884,14 +1886,15 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		options.signal?.throwIfAborted();
 		// The Agent SDK owns the wire payload. This describes the dispatch but
 		// cannot be used to rewrite Claude Code's request.
-		await options.onPayload!({ model: cliModelFor(model) }, model, options.signal);
+		await options.onPayload!({ model: cliModelFor(model, (owner ?? registration).provider) }, model, options.signal);
 		options.signal?.throwIfAborted();
 		if (owner?.epoch !== dispatchEpoch) throw new Error("Session ended before dispatch");
 	});
 	const run = (dispatch?: NotifyDispatch) => {
 		options?.signal?.throwIfAborted();
 		if (owner?.closed) throw new Error("Session ended");
-		return bridgeScope.run(owner ?? detachedSession, () => streamOwnedTurn(model, context, options, stream, dispatch));
+		const session = owner ?? (registration.detached ??= new BridgeSession(registration.provider, true));
+		return bridgeScope.run(session, () => streamOwnedTurn(model, context, options, stream, dispatch));
 	};
 	if (notify && !owner && !options?.signal?.aborted) {
 		const binding: { owner?: BridgeSession } = {};
@@ -1910,6 +1913,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 async function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStreamOptions | undefined, stream: AssistantMessageEventStream, dispatch?: NotifyDispatch): Promise<AssistantMessageEventStream> {
 	const owner = bridgeSession();
 	const { ctx, activeQueryContexts, pendingToolRecoveries } = owner;
+	const { settings: providerSettings } = owner.provider;
 	const sessionKey = (options as { sessionId?: string } | undefined)?.sessionId ?? DEFAULT_SESSION_KEY;
 	const lastMsg = context.messages[context.messages.length - 1];
 	const choice = options?.toolChoice;
@@ -1918,7 +1922,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const sideRequest = !!parentSessionId && sessionKey.startsWith(`${parentSessionId}:side:`);
 	const persistent = ctx?.sessionManager
 		? Boolean(ctx.sessionManager.getSessionFile())
-		: owner === detachedSession && !options?.providerSessionState && !options?.onPayload;
+		: owner.isDetached && !options?.providerSessionState && !options?.onPayload;
 	if (options?.maxTokens !== undefined || options?.prewarm) {
 		const recipe = persistent && !sideRequest && !options.prewarm && options.maxTokens === 1
 			? readyWarmRecipe(owner, model) : undefined;
@@ -1980,7 +1984,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		throw new Error("claude-bridge: the Agent SDK cannot enforce a required or named tool choice.");
 	}
 	// The live SDK child cannot change its model or thinking plan mid-query.
-	const cliModel = cliModelFor(model);
+	const cliModel = cliModelFor(model, owner.provider);
 	const thinking = planThinking(model, options ?? {});
 	const runningPlan = resultCtx?.modelPlan;
 	// OMP can rewrite the already-dispatched prefix, including a tool call,
@@ -2518,13 +2522,14 @@ async function promptAndWait(
 	},
 ): Promise<string> {
 	const owner = bridgeSession();
+	const { settings: providerSettings } = owner.provider;
 	const epoch = owner.epoch;
 	if (signal?.aborted || owner.closed) throw new Error("AskClaude cancelled");
 	const cwd = options.cwd;
 	const requestedModel = options.model ?? "opus";
-	const model = resolveModel(requestedModel);
+	const model = resolveModel(owner.provider.models, requestedModel);
 	const modelId = model?.id ?? requestedModel;
-	const cliModel = model ? cliModelFor(model) : modelId;
+	const cliModel = model ? cliModelFor(model, owner.provider) : modelId;
 
 	// Shared mode: give Claude OMP's current history. Synced into a mirror of its own
 	// (never the provider's: AskClaude only runs when another provider is active, so
@@ -2544,7 +2549,7 @@ async function promptAndWait(
 	const append = composeAppend(extractOmpPromptParts(options.systemPrompt), {
 		personality: false, ...options.forward, skills: false,
 	});
-	const thinking = planThinking((model ?? {}) as any, { reasoning: options.thinking });
+	const thinking = planThinking(model ?? {}, { reasoning: options.thinking });
 	const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
 	const extraArgs: Record<string, string | null> = { "strict-mcp-config": null, model: cliModel };
 	if (thinking.display) extraArgs["thinking-display"] = thinking.display;
@@ -2713,20 +2718,15 @@ export default async function (pi: ExtensionAPI) {
 	const bindingCwd = "cwd" in pi && typeof pi.cwd === "string" ? pi.cwd : undefined;
 	const config = loadConfig(bindingCwd);
 	debug(`load: ${CLIENT_APP} module=${moduleInstanceId}`);
-	providerSettings = config.provider ?? {};
-	longContextSettings = {
-		plan: providerSettings.plan ?? "pro",
-		longContextExtraUsage: providerSettings.longContextExtraUsage ?? false,
-		contextWindow: providerSettings.contextWindow ?? "auto",
-		forceTwoHundredK: providerSettings.forceTwoHundredK,
-	};
-	MODELS = buildModels(await liveAnthropicCatalog(), providerSettings.excludeModels);
+	const providerSettings: ProviderSettings = config.provider ?? {};
+	const longContext = longContextFor(providerSettings);
+	const models = buildModels(await liveAnthropicCatalog(), providerSettings.excludeModels);
 	// Display the actual cache lifetime Claude Code is told to use on either tier.
 	const cacheSeconds = promptCacheSeconds(providerSettings.promptCacheTtl);
-	const registeredModels = buildVariantModels(MODELS, longContextSettings)
+	const registeredModels = buildVariantModels(models, longContext)
 		.map((m) => cacheSeconds ? { ...m, promptCache: { short: cacheSeconds, long: cacheSeconds } } : m);
 
-	const owner = new BridgeSession();
+	const owner = new BridgeSession({ settings: providerSettings, longContext, models });
 	const clearSessions = (event: string) => bridgeScope.run(owner, () => {
 		owner.epoch++;
 		discardWarmRecipe(owner);
@@ -2834,7 +2834,7 @@ export default async function (pi: ExtensionAPI) {
 		api: "claude-bridge",
 		rules: { "preserves-max-output-tokens": false, "stops-output-at-context-window": true },
 		models: registeredModels,
-		streamSimple: streamClaudeAgentSdk,
+		streamSimple: (model, context, options) => streamClaudeAgentSdk(owner, model, context, options),
 		// OMP's Usage panel. Read from disk on each fetch so every OMP process shows
 		// the latest figures Claude Code reported, whichever process ran the turn.
 		usage: {

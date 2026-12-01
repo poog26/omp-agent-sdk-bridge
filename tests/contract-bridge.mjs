@@ -1,7 +1,7 @@
 // Offline SDK-boundary checks: real bridge registration, routing and stream consumption.
 // The SDK query boundary is replaced so these never contact Anthropic or spend usage.
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mock } from "bun:test";
@@ -69,7 +69,8 @@ function applyExtensionProviders({ extensions, runtime, errors }) {
 }
 const parent = await bind();
 applyExtensionProviders(parent);
-const registered = parent.runtime.pendingProviderRegistrations.find(({ name }) => name === "claude-bridge").config;
+const providerFor = (binding) => binding.runtime.pendingProviderRegistrations.find(({ name }) => name === "claude-bridge").config;
+const registered = providerFor(parent);
 const model = registry.find("claude-bridge", "claude-haiku-5-5");
 assert.ok(model, "parent can find its Claude model before subagent setup");
 const success = (text) => ({ type: "result", subtype: "success", result: text, usage: { input_tokens: 1, output_tokens: 1 } });
@@ -81,9 +82,9 @@ const context = {
 	messages: [{ role: "user", content: "test", timestamp: 1 }],
 };
 const summaryContext = { ...context, tools: [], systemPrompt: ["Summarize the input."] };
-async function run(batch, ctx = context, options = {}) {
+async function run(batch, ctx = context, options = {}, provider = registered) {
 	messages = batch;
-	const result = await registered.streamSimple(model, ctx, options).result();
+	const result = await provider.streamSimple(model, ctx, options).result();
 	// Let the query finalizer finish before reusing the top-level context.
 	await new Promise(setImmediate);
 	return result;
@@ -852,7 +853,7 @@ console.log("ok   changing effective SDK model or effort replaces a parked tool 
 	config.provider = { ...config.provider, forward: { projectContext: false, appendText: false } };
 	try {
 		writeFileSync(configPath, JSON.stringify(config));
-		await bind();
+		const provider = providerFor(await bind());
 		const { systemPrompt } = await buildSystemPrompt({
 			cwd: agentDir, personality: "none", skills: [], rules: [], alwaysApplyRules: [],
 			contextFiles: [{ path: join(agentDir, "fixture.md"), content: "# Personality\nProject tone notes" }],
@@ -861,14 +862,13 @@ console.log("ok   changing effective SDK model or effort replaces a parked tool 
 		const result = await run([success("policy preserved")], {
 			...context, systemPrompt,
 			messages: [{ role: "user", content: "Check the prompt projection.", timestamp: 1 }],
-		}, { sessionId: "prompt-projection-policy", cwd: agentDir });
+		}, { sessionId: "prompt-projection-policy", cwd: agentDir }, provider);
 		assert.equal(result.stopReason, "stop");
 		const turn = queries.at(-1).options;
 		assert.equal(turn.systemPrompt.append, undefined);
 		assert.equal(turn.plugins, undefined, "disabled project text must not become a persona style");
 	} finally {
 		writeFileSync(configPath, original);
-		await bind();
 	}
 }
 console.log("ok   disabled project and append text do not become harness sections or a persona style");
@@ -1212,14 +1212,14 @@ console.log("ok   tool results wait for a large cache write to be readable; an e
 	const ask = (history, answer) => run([assistant(answer), success(answer)], { ...context, messages: history }, btw);
 
 	await ask([...main, sideNote(3), user("Q1", 4)], "A1");
-	const mirror = __test.getSharedSession(key);
-	assert.ok(mirror, "the side conversation keeps its mirror after its first turn");
-	const file = sessionPath(mirror.sessionId, cwd);
-	appendFileSync(file, JSON.stringify({ type: "marker", sessionId: mirror.sessionId, note: "written by Claude Code" }) + "\n");
+	const mirror = queries.at(-1).options.resume;
+	assert.ok(mirror, "the first side turn imports the main history into its own mirror");
+	const file = sessionPath(mirror, cwd);
+	appendFileSync(file, JSON.stringify({ type: "marker", sessionId: mirror, note: "written by Claude Code" }) + "\n");
 
 	// OMP rebuilds the side history on every follow-up, with fresh timestamps.
 	await ask([...main, sideNote(30), user("Q1", 40), reply("A1", 50), user("Q2", 60)], "A2");
-	assert.equal(queries.at(-1).options.resume, mirror.sessionId);
+	assert.equal(queries.at(-1).options.resume, mirror);
 	assert.match(readFileSync(file, "utf-8"), /written by Claude Code/, "a follow-up resumes the mirror instead of rebuilding it");
 
 	const moved = [...main, user("main follow-up", 70), reply("main answer 2", 80)];
@@ -1228,8 +1228,11 @@ console.log("ok   tool results wait for a large cache write to be readable; an e
 	assert.doesNotMatch(rebuilt, /written by Claude Code/, "a changed main conversation rebuilds the mirror");
 	assert.match(rebuilt, /main follow-up/);
 
-	await run([assistant("once"), success("once")], context, { sessionId: "omp-main:side:one-off", parentSessionId: "omp-main", cwd });
-	assert.equal(__test.getSharedSession("omp-main:side:one-off"), null, "a one-off side request drops its mirror");
+	await run([assistant("once"), success("once")], { ...context, messages: [...main, user("one-off", 3)] },
+		{ sessionId: "omp-main:side:one-off", parentSessionId: "omp-main", cwd });
+	const oneOffMirror = queries.at(-1).options.resume;
+	assert.ok(oneOffMirror, "the one-off also imports its own history");
+	assert.equal(existsSync(sessionPath(oneOffMirror, cwd)), false, "a one-off side request drops its mirror");
 }
 console.log("ok   /btw follow-ups resume their mirror until the main conversation changes; one-off side requests drop theirs");
 
@@ -1512,7 +1515,6 @@ console.log("ok   warm fork closes on thinking start or first delta, records usa
 		await runner.emit({ type: "session_shutdown" });
 		accountInfo = originalAccount;
 		writeFileSync(configPath, originalConfig);
-		await bind();
 	}
 }
 console.log("ok   real OMP warming journals cancelled usage, preserves streaming spend stops, and overrides the idle dollar floor");
@@ -1585,25 +1587,25 @@ console.log("ok   in-memory OMP main, side, and shared delegation do not create 
 	const params = deobfuscateToolArguments(obfuscator, { prompt: obfuscator.obfuscate(secret) });
 	assert.equal(params.prompt, secret, "OMP restores the actual value for the local tool");
 	const before = queries.length;
+	const projects = join(process.env.CLAUDE_CONFIG_DIR, "projects");
+	const beforeFiles = readdirSync(projects, { recursive: true }).sort();
 	messages = [success("unexpected delegation")];
 	for (const isolated of [false, true]) {
 		const result = await delegated.execute("private", { ...params, isolated }, undefined, undefined, ctx);
 		assert.match(result.content[0].text, /Hide Secrets/);
 		assert.equal(queries.length, before, "neither history nor a restored tool argument reaches the SDK");
-		assert.equal(__test.getSharedSession(`askclaude:${manager.getSessionId()}`), null);
+		assert.deepEqual(readdirSync(projects, { recursive: true }).sort(), beforeFiles);
 	}
 }
 console.log("ok   AskClaude fails closed under the owning session's Hide Secrets policy");
 {
 	const configPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
 	const original = readFileSync(configPath, "utf8");
-	const bindBilling = async (billing) => {
+	const bindBilling = async (billing, allowExtraUsage = false) => {
 		const config = JSON.parse(original);
-		config.provider = { ...config.provider, billing };
+		config.provider = { ...config.provider, billing, allowExtraUsage };
 		writeFileSync(configPath, JSON.stringify(config));
-		const binding = await bind();
-		await startBinding(binding, askContext);
-		return binding.extensions[0].tools.get("AskClaude").definition;
+		return bind();
 	};
 	const savedKey = process.env.ANTHROPIC_API_KEY;
 	const savedToken = process.env.ANTHROPIC_AUTH_TOKEN;
@@ -1611,21 +1613,27 @@ console.log("ok   AskClaude fails closed under the owning session's Hide Secrets
 		eagerPrompt = true;
 		process.env.ANTHROPIC_API_KEY = "fixture-key";
 		process.env.ANTHROPIC_AUTH_TOKEN = "fixture-bearer";
-		const apiAsk = await bindBilling("apiKey");
+		const apiBinding = await bindBilling("apiKey");
+		const api = providerFor(apiBinding);
+		await startBinding(apiBinding, askContext);
+		const apiAsk = apiBinding.extensions[0].tools.get("AskClaude").definition;
 		accountInfo = { apiProvider: "firstParty", apiKeySource: "ANTHROPIC_API_KEY" };
-		const apiFailure = await run([success("must not run")], context, { sessionId: "billing-bearer" });
+		const apiFailure = await run([success("must not run")], context, { sessionId: "billing-bearer" }, api);
 		assert.match(apiFailure.errorMessage, /billing.*apiKey/i);
 		const apiAskFailure = await apiAsk.execute("billing", { prompt: "must not run", isolated: true }, undefined, undefined, askContext);
 		assert.match(apiAskFailure.content[0].text, /billing.*apiKey/i);
 		delete process.env.ANTHROPIC_AUTH_TOKEN;
 		accountInfo = { apiProvider: "anthropicGoogleCloud" };
-		assert.match((await run([success("must not run")], summaryContext)).errorMessage, /billing.*apiKey/i);
+		assert.match((await run([success("must not run")], summaryContext, {}, api)).errorMessage, /billing.*apiKey/i);
 
-		const subAsk = await bindBilling("subscription");
+		const subBinding = await bindBilling("subscription");
+		const sub = providerFor(subBinding);
+		await startBinding(subBinding, askContext);
+		const subAsk = subBinding.extensions[0].tools.get("AskClaude").definition;
 		accountInfo = { apiProvider: "firstParty", subscriptionType: "Claude Pro" };
 		const options = { sessionId: "billing-subscription" };
-		assert.equal((await run([success("verified")], context, options)).content[0]?.text, "verified");
-		const replay = () => run([warmUsage, warmThinking], context, { ...options, maxTokens: 1 });
+		assert.equal((await run([success("verified")], context, options, sub)).content[0]?.text, "verified");
+		const replay = () => run([warmUsage, warmThinking], context, { ...options, maxTokens: 1 }, sub);
 		assert.equal((await replay()).usage.cacheRead, 5000, "a verified SDK subscription may omit the key source");
 		for (const info of [
 			{ apiProvider: "firstParty" },
@@ -1641,7 +1649,7 @@ console.log("ok   AskClaude fails closed under the owning session's Hide Secrets
 		}
 		for (const [ctx, opts] of [[context, { sessionId: "billing-helper" }], [summaryContext, {}]]) {
 			const before = queries.length;
-			const failure = await run([success("must not run")], ctx, opts);
+			const failure = await run([success("must not run")], ctx, opts, sub);
 			assert.match(failure.errorMessage, /billing.*subscription/i);
 			assert.equal(queries.length, before + 1);
 			assert.equal(queries.at(-1).delivered.length, 0);
@@ -1653,6 +1661,53 @@ console.log("ok   AskClaude fails closed under the owning session's Hide Secrets
 		assert.equal(queries.at(-1).delivered.length, 0);
 		await queries.at(-1).pulled;
 		assert.equal(queries.at(-1).input, undefined);
+
+		// Both sessions use the shared registry's stream callback; the runner
+		// that owns the request, not the most recent registration, sets policy.
+		const journal = join(agentDir, "journal-billing-rebind");
+		const first = await hostBinding(subBinding, SessionManager.create(agentDir, journal));
+		let second;
+		const entered = Promise.withResolvers();
+		const release = Promise.withResolvers();
+		try {
+			accountInfo = { apiProvider: "firstParty", subscriptionType: "Claude Pro" };
+			const seed = await run([success("primed")], context, first.options);
+			assert.equal(seed.content[0]?.text, "primed", seed.errorMessage);
+			const followup = { ...context, messages: [...context.messages, seed, { ...context.messages[0], content: "next turn" }] };
+			const before = queries.length;
+			accountInfo = { apiProvider: "firstParty" };
+			messages = [success("unexpected unverified reply")];
+			const pending = registered.streamSimple(model, followup, {
+				...first.options,
+				async onPayload(...args) {
+					await first.options.onPayload(...args);
+					entered.resolve();
+					await release.promise;
+				},
+			}).result();
+			await Promise.race([entered.promise, pending.then(() => { throw new Error("request did not wait for dispatch"); })]);
+			assert.equal(queries.length, before);
+			second = await hostBinding(await bindBilling("inherit", true), SessionManager.create(agentDir, journal));
+			release.resolve();
+			const withheld = await pending;
+			assert.match(withheld.errorMessage, /billing.*subscription/i);
+			const blocked = queries.at(-1);
+			await blocked.pulled;
+			assert.equal(blocked.input, undefined, "the pending subscription prompt remains withheld");
+			assert.deepEqual(blocked.delivered, []);
+
+			accountInfo = { apiProvider: "firstParty", subscriptionType: "Claude Pro" };
+			const stillBlocked = await run([overage, success("unexpected overage reply")], context,
+				{ ...first.options, sessionId: "billing-rebind-extra-usage" });
+			assert.match(stillBlocked.errorMessage, /Extra Usage/);
+			accountInfo = { apiProvider: "firstParty" };
+			const inherited = await run([overage, success("inherit allows the configured route")], context, second.options);
+			assert.equal(inherited.content[0]?.text, "inherit allows the configured route", inherited.errorMessage);
+		} finally {
+			release.resolve();
+			await first.runner.emit({ type: "session_shutdown" });
+			await second?.runner.emit({ type: "session_shutdown" });
+		}
 	} finally {
 		eagerPrompt = false;
 		accountInfo = {};
@@ -1661,10 +1716,10 @@ console.log("ok   AskClaude fails closed under the owning session's Hide Secrets
 		if (savedToken === undefined) delete process.env.ANTHROPIC_AUTH_TOKEN;
 		else process.env.ANTHROPIC_AUTH_TOKEN = savedToken;
 		writeFileSync(configPath, original);
-		await bind();
 	}
 }
 console.log("ok   explicit billing withholds prompts on conflicting environment and SDK routes");
+console.log("ok   overlapping bindings keep their own billing gate and Extra Usage policy");
 {
 	const { createAgentSession } = await import("@oh-my-pi/pi-coding-agent");
 	const { initializeExtensions } = await import("@oh-my-pi/pi-coding-agent/modes/runtime-init");
