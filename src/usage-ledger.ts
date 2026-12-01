@@ -2,7 +2,6 @@
 // differences between reported and streamed main-loop usage.
 // Conversation requests are also checked for cache misses within the cache lifetime.
 
-import { readFileSync } from "node:fs";
 import { CACHE_SETTLE_MS, LARGE_CACHE_WRITE_TOKENS } from "./cache-settle.js";
 
 export type CallKind = "turn" | "turn-summary" | "one-shot" | "warm" | "askclaude" | "unattributed";
@@ -205,12 +204,10 @@ export class QueryMeter {
 
 // --- The ledger file ---
 
-/** Entries from `sinceMs` on, oldest first, including the rolled-over file. */
-export function readLedger(path: string, sinceMs = 0): LedgerEntry[] {
+/** Entries from `sinceMs` on, from snapshots supplied oldest first. */
+export function parseLedger(snapshots: readonly string[], sinceMs = 0): LedgerEntry[] {
 	const entries: LedgerEntry[] = [];
-	for (const file of [`${path}.1`, path]) {
-		let text: string;
-		try { text = readFileSync(file, "utf-8"); } catch { continue; }
+	for (const text of snapshots) {
 		for (const line of text.split("\n")) {
 			if (!line) continue;
 			try {

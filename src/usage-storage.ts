@@ -1,10 +1,10 @@
 // The usage panel and ledger are shared by all OMP processes for one agent dir.
 // Use OMP's process-owned lock so a crash cannot strand either writer.
 import { withFileLockSync } from "@oh-my-pi/pi-utils";
-import { closeSync, mkdirSync, openSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
-import type { LedgerEntry } from "./usage-ledger.js";
+import { parseLedger, type LedgerEntry } from "./usage-ledger.js";
 import { loadUsageState, type UsageState } from "./usage-report.js";
 
 const failedPaths = new Set<string>();
@@ -58,4 +58,21 @@ export function appendLedger(path: string, entry: LedgerEntry): void {
 			closeSync(fd);
 		}
 	});
+}
+
+/** Read the generations under the writer's lock so rollover cannot hide either one. */
+export function readLedger(path: string, sinceMs = 0): LedgerEntry[] {
+	if (!statSync(dirname(path), { throwIfNoEntry: false })) return [];
+	const snapshots = withFileLockSync(path, () => {
+		const texts: string[] = [];
+		for (const file of [`${path}.1`, path]) {
+			try {
+				texts.push(readFileSync(file, "utf8"));
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			}
+		}
+		return texts;
+	}, LOCK_WAIT);
+	return parseLedger(snapshots, sinceMs);
 }

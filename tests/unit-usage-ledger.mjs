@@ -1,10 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, mkdtempSync, rmSync } from "fs";
-import { tmpdir } from "os";
-import { join } from "path";
-
-import { QueryMeter, detectMiss, formatReport, readLedger, summarizeLedger } from "../src/usage-ledger.ts";
+import { QueryMeter, detectMiss, formatReport, parseLedger, summarizeLedger } from "../src/usage-ledger.ts";
 
 const FP = { system: "s1", tools: "t1", thinking: "k1" };
 const prev = (over = {}) => ({ endedAt: 1_000_000, prompt: 100_000, model: "claude-opus-5-5", fingerprint: FP, ...over });
@@ -144,13 +140,10 @@ test("the summary counts only conversation requests in the hit rate and splits e
 	assert.equal(s.lostTokens, 90);
 });
 
-test("the ledger reads back entries from a time on, skipping a torn line", () => {
-	const dir = mkdtempSync(join(tmpdir(), "ledger-"));
-	try {
-		const path = join(dir, "usage-ledger.jsonl");
-		appendFileSync(path, '{"ts":10,"kind":"turn"}\n{"ts":20,"kind":"one-shot"}\n{"ts": 30, "kind": "tu');
-		assert.deepEqual(readLedger(path, 15).map((e) => e.kind), ["one-shot"]);
-	} finally {
-		rmSync(dir, { recursive: true, force: true });
-	}
+test("the ledger keeps generation order, filters by time, and skips torn lines", () => {
+	const generations = [
+		'{"ts":10,"kind":"turn"}\n{"ts":20,"kind":"one-shot"}\n{"ts": 30, "kind": "tu',
+		'{"ts":40,"kind":"warm"}\n',
+	];
+	assert.deepEqual(parseLedger(generations, 15).map((e) => e.kind), ["one-shot", "warm"]);
 });
