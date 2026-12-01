@@ -16,9 +16,15 @@ export function isSideConversation(sessionKey: string): boolean {
 	return sessionKey.includes(":side:conversation:");
 }
 
-/** One hash per message, over what the model sees (role and content, not timestamps). */
-export function messageFingerprints(messages: readonly { role?: string; content?: unknown }[]): string[] {
-	return messages.map((m) => createHash("sha256").update(JSON.stringify([m.role, m.content]) ?? "").digest("hex").slice(0, 16));
+type MessageContent = { role?: string; content?: unknown };
+
+/** Hash what the model sees (role and content, not timestamps). */
+export function messageFingerprint(message: MessageContent): string {
+	return createHash("sha256").update(JSON.stringify([message.role, message.content])).digest("hex").slice(0, 16);
+}
+
+export function messageFingerprints(messages: readonly MessageContent[]): string[] {
+	return messages.map(messageFingerprint);
 }
 
 /**
@@ -26,10 +32,9 @@ export function messageFingerprints(messages: readonly { role?: string; content?
  * was built from, or undefined when they all match. Messages the mirror never recorded
  * count as changed.
  */
-export function firstChangedMessage(known: readonly string[], messages: readonly { role?: string; content?: unknown }[], upTo: number): number | undefined {
-	const current = messageFingerprints(messages.slice(0, upTo));
+export function firstChangedMessage(known: readonly string[], messages: readonly MessageContent[], upTo: number): number | undefined {
 	for (let i = 0; i < upTo; i++) {
-		if (known[i] === undefined || known[i] !== current[i]) return i;
+		if (known[i] === undefined || !messages[i] || known[i] !== messageFingerprint(messages[i])) return i;
 	}
 	return undefined;
 }

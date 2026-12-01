@@ -17,6 +17,13 @@ export class QueryContext {
 	// Query-scoped (fully isolated per query)
 	activeQuery: unknown | null = null;
 	sessionKey?: string;
+	/** A session-owned SDK query that keeps its history only in memory. */
+	memory?: {
+		requestKey: string;
+		history: string[];
+		idle: boolean;
+		setSignal: (signal: AbortSignal | undefined) => void;
+	};
 	/** Newest OMP history rewrite represented in this SDK query. */
 	historyRewriteAt = 0;
 	/** Stop this SDK query without ending OMP's turn, before replacing its history. */

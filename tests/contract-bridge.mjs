@@ -26,11 +26,12 @@ mock.module("@anthropic-ai/claude-agent-sdk", () => ({
 	query({ options, prompt }) {
 		options.stderr?.("fixture-private-stderr");
 		const closed = Promise.withResolvers();
-		const batch = typeof messages === "function" ? messages(closed.promise) : messages;
+		const input = typeof prompt === "string" ? undefined : prompt[Symbol.asyncIterator]();
+		const batch = typeof messages === "function" ? messages(closed.promise, input) : messages;
 		const profile = accountInfo;
 		const call = { options, closed: false, delivered: [], input: prompt };
 		const pull = async () => {
-			if (typeof prompt !== "string") call.input = (await prompt[Symbol.asyncIterator]().next()).value?.message.content;
+			if (input) call.input = (await input.next()).value?.message.content;
 		};
 		call.pulled = eagerPrompt ? pull() : undefined;
 		queries.push(call);
@@ -1289,6 +1290,32 @@ console.log("ok   explicit billing withholds prompts on conflicting environment 
 		const before = queries.length;
 		await assert.rejects(session.runEphemeralTurn({ promptText: "capped", tools: false, maxTokens: 16 }), /does not support maxTokens/);
 		assert.equal(queries.length, before);
+		const { readdirSync } = await import("node:fs");
+		const projects = join(process.env.CLAUDE_CONFIG_DIR, "projects");
+		const beforeFiles = readdirSync(projects, { recursive: true }).sort();
+		const marker = "offline continuity marker";
+		messages = async function* (_, input) {
+			const original = queries.at(-1).input;
+			assert.ok(original.some((block) => block.type === "text" && block.text.includes(marker)));
+			yield success("I'll remember it.");
+			const next = await input.next();
+			if (next.done) return;
+			const content = next.value.message.content;
+			assert.match(typeof content === "string" ? content : content[0].text, /what was the marker/i);
+			yield success(marker);
+		};
+		assert.equal(await session.prompt(`Remember this: ${marker}`), true);
+		const memoryQuery = queries.at(-1);
+		assert.equal(memoryQuery.options.persistSession, false);
+		assert.equal(memoryQuery.options.resume, undefined);
+		assert.equal(memoryQuery.options.sessionId, undefined);
+		assert.equal(await session.prompt("What was the marker?"), true);
+		const reply = session.messages.findLast(({ role }) => role === "assistant");
+		assert.equal(reply.stopReason, "stop", reply.errorMessage);
+		assert.equal(reply.content.find(({ type }) => type === "text")?.text, marker);
+		assert.equal(queries.length, before + 1, "both prompts used the same unsaved SDK conversation");
+		assert.deepEqual(readdirSync(projects, { recursive: true }).sort(), beforeFiles);
+		console.log("ok   real --no-session prompts follow up in one SDK query without a transcript");
 		const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWvQAAAAASUVORK5CYII=";
 		for (const promptText of ["describe the image", ""]) {
 			messages = [success("A pixel.")];
