@@ -25,7 +25,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 - Routine debug logs no longer contain prompts or tool results. Raw CLI debug and stderr capture now require `CLAUDE_BRIDGE_CLI_DEBUG=1`.
-- Session switches release cache-warming state. The README now explains which mirror files are kept and how to remove them.
+- Set the minimum OMP version to the contract-tested 19.3.0; OMP 18.15 lacks required extension APIs.
 
 ## [0.11.6] - 2026-11-29
 

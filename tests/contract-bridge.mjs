@@ -379,6 +379,11 @@ console.log("ok   cold restore and post-abort retries feed validated results wit
 	const credits = await run([{ type: "rate_limit_event", rate_limit_info: { ...info, errorCode: "credits_required" } }, error]);
 	assert.match(credits.errorMessage, /credits_required/);
 	assert.doesNotMatch(credits.errorMessage, /reset/i);
+	const { isBillingCapUsageLimit } = await import("@oh-my-pi/pi-ai");
+	const { extractRetryHint } = await import("@oh-my-pi/pi-utils/fetch-retry");
+	assert.equal(isBillingCapUsageLimit(credits.errorStatus, credits.errorMessage), true);
+	assert.equal(extractRetryHint(undefined, credits.errorMessage), undefined);
+	assert.equal(isBillingCapUsageLimit(rejected.errorStatus, rejected.errorMessage), false);
 	const noEvent = await run([error]);
 	assert.doesNotMatch(noEvent.errorMessage, /reset at /, "a new query never inherits a saved reset hint");
 }

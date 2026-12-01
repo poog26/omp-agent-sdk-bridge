@@ -13,7 +13,7 @@ An [Oh My Pi](https://omp.sh) extension that uses the official [Claude Agent SDK
 - **Billing guardrails**: explicit billing modes check the SDK's reported route before sending your prompt, and the bridge stops on an Extra Usage event unless you opt in.
 - **AskClaude tool**: when another provider is active, delegate a review or question to Claude (read-only by default).
 
-Requires OMP ≥ 18.15 and a working Claude Code login. Made for OMP 19.3.0; tested on Windows 11 with OMP 19.1.1, 19.2.0 and 19.3.0 and Claude Code 2.1.308.
+Requires OMP 19.3.0 or newer and a working Claude Code login. The offline contract suite runs against OMP 19.3.0; the previously advertised 18.15 release lacks required extension APIs.
 
 ## Terms of Service: what this does and doesn't do
 
