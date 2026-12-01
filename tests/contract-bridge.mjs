@@ -1000,6 +1000,87 @@ console.log("ok   malformed checklist entries don't interrupt AskClaude progress
 }
 console.log("ok   OMP’s registered tool adapter receives a failed AskClaude result");
 {
+	const { createAgentSession } = await import("@oh-my-pi/pi-coding-agent");
+	const { initializeExtensions } = await import("@oh-my-pi/pi-coding-agent/modes/runtime-init");
+	const { BUILTIN_LIFECYCLE_SLASH_COMMANDS } = await import("@oh-my-pi/pi-coding-agent/slash-commands/builtin-lifecycle");
+	const { wrapRegisteredTool } = await import("@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper");
+	const { setProjectDir } = await import("@oh-my-pi/pi-utils");
+	const move = BUILTIN_LIFECYCLE_SLASH_COMMANDS.find((command) => command.name === "move").handle;
+	const bridgeDir = process.env.PI_CODING_AGENT_DIR;
+	const configPath = join(bridgeDir, "claude-bridge.json");
+	const originalConfig = readFileSync(configPath, "utf8");
+	const originalCwd = process.cwd();
+	const workspace = (name, askClaude) => {
+		const cwd = join(agentDir, name);
+		mkdirSync(join(cwd, ".omp"), { recursive: true });
+		writeFileSync(join(cwd, ".omp", "claude-bridge.json"), JSON.stringify({ askClaude }));
+		return cwd;
+	};
+	const full = workspace("move-full", {});
+	const disabled = workspace("move-disabled", { enabled: false });
+	const read = workspace("move-read", { allowFullMode: false, defaultMode: "read" });
+	const activeModel = { ...model, provider: "offline-fixture", id: "move-fixture", baseUrl: "https://example.invalid" };
+	const withSession = async (cwd, approval, check) => {
+		setProjectDir(cwd);
+		const settings = Settings.isolated({ "secrets.enabled": false, extensions: [source] });
+		const sessionManager = SessionManager.create(cwd, join(agentDir, `journal-move-${approval}`));
+		const { session } = await createAgentSession({
+			cwd, agentDir: bridgeDir, model: activeModel, modelRegistry: registry, authStorage: auth, settings, sessionManager,
+			preloadedPreparedExtensions: prepared, cacheWarming: "off",
+			deferStartupModelCacheHydration: true, deferInteractiveStartupWork: true, deferRetryFallbackValidation: true,
+		});
+		try {
+			await initializeExtensions(session, { reportSendError: (_, error) => { throw error; }, reportRuntimeError: (error) => { throw error; } });
+			const runner = session.extensionRunner;
+			const registration = runner.getRegisteredTool("AskClaude");
+			assert.equal(registration.definition.approval, approval);
+			const tool = wrapRegisteredTool(registration, runner);
+			await check(async (destination) => {
+				const output = [];
+				const result = await move({ name: "move", text: `/move ${destination}`, args: destination }, {
+					session, sessionManager, settings, cwd: sessionManager.getCwd(), output: (text) => output.push(text),
+				});
+				assert.notEqual(result?.failed, true, output.join("\n"));
+				assert.equal(sessionManager.getCwd(), destination);
+				assert.equal(session.extensionRunner.getRegisteredTool("AskClaude"), registration,
+					"/move must keep the original global extension registration");
+			}, tool);
+		} finally {
+			await session.dispose();
+		}
+	};
+	const expectBlocked = async (tool, mode, error) => {
+		const before = queries.length;
+		const result = await tool.execute("moved", { prompt: "offline move fixture", mode, isolated: true });
+		assert.equal(queries.length, before, "blocked delegation must not reach the SDK");
+		assert.equal(result.isError, true);
+		assert.match(result.content[0].text, error);
+	};
+	try {
+		writeFileSync(configPath, JSON.stringify({ ...JSON.parse(originalConfig), askClaude: { defaultMode: "full" } }));
+		messages = [success("offline move answer")];
+		await withSession(full, "exec", async (moveTo, tool) => {
+			await moveTo(disabled);
+			await expectBlocked(tool, "read", /AskClaude is disabled/);
+			await moveTo(read);
+			await expectBlocked(tool, "full", /full mode is disabled/);
+		});
+		await withSession(read, "read", async (moveTo, tool) => {
+			await moveTo(full);
+			await expectBlocked(tool, "full", /full mode is disabled/);
+			const result = await tool.execute("moved-default", { prompt: "offline move fixture", isolated: true });
+			assert.equal(result.content[0].text, "offline move answer");
+			assert.equal(queries.at(-1).options.cwd, full);
+			assert.equal(queries.at(-1).options.permissionMode, "dontAsk",
+				"a full workspace default cannot elevate a read-tier registration");
+		});
+	} finally {
+		setProjectDir(originalCwd);
+		writeFileSync(configPath, originalConfig);
+	}
+}
+console.log("ok   AskClaude uses the destination workspace policy after /move without widening its approval tier");
+{
 	const firstDir = process.env.CLAUDE_CONFIG_DIR;
 	const firstInfo = { apiProvider: "firstParty", apiKeySource: "none", email: "first@example.invalid", subscriptionType: "pro" };
 	const secondInfo = { apiProvider: "firstParty", apiKeySource: "none", email: "second@example.invalid", subscriptionType: "max" };
