@@ -645,25 +645,33 @@ console.log("ok   in-turn compaction replaces the live SDK query and retains eve
 		assert.doesNotMatch(mirror, /old fixture/);
 	}
 
-	const options = { sessionId: "redacted-parked-turn", cwd: agentDir };
-	messages = async function* (closed) {
-		yield toolRequest("toolu_redacted");
-		await closed;
-	};
-	const call = await registered.streamSimple(model, original, options).result();
-	assert.equal(call.stopReason, "toolUse");
-	const parked = queries.at(-1);
-	const filtered = { ...context, messages: [redacted, prompt, call, toolResult("toolu_redacted", "approved output")] };
-	messages = [success("continued")];
-	const continued = registered.streamSimple(model, filtered, options);
-	assert.equal(parked.closed, true, "no tool result can release the old query");
-	const replacement = queries.at(-1);
-	assert.notEqual(replacement.options.resume, parked.options.resume);
-	const mirror = readFileSync(sessionPath(replacement.options.resume, options.cwd), "utf8");
-	assert.match(mirror, /new fixture/);
-	assert.match(mirror, /approved output/);
-	assert.doesNotMatch(mirror, /old fixture/);
-	assert.equal((await continued.result()).stopReason, "stop");
+	for (const rewrite of ["history", "tool arguments"]) {
+		const options = { sessionId: `redacted-parked-turn-${rewrite}`, cwd: agentDir };
+		messages = async function* (closed) {
+			yield toolRequest("toolu_redacted");
+			await closed;
+		};
+		const call = await registered.streamSimple(model, original, options).result();
+		assert.equal(call.stopReason, "toolUse");
+		const parked = queries.at(-1);
+		const previous = rewrite === "history" ? redacted : old;
+		const toolAssistant = rewrite === "history" ? call : { ...call, content: call.content.map((block) =>
+			block.type === "toolCall" ? { ...block, arguments: { intent: "new tool input" } } : block
+		) };
+		const filtered = { ...context, messages: [previous, prompt, toolAssistant, toolResult("toolu_redacted", "approved output")] };
+		messages = [success("continued")];
+		const continued = registered.streamSimple(model, filtered, options);
+		assert.equal(parked.closed, true, "no tool result can release the old query");
+		const replacement = queries.at(-1);
+		assert.notEqual(replacement.options.resume, parked.options.resume);
+		const mirror = readFileSync(sessionPath(replacement.options.resume, options.cwd), "utf8");
+		assert.match(mirror, /approved output/);
+		if (rewrite === "history") {
+			assert.match(mirror, /new fixture/);
+			assert.doesNotMatch(mirror, /old fixture/);
+		} else assert.match(mirror, /new tool input/);
+		assert.equal((await continued.result()).stopReason, "stop");
+	}
 }
 console.log("ok   changed outbound history replaces stale mirrors and parked tool rounds");
 
@@ -1765,4 +1773,67 @@ console.log("ok   disposing a bound OMP session cancels a side turn waiting to d
 	}
 }
 console.log("ok   malformed catalog and section fields cannot prevent OMP provider registration");
+
+async function withInMemoryTool({ settings, ...tool }, test) {
+	const { createAgentSession } = await import("@oh-my-pi/pi-coding-agent");
+	const { initializeExtensions } = await import("@oh-my-pi/pi-coding-agent/modes/runtime-init");
+	const { session } = await createAgentSession({
+		cwd: agentDir, agentDir: process.env.PI_CODING_AGENT_DIR,
+		model, modelRegistry: registry, authStorage: auth,
+		sessionManager: SessionManager.inMemory(agentDir),
+		settings: Settings.isolated({ "secrets.enabled": false, ...settings }),
+		customTools: [{ label: tool.name, description: "An inert offline fixture", approval: "read", loadMode: "essential", ...tool }],
+		preloadedPreparedExtensions: prepared, disableExtensionDiscovery: true, cacheWarming: "off",
+		deferStartupModelCacheHydration: true, deferInteractiveStartupWork: true, deferRetryFallbackValidation: true,
+	});
+	try {
+		await initializeExtensions(session, { reportSendError: (_, error) => { throw error; }, reportRuntimeError: (error) => { throw error; } });
+		await test(session);
+	} finally {
+		await session.dispose();
+	}
+}
+
+{
+	const { readdirSync } = await import("node:fs");
+	const { z } = await import("zod");
+	const projects = join(process.env.CLAUDE_CONFIG_DIR, "projects");
+	const beforeFiles = readdirSync(projects, { recursive: true }).sort();
+	const before = queries.length;
+	const executed = [];
+	const delivered = [];
+	const intent = "Inspect offline fixture";
+	await withInMemoryTool({
+		name: "fixture_intent", settings: { "tools.intentTracing": true },
+		parameters: z.object({ marker: z.string() }),
+		execute: async (_id, args) => {
+			executed.push(args);
+			return { content: [{ type: "text", text: "inert tool result" }], details: {} };
+		},
+	}, async (session) => {
+		messages = async function* () {
+			yield { type: "assistant", message: { content: [
+				{ type: "tool_use", id: "toolu_intent", name: "mcp__custom-tools__fixture_intent", input: { marker: "ticket", i: intent } },
+			] } };
+			const { options } = queries.at(-1);
+			const result = await withToolClient(options.mcpServers["custom-tools"], (client) =>
+				client.callTool({ name: "fixture_intent", arguments: { marker: "ticket", i: intent } }, undefined, { signal: AbortSignal.timeout(2000) }));
+			delivered.push(result.content[0]?.text);
+			yield success("continued after tool");
+		};
+		await session.prompt("Inspect the fixture.");
+		const call = session.messages.flatMap((msg) => msg.role === "assistant" ? msg.content : []).find((block) => block.type === "toolCall");
+		assert.equal(call?.intent, intent, "OMP annotated the retained assistant call");
+		assert.deepEqual(executed, [{ marker: "ticket" }]);
+		const answer = session.messages.findLast((msg) => msg.role === "assistant");
+		assert.equal(answer.stopReason, "stop", answer.errorMessage);
+		assert.equal(answer.content[0]?.text, "continued after tool");
+		assert.deepEqual(delivered, ["inert tool result"]);
+		assert.equal(queries.length, before + 1, "the SDK that issued the call received its result");
+		assert.equal(queries.at(-1).options.persistSession, false);
+	});
+	assert.deepEqual(readdirSync(projects, { recursive: true }).sort(), beforeFiles);
+}
+console.log("ok   OMP tool intent labels do not interrupt an unsaved tool round");
+
 auth.close();
