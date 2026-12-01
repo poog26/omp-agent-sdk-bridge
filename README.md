@@ -154,14 +154,14 @@ Available whenever the active provider is **not** claude-bridge. Ask your curren
 | Parameter | Values | |
 | --- | --- | --- |
 | `prompt` | string | The question or task. |
-| `mode` | `read` (default), `none`, `full` | `read` = native read/search tools and task bookkeeping, plus the read-only OMP instruction resolver when skills are forwarded; `none` = no tools; `full` = Claude Code's full toolset including writes and bash. |
+| `mode` | `read` (default), `none`, `full` | `read` = native read/search tools and task bookkeeping; `none` = no tools; `full` = Claude Code's full toolset including writes and bash. |
 | `model` | `opus` (default), `sonnet`, `haiku`, `fable`, or a full id | Family names pick the newest model of that family. Explicit picker variants such as `claude-opus-4-6-1m` select that window. |
 | `thinking` | `off` … `max` | Effort level. |
 | `isolated` | boolean | `true` = clean session; `false` (default) = Claude sees the current conversation. |
 
 `read` and `none` use an allowlist with permission prompts off, so Claude Code tools added in the future (or Windows-only ones like PowerShell) can't slip in. Lock out `full` with `askClaude.allowFullMode: false`; the tool then also registers with OMP's read-only approval tier, rejects explicit full-mode calls, and normalizes conflicting full-mode defaults to `read`.
 
-When skills are forwarded, `read` and `full` expose `mcp__custom-tools__read` for `skill://` and `rule://` instructions and skill reference files. This resolver rejects other URL schemes and filesystem paths. `none` omits both the resolver and the skill-loading instructions.
+AskClaude does not forward OMP's Skills & Rules section or resolve `skill://` and `rule://` URLs: OMP does not expose a session-scoped instruction catalog to the tool. This applies to both shared and isolated delegation. Regular bridge provider turns still use OMP's own tools for those reads.
 
 ## Configuration
 

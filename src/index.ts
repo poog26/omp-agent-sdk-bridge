@@ -43,7 +43,6 @@ import { buildActionSummary, type ToolCallState } from "./askclaude-ui.js";
 import { explainRateLimitFailure, isExtraUsage, isPlanLimitMessage, newRateLimitTracker, rateLimitNotice } from "./rate-limit.js";
 import { QueryMeter, detectMiss, formatReport, formatTokens, promptTokens, summarizeLedger, tokensFromReport, type Fingerprint, type LedgerEntry, type PrevCall, type SyncPath } from "./usage-ledger.js";
 import { appendLedger, readLedger, updateUsageState } from "./usage-storage.js";
-import { instructionReader, INSTRUCTION_READ_TOOL } from "./instruction-reader.js";
 
 // OMP 19.2 replaced pi-tui: `Text` is gone and renderers return rows objects instead.
 // The width helpers exist only on 19.2+, so their absence selects the older `Text` path.
@@ -2510,11 +2509,11 @@ async function promptAndWait(
 	}
 
 	const policy = askClaudeToolPolicy(mode);
-	const forward = { personality: false, ...options.forward, ...(mode === "none" ? { skills: false } : {}) };
-	const promptParts = extractOmpPromptParts(options.systemPrompt);
-	const append = composeAppend(promptParts, forward);
-	const instructions = forward.skills !== false && promptParts.skillsAndRules
-		? instructionReader(cwd, signal) : undefined;
+	// OMP does not expose the calling session's instruction catalog to extensions.
+	// Do not resolve its instruction URLs via the process-global catalog.
+	const append = composeAppend(extractOmpPromptParts(options.systemPrompt), {
+		personality: false, ...options.forward, skills: false,
+	});
 	const thinking = planThinking((model ?? {}) as any, { reasoning: options.thinking });
 	const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
 	const extraArgs: Record<string, string | null> = { "strict-mcp-config": null, model: cliModel };
@@ -2534,8 +2533,7 @@ async function promptAndWait(
 			verbatimPrompts: true,
 			permissionMode: policy.permissionMode,
 			...(policy.permissionMode === "bypassPermissions" ? { allowDangerouslySkipPermissions: true } : {}),
-			...(policy.allowedTools ? { allowedTools: [...policy.allowedTools, ...(instructions ? [INSTRUCTION_READ_TOOL] : [])] } : {}),
-			...(instructions ? { mcpServers: { [MCP_SERVER_NAME]: instructions } } : {}),
+			...(policy.allowedTools ? { allowedTools: policy.allowedTools } : {}),
 			...(policy.disallowedTools ? { disallowedTools: policy.disallowedTools } : {}),
 			includePartialMessages: true,
 			// Claude Code's own tools run here, so its git guidance stays on.

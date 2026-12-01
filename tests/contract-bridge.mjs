@@ -858,8 +858,7 @@ const defaultRead = await ask.execute("read", { prompt: "test", isolated: true }
 assert.equal(defaultRead.details.error, undefined);
 assert.equal(queries.at(-1).options.permissionMode, "dontAsk");
 assert.equal(queries.at(-1).options.allowDangerouslySkipPermissions, undefined);
-assert.ok(queries.at(-1).options.allowedTools.includes("mcp__custom-tools__read"));
-assert.ok(queries.at(-1).options.mcpServers["custom-tools"]);
+assert.ok(queries.at(-1).options.allowedTools.includes("Read"));
 const before = queries.length;
 const denied = await ask.execute("full", { prompt: "test", mode: "full", isolated: true }, undefined, undefined, askContext);
 assert.equal(denied.isError, true);
@@ -896,38 +895,28 @@ console.log("ok   restricted defaults and explicit full calls cannot enable perm
 	assert.match(answer.content[0].text, /full mode is disabled/);
 	assert.equal(queries.length, count);
 }
-// Exercise the real MCP server and OMP's real instruction protocols, not a fake reader.
-const { setActiveSkills } = await import("@oh-my-pi/pi-coding-agent/extensibility/skills");
-const { setActiveRules } = await import("@oh-my-pi/pi-coding-agent/capability/rule");
-setActiveSkills([{ name: "audit", description: "fixture", filePath: join(agentDir, "bridge", "skill", "SKILL.md"), baseDir: join(agentDir, "bridge", "skill"), source: "user" }]);
-setActiveRules([{ name: "audit-rule", path: "fixture", content: "RULE FIXTURE BODY" }]);
-const { instructionReader } = await import("../src/instruction-reader.ts");
-const server = instructionReader(process.env.PI_CODING_AGENT_DIR);
-const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
-await server.instance.connect(serverSide);
-const client = new Client({ name: "audit", version: "1" });
-await client.connect(clientSide);
-try {
-	for (const [path, expected] of [["skill://audit", "SKILL FIXTURE BODY"], ["skill://audit/reference.txt", "REFERENCE FIXTURE BODY"], ["rule://audit-rule", "RULE FIXTURE BODY"]]) {
-		const result = await client.callTool({ name: "read", arguments: { path } });
-		assert.ok(!result.isError, JSON.stringify(result));
-		assert.ok(result.content.some((block) => block.type === "text" && block.text.includes(expected)));
-	}
-	for (const path of ["file:///secret", "cfg://test", "xd://write", "/etc/passwd", "skill://audit/../../global.json"]) {
-		const result = await client.callTool({ name: "read", arguments: { path } });
-		assert.equal(result.isError, true, path);
-	}
-	const { resourceBlock } = await import("../src/instruction-reader.ts");
-	const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
-	assert.deepEqual(resourceBlock("skill://figma/a.png", { content: png, contentType: "image/png" }), { type: "image", data: png.toString("base64"), mimeType: "image/png" });
-	assert.match(resourceBlock("skill://figma/a.pdf", { content: Buffer.from("%PDF"), contentType: "application/pdf" }).text, /binary file \(application\/pdf, 4 bytes\)/);
-} finally {
-	await client.close();
-	await server.instance.close();
-	setActiveSkills([]);
-	setActiveRules([]);
+// When OMP cannot supply a session-local catalog, delegation must not offer
+// instruction reads or tell Claude it can use them. Other prompt sections survive.
+for (const isolated of [false, true]) {
+	const delegationContext = {
+		...askContext,
+		getSystemPrompt: () => [
+			"# Skills & Rules\n- audit: session instruction fixture\n⁂ Runtime",
+			"<project-context>session project fixture</project-context>",
+		],
+		sessionManager: { ...askContext.sessionManager, getBranch: () => [] },
+	};
+	await startBinding(parent, delegationContext);
+	messages = [success("delegation without a catalog")];
+	const answer = await ask.execute("no-catalog", { prompt: "test", isolated }, undefined, undefined, delegationContext);
+	assert.equal(answer.content[0].text, "delegation without a catalog");
+	const options = queries.at(-1).options;
+	assert.equal(options.mcpServers, undefined);
+	assert.ok(!options.allowedTools.includes("mcp__custom-tools__read"));
+	assert.doesNotMatch(options.systemPrompt.append, /skill:\/\/|rule:\/\/|session instruction fixture/);
+	assert.match(options.systemPrompt.append, /session project fixture/);
 }
-console.log("ok   delegated MCP reader resolves skills, references and rules and rejects other schemes/traversal");
+console.log("ok   AskClaude omits unscoped instruction reads in shared and isolated delegations");
 
 // Shared delegations must select the mirror belonging to their actual OMP session,
 // even when two branches have the same message count and use the same working dir.
