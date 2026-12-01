@@ -64,17 +64,19 @@ function conflictingRoute(name: string, value: string | undefined): boolean {
 	return name.startsWith("CLAUDE_CODE_USE_") ? /^(1|true|yes|on)$/i.test(value) : true;
 }
 
+/** A native Claude login can omit apiKeySource during SDK initialization. */
+export function isSubscriptionAccount(info: AccountInfo): info is AccountInfo & { subscriptionType: string } {
+	return info.apiProvider === "firstParty" && Boolean(info.subscriptionType) &&
+		(info.apiKeySource === undefined || info.apiKeySource === "none") &&
+		(info.tokenSource === undefined || info.tokenSource === "claude.ai");
+}
+
 /** Only use metadata; never read a saved login, invoke a key helper, or report values. */
 export function checkBillingRoute(billing: Exclude<BillingMode, "inherit">, env: NodeJS.ProcessEnv, info: AccountInfo): void {
 	const conflict = Object.keys(env).find((name) => conflictingRoute(envName(name), env[name]));
-	// A native Claude login can omit apiKeySource during SDK initialization.
-	// A positive subscription report is still required, with no other token source.
-	const subscription = Boolean(info.subscriptionType) &&
-		(info.apiKeySource === undefined || info.apiKeySource === "none") &&
-		(info.tokenSource === undefined || info.tokenSource === "claude.ai");
-	const verified = !conflict && info.apiProvider === "firstParty" && (billing === "apiKey"
-		? info.apiKeySource === "ANTHROPIC_API_KEY"
-		: subscription);
+	const verified = !conflict && (billing === "apiKey"
+		? info.apiProvider === "firstParty" && info.apiKeySource === "ANTHROPIC_API_KEY"
+		: isSubscriptionAccount(info));
 	if (!verified) {
 		throw new Error(`claude-bridge: billing "${billing}" could not be verified${conflict ? ` (${envName(conflict)} conflicts)` : " from SDK account metadata"}; no prompt was sent.`);
 	}

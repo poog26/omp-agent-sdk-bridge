@@ -11,6 +11,7 @@
 
 import { readFileSync } from "node:fs";
 import type { AccountInfo } from "@anthropic-ai/claude-agent-sdk";
+import { isSubscriptionAccount } from "./child-env.js";
 
 export interface ObservedWindow {
 	/** Fraction used, 0..1, as Claude Code reports it. */
@@ -98,7 +99,7 @@ export function recordRateLimit(state: UsageState, info: ReportedRateLimit | und
 /** Apply an observation together with the account metadata from its own query.
  * Never infer the account from time overlap or from a previous query's label. */
 export function recordUsageObservation(state: UsageState, info: ReportedRateLimit, owner: AccountInfo | undefined, now = Date.now()): boolean {
-	const account = owner?.apiProvider === "firstParty" && owner.apiKeySource === "none" && owner.email && owner.subscriptionType
+	const account = owner?.email && isSubscriptionAccount(owner)
 		? { email: owner.email, ...(owner.organization ? { organization: owner.organization } : {}), subscriptionType: owner.subscriptionType } : undefined;
 	const sameAccount = account && state.account &&
 		account.email.toLowerCase() === state.account.email.toLowerCase() && account.organization === state.account.organization;

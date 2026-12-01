@@ -89,6 +89,23 @@ test("only an observation from a known subscription carries that account label",
 	assert.equal(buildUsageReport("claude-bridge", state, NOW + 1).metadata.email, "me@example.invalid (max)");
 });
 
+test("a verified login without a key source keeps its disjoint windows and account label", () => {
+	const state = emptyUsageState();
+	const { apiKeySource: _, ...owner } = account("me@example.invalid");
+	recordUsageObservation(state, { rateLimitType: "five_hour", utilization: 0.3 }, owner, NOW);
+	recordUsageObservation(state, { rateLimitType: "seven_day", utilization: 0.6 }, owner, NOW + 1);
+	const known = buildUsageReport("claude-bridge", state, NOW + 1);
+	assert.equal(known.metadata.email, "me@example.invalid (max)");
+	assert.deepEqual(known.limits.map(({ label, amount }) => [label, amount.usedFraction]), [["5 hours", 0.3], ["7 days", 0.6]]);
+
+	recordUsageObservation(state, { rateLimitType: "seven_day", utilization: 0.8 }, {
+		...owner, apiKeySource: "none", tokenSource: "external",
+	}, NOW + 2);
+	const unknown = buildUsageReport("claude-bridge", state, NOW + 2);
+	assert.equal(unknown.metadata.email, undefined);
+	assert.deepEqual(unknown.limits.map(({ label, amount }) => [label, amount.usedFraction]), [["7 days", 0.8]]);
+});
+
 test("the usage reader skips malformed nested windows without losing valid ones", () => {
 	const dir = mkdtempSync(join(tmpdir(), "ocb-usage-"));
 	try {
