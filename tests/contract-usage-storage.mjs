@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import { appendFileSync, existsSync, mkdirSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { spyOn } from "bun:test";
-import { isFileLockHeld } from "@oh-my-pi/pi-utils";
+import { acquireFileLock, isFileLockHeld } from "@oh-my-pi/pi-utils";
 import { loadUsageState, recordUsageObservation } from "../src/usage-report.ts";
 import { appendLedger, readLedger, updateUsageState } from "../src/usage-storage.ts";
 
@@ -18,7 +18,14 @@ const gate = join(dir, "go");
 const writers = ["five_hour", "seven_day", "seven_day_opus"];
 const account = { apiProvider: "firstParty", apiKeySource: "none", email: "fixture@example.invalid", subscriptionType: "max" };
 
-if (process.argv[2] === "writer") {
+const slowLedger = join(dir, "slow-reader.jsonl");
+const appendReturned = join(dir, "append-returned");
+
+if (process.argv[2] === "contending-writer") {
+	appendLedger(slowLedger, entry(201));
+	appendLedger(slowLedger, entry(202));
+	writeFileSync(appendReturned, "");
+} else if (process.argv[2] === "writer") {
 	const id = Number(process.argv[3]);
 	writeFileSync(join(dir, `ready-${id}`), "");
 	for (let i = 0; !existsSync(gate); i++) {
@@ -63,6 +70,30 @@ if (process.argv[2] === "writer") {
 	if (!rolled) roll();
 	assert.deepEqual(readLedger(boundaryLedger).map(({ ts }) => ts), [102, 103]);
 	console.log("ok   rollover between generation opens cannot hide the previously active file");
+
+	// Hold the same lease as a ledger reader until the writer has submitted
+	// its rows, then keep holding it past the old synchronous retry window.
+	const lease = await acquireFileLock(slowLedger);
+	const contending = Bun.spawn([process.execPath, import.meta.path, "contending-writer"], {
+		stdout: "inherit", stderr: "inherit",
+	});
+	try {
+		try {
+			for (let i = 0; !existsSync(appendReturned); i++) {
+				assert.ok(i < 400 && contending.exitCode === null, "contending writer did not return");
+				await Bun.sleep(5);
+			}
+			await Bun.sleep(300);
+		} finally {
+			lease.release();
+		}
+		assert.equal(await contending.exited, 0);
+		assert.deepEqual(readLedger(slowLedger).map(({ ts }) => ts), [201, 202]);
+	} finally {
+		if (contending.exitCode === null) contending.kill();
+		await contending.exited;
+	}
+	console.log("ok   a slow ledger reader does not lose or duplicate a competing writer's rows");
 
 	appendLedger(ledger, entry(1));
 	appendFileSync(ledger, '{"ts":2,"kind":"tu');
