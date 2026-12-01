@@ -130,7 +130,8 @@ Kept **out** of bridge turns by default, because OMP owns these:
 ### Prompt caching
 
 - **5-minute cache by default.** On a subscription Claude Code would otherwise write 1-hour cache entries, which cost 2× input against 1.25× for 5-minute ones (reads cost the same). Replayed over 21 real bridge sessions, 5 minutes came out about 10% cheaper, the extra misses from longer pauses included. Set `provider.promptCacheTtl` to `"1h"` for long idle gaps, or `"default"` to leave Claude Code's own choice. It uses Claude Code's documented `CLAUDE_CODE_PROMPT_CACHE_TTL` / `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`.
-- **No automatic refreshes on bridge models.** The SDK does not provide a hard output-token cap, so the bridge rejects capped requests and does not send OMP’s one-token cache refreshes. Regular prompt caching still works.
+- **Idle refreshes for saved conversations.** OMP can refresh the cache with an unsaved fork of the Claude session. The bridge keeps the model, prompt settings, thinking and tools unchanged, and closes the query at the first generated block or delta (including thinking). This is an early cutoff, not a hard one-token cap; other capped requests are still rejected. The ledger reports only the usage received before the cutoff.
+- **Claude-plan break-even rule.** With a verified Claude login the bridge also refreshes when the expected saving exceeds the refresh cost but falls below OMP's dollar threshold. Set `provider.cacheWarming: "omp"` to keep OMP's decision rule on every billing route. If a refresh reports Extra Usage before the cutoff, the bridge stops warming that conversation unless you opted in. The refresh cannot observe events after it closes; the next real turn still checks for Extra Usage.
 - **Rebuilds can keep the cache.** When a clean checkpoint is available after an abort or failure, the bridge preserves Claude Code's records through that point and converts only the later messages. If the mirror is missing or the conversation was rewritten, it can rebuild from OMP's history instead.
 
 ### Watching for wasted usage
@@ -184,6 +185,7 @@ Global: `~/.omp/agent/claude-bridge.json`. Project: `.omp/claude-bridge.json`, w
 | `autoMemoryEnabled` | `false` | Let Claude Code write its auto-memory. |
 | `strictMcpConfig` | `true` | Ignore MCP servers from `~/.claude.json` / `.mcp.json`. |
 | `promptCacheTtl` | `"5m"` | Prompt-cache lifetime: `"5m"`, `"1h"`, or `"default"` (Claude Code decides). See [Prompt caching](#prompt-caching). |
+| `cacheWarming` | `"subscription"` | Use the break-even rule on a verified Claude plan, or `"omp"` to keep OMP's rule on all routes. |
 | `pathToClaudeCodeExecutable` | — | Use this `claude` binary instead of the SDK's bundled one. |
 
 **`askClaude`**: `enabled` (true), `name`, `label`, `description`, `defaultMode` (`"read"`), `defaultModel` (`"opus"`), `defaultIsolated` (false), `allowFullMode` (true), `forward` (personality off by default).

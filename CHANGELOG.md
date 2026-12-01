@@ -10,7 +10,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Withhold prompts in explicit billing modes when the SDK can't verify the requested authentication route.
 - Block AskClaude when OMP’s Hide Secrets is enabled or cannot be checked, in both shared and isolated modes.
 - Keep Claude queries and mirrors scoped to their owning OMP session. Do not overwrite another process’s mirror or save Claude transcripts under `--no-session`.
-- Reject hard output-token caps the SDK cannot enforce, including automatic cache refreshes.
+- Reject hard output-token caps outside recognized OMP cache replays; the SDK cannot enforce them.
 - Resume a cold turn from its recorded tool results, or report a pairing error without rerunning tools.
 - Reconcile replacement replies after an interrupted stream, report truncation, and preserve images and reply text on tool-free side turns.
 - Reject unsupported tool choices without releasing parked work, flag AskClaude failures for OMP, and preserve cancellation even when the SDK iterator throws.
@@ -20,12 +20,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Use the rejecting Claude query's reset time, distinguish credit requirements from timed limits, and reject malformed billing and permission opt-ins. Explicit billing modes also honor Windows environment-variable casing.
 - Never dispatch incomplete tool calls; side requests such as `/btw` cannot run tools or leave a Claude query waiting for their results.
 - Close cancelled AskClaude work, reject incomplete SDK streams, and recover from missing or interrupted mirrors without discarding a usable checkpoint.
-- Report real cache writes and handle Extra Usage events after the initial token counts. Distinguish streamed requests from SDK turn totals and price result-only replies.
+- Report real cache writes. Distinguish streamed requests from SDK turn totals and price result-only replies.
 - Keep concurrent `/usage` updates and ledger appends from overwriting one another; recover after a torn ledger line.
 
 ### Changed
 - Routine debug logs no longer contain prompts or tool results. Raw CLI debug and stderr capture now require `CLAUDE_BRIDGE_CLI_DEBUG=1`.
 - Set the minimum OMP version to the contract-tested 19.3.0; OMP 18.15 lacks required extension APIs.
+
+### Restored
+- Idle prompt-cache warming for saved Claude conversations, including the Claude-plan break-even rule. A refresh uses an unsaved fork and closes it at the first generated block or delta, including thinking. An Extra Usage event before the cutoff stops warming for that conversation by default. A refresh cannot see events after the cutoff; the next real turn still checks.
 
 ## [0.11.6] - 2026-11-29
 

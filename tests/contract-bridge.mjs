@@ -907,6 +907,75 @@ console.log("ok   /btw follow-ups resume their mirror until the main conversatio
 	assert.equal(existsSync(sideFile), false, "continued side mirrors are removed");
 }
 console.log("ok   session switches drop side mirrors and retain ordinary mirrors");
+const warmUsage = { type: "stream_event", event: { type: "message_start", message: { usage: {
+	input_tokens: 2, cache_read_input_tokens: 5000, cache_creation_input_tokens: 0, output_tokens: 1,
+} } } };
+const warmThinking = { type: "stream_event", event: {
+	type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" },
+} };
+{
+	const cwd = process.env.PI_CODING_AGENT_DIR;
+	const binding = await bind();
+	const { runner, options } = await hostBinding(binding, SessionManager.create(cwd, join(agentDir, "journal-warming")));
+	const warm = { ...options, maxTokens: 1 };
+	const replay = (batch, opts = warm) => run(batch, context, opts);
+	const previous = process.env.OCB_WARM_FIXTURE;
+	try {
+		process.env.OCB_WARM_FIXTURE = "turn";
+		await replay([success("ready")], { ...options, reasoning: "low" });
+		const turn = queries.at(-1);
+		const before = queries.length;
+		assert.equal((await replay([], { ...warm, signal: AbortSignal.abort() })).stopReason, "aborted");
+		assert.equal(queries.length, before, "pre-abort must not spawn a warm query");
+
+		process.env.OCB_WARM_FIXTURE = "refresh";
+		const updatedUsage = { type: "stream_event", event: { type: "message_delta", usage: { output_tokens: 3 } } };
+		const textDelta = { type: "stream_event", event: {
+			type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "never publish" },
+		} };
+		for (const [cutoff, preceding, output] of [[warmThinking, [], 1], [textDelta, [updatedUsage], 3]]) {
+			const refreshed = await replay(async function* () {
+				yield warmUsage;
+				yield* preceding;
+				yield cutoff;
+				throw new Error("the bridge pulled again after generation started");
+			});
+			assert.equal(refreshed.stopReason, "stop", refreshed.errorMessage);
+			assert.deepEqual([refreshed.usage.cacheRead, refreshed.usage.cacheWrite, refreshed.usage.output], [5000, 0, output]);
+			assert.deepEqual(refreshed.content, [], "generation is never exposed to OMP");
+			const child = queries.at(-1);
+			assert.equal(child.closed, true);
+			assert.equal(child.options.resume, turn.options.sessionId);
+			assert.equal(child.options.forkSession, true);
+			assert.equal(child.options.persistSession, false);
+			assert.equal(child.options.sessionId, undefined);
+			assert.equal(child.options.env.OCB_WARM_FIXTURE, "refresh");
+			for (const key of ["systemPrompt", "settings", "effort", "thinking", "tools", "allowedTools"]) {
+				assert.deepEqual(child.options[key], turn.options[key], key);
+			}
+			assert.deepEqual(Object.keys(child.options.mcpServers), Object.keys(turn.options.mcpServers));
+			assert.equal(child.options.extraArgs.model, turn.options.extraArgs.model);
+		}
+		const ledger = readFileSync(join(cwd, "claude-bridge", "usage-ledger.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+		assert.deepEqual(ledger.filter(row => row.kind === "warm").slice(-2).map(row => [row.cacheRead, row.cacheWrite, row.output]), [[5000, 0, 1], [5000, 0, 3]]);
+
+		const early = await replay([warmUsage, overage, warmThinking, success("never read")]);
+		assert.match(early.errorMessage, /Extra Usage/);
+		assert.deepEqual(queries.at(-1).delivered, ["stream_event", "rate_limit_event"]);
+		assert.equal(queries.at(-1).closed, true);
+		const stopped = queries.length;
+		assert.equal((await replay([])).stopReason, "error");
+		assert.equal(queries.length, stopped, "do not warm this conversation again after Extra Usage");
+		assert.equal((await replay([success("still works")], options)).stopReason, "stop");
+		assert.equal((await replay([])).stopReason, "error");
+		assert.equal(queries.length, stopped + 1, "a real turn does not re-enable warming for that conversation");
+	} finally {
+		if (previous === undefined) delete process.env.OCB_WARM_FIXTURE;
+		else process.env.OCB_WARM_FIXTURE = previous;
+		await runner.emit({ type: "session_shutdown" });
+	}
+}
+console.log("ok   warm fork closes on thinking start or first delta, records usage, and stops on pre-cut-off Extra Usage");
 {
 	const { supportsOutputTokenLimit } = await import("@oh-my-pi/pi-catalog/compat/output-limits");
 	assert.equal(supportsOutputTokenLimit(model), false, "OMP must not advertise a hard cap for this model");
@@ -916,8 +985,14 @@ console.log("ok   session switches drop side mirrors and retain ordinary mirrors
 		assert.match(capped.errorMessage, /cannot enforce an output token cap/);
 		assert.equal(queries.length, before);
 	}
+	const binding = await bind();
+	const manager = SessionManager.create(agentDir, join(agentDir, "journal-real-warmer"));
+	const { runner, options } = await hostBinding(binding, manager);
+	await run([success("real warmer fixture")], context, options);
+	messages = [warmUsage, warmThinking];
 	const { CacheWarmer } = await import("@oh-my-pi/pi-coding-agent/session/cache-warmer");
-	const onDecision = parent.extensions[0].handlers.get("cache_warming_decision")[0];
+	const onDecision = binding.extensions[0].handlers.get("cache_warming_decision")[0];
+	const warmed = Promise.withResolvers();
 	let decided = Promise.withResolvers();
 	let pendingDecision;
 	let streams = 0;
@@ -928,10 +1003,14 @@ console.log("ok   session switches drop side mirrors and retain ordinary mirrors
 		decide: async (event) => {
 			decided.resolve(event.action);
 			if (pendingDecision) return pendingDecision.promise;
-			return (await onDecision(event, { model }))?.action ?? event.action;
+			return (await onDecision(event, { model, sessionManager: manager }))?.action ?? event.action;
 		},
 	});
-	const timeout = setTimeout(() => decided.reject(new Error("no warmer decision")), 2000);
+	warmer.onWarmed = (message) => warmed.resolve(message);
+	const timeout = setTimeout(() => {
+		decided.reject(new Error("no warmer decision"));
+		warmed.resolve(undefined);
+	}, 2000);
 	try {
 		const warmModel = { ...model, promptCache: { short: 300 }, cost: { input: 4, output: 20, cacheRead: 0.4, cacheWrite: 5 } };
 		// Run the real decision at its scheduled slot without waiting for the cache TTL
@@ -942,7 +1021,7 @@ console.log("ok   session switches drop side mirrors and retain ordinary mirrors
 			let timer;
 			globalThis.setTimeout = (task) => { tick = task; return timer = schedule(() => {}, 60_000); };
 			try {
-				warmer.start({ model: warmModel, context, options: { cacheRetention: "short" } }, () => undefined);
+				warmer.start({ model: warmModel, context, options: { ...options, cacheRetention: "short" } }, () => undefined);
 			} finally {
 				globalThis.setTimeout = schedule;
 				clearTimeout(timer);
@@ -951,9 +1030,9 @@ console.log("ok   session switches drop side mirrors and retain ordinary mirrors
 		};
 		startAtScheduledSlot();
 		assert.equal(await decided.promise, "warm", "OMP otherwise would replay");
-		await new Promise(setImmediate);
-		assert.equal(streams, 0);
-		assert.equal(queries.length, before);
+		assert.equal((await warmed.promise)?.usage.cacheRead, 5000, "OMP receives the refresh usage");
+		assert.equal(streams, 1);
+		assert.equal(queries.length, before + 2, "only the real turn and one refresh reached the SDK");
 		// Cancel while OMP is waiting on an extension decision. Even approving the
 		// stale decision must not dispatch a refresh.
 		decided = Promise.withResolvers();
@@ -964,14 +1043,15 @@ console.log("ok   session switches drop side mirrors and retain ordinary mirrors
 		warmer.cancel();
 		pendingDecision.resolve("warm");
 		await new Promise(setImmediate);
-		assert.equal(streams, 0, "late approval cannot replay after cancellation");
-		assert.equal(queries.length, before);
+		assert.equal(streams, 1, "late approval cannot replay after cancellation");
+		assert.equal(queries.length, before + 2);
 	} finally {
 		clearTimeout(timeout);
 		warmer.cancel();
+		await runner.emit({ type: "session_shutdown" });
 	}
 }
-console.log("ok   bridge models reject hard caps and a real OMP warmer cannot dispatch after veto or cancellation");
+console.log("ok   bridge models reject hard caps while a real OMP warmer can refresh but cannot dispatch after cancellation");
 {
 	const directory = join(agentDir, "journal-lifecycle");
 	const main = await hostBinding(parent, SessionManager.create(agentDir, directory));
@@ -1012,6 +1092,9 @@ console.log("ok   OMP parent, child and sibling lifecycle events close only thei
 		assert.equal(queries.at(-1).options.sessionId, undefined);
 	}
 	const before = queries.length;
+	const warm = await run([], context, { ...options, maxTokens: 1 });
+	assert.match(warm.errorMessage, /cannot enforce an output token cap/);
+	assert.equal(queries.length, before, "no refresh is sent for an in-memory conversation");
 	const history = { ...context, messages: [{ role: "user", content: "prior", timestamp: 1 }, ...context.messages] };
 	assert.match((await run([success("never")], history, options)).errorMessage, /persistence is off/);
 	manager.appendMessage(history.messages[0]);
@@ -1079,6 +1162,11 @@ console.log("ok   AskClaude fails closed under the owning session's Hide Secrets
 		const options = { sessionId: "billing-subscription" };
 		assert.equal((await run([success("verified")], context, options)).content[0]?.text, "verified");
 		accountInfo = { apiProvider: "firstParty", apiKeySource: "apiKeyHelper", subscriptionType: "pro" };
+		const warm = await run([warmUsage, warmThinking], context, { ...options, maxTokens: 1 });
+		assert.match(warm.errorMessage, /billing.*subscription/i);
+		assert.deepEqual(queries.at(-1).delivered, []);
+		await queries.at(-1).pulled;
+		assert.equal(queries.at(-1).input, undefined, "a warm replay must also verify billing before sending its prompt");
 		for (const [ctx, opts] of [[context, { sessionId: "billing-helper" }], [summaryContext, {}]]) {
 			const before = queries.length;
 			const failure = await run([success("must not run")], ctx, opts);

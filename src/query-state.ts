@@ -3,7 +3,7 @@
 //
 // Extracted from index.ts so tests can import without activating the extension.
 
-import type { AssistantMessage, AssistantMessageEventStream, Model } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
+import type { AssistantMessage, AssistantMessageEventStream, Context, Model } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
 import type { McpResult } from "./extract-tool-results.js";
 import type { PromptStream } from "./prompt-stream.js";
 import type { SDKRateLimitInfo } from "@anthropic-ai/claude-agent-sdk";
@@ -25,6 +25,7 @@ export class QueryContext {
 	mirrorSessionId: string | undefined;
 	currentPiStream: AssistantMessageEventStream | null = null;
 	latestCursor = 0;
+	lastRequestMessage?: Context["messages"][number];
 	pendingToolCalls = new Map<string, PendingToolCall>();
 	pendingResults = new Map<string, McpResult>();
 	turnToolCallIds: string[] = [];

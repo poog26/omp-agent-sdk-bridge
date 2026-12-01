@@ -72,6 +72,8 @@ export interface Config {
 		 * writes cost 2x input against 1.25x for 5m; reads cost the same.
 		 */
 		promptCacheTtl?: PromptCacheTtl;
+		/** Use the Claude-plan break-even rule, or keep OMP's own rule on all billing routes. */
+		cacheWarming?: "subscription" | "omp";
 		/** Path to the claude binary when the SDK's bundled one can't run. */
 		pathToClaudeCodeExecutable?: string;
 	};
@@ -157,6 +159,10 @@ export function validateConfig(config: Config, warn: (msg: string) => void = con
 	if (p.promptCacheTtl !== undefined && !CACHE_TTLS.has(p.promptCacheTtl)) {
 		warn('claude-bridge: invalid provider.promptCacheTtl, using "5m"');
 		delete p.promptCacheTtl;
+	}
+	if (p.cacheWarming !== undefined && p.cacheWarming !== "subscription" && p.cacheWarming !== "omp") {
+		warn('claude-bridge: invalid provider.cacheWarming, using "subscription"');
+		delete p.cacheWarming;
 	}
 	if (p.plan !== undefined && p.plan !== "pro" && p.plan !== "max") {
 		warn('claude-bridge: invalid provider.plan, using "pro"');
