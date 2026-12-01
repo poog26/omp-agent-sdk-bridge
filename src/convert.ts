@@ -1,9 +1,10 @@
 // Pure pi→Anthropic message conversion helpers.
 // Extracted so they can be tested without pulling in the full extension runtime.
 
-import type { Message as PiMessage } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
+import type { AssistantMessage, Message as PiMessage } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
 import type { Message as SessionMessage, ToolResultBlock } from "cc-session-io";
 import { pascalCase } from "change-case";
+import { parseVariantId } from "./models.js";
 
 export const PROVIDER_ID = "claude-bridge";
 
@@ -49,11 +50,40 @@ export function messageContentToText(
 	return hasText ? parts.join("\n") : "";
 }
 
+export function isProtectedThinking(block: AssistantMessage["content"][number]): boolean {
+	return block.type === "redactedThinking" || (block.type === "thinking" && Boolean(block.thinkingSignature));
+}
+
+/** The Anthropic model whose protected blocks can be replayed from this turn. */
+export function protectedThinkingModel(message: AssistantMessage): string | undefined {
+	if (message.stopReason === "aborted" || message.stopReason === "error" || message.elidedOutputTokens ||
+		message.content.some((block) => block.type === "fallback")) return undefined;
+	const model = message.upstreamModel ?? message.model;
+	if (message.provider === PROVIDER_ID) return parseVariantId(model).baseId;
+	if (message.provider === "anthropic" && message.api === "anthropic-messages") return model;
+	return undefined;
+}
+
+export function thinkingRewriteAt(message: PiMessage): number | undefined {
+	if (message.role === "user") return message.historyRewriteAt;
+	if (message.role === "toolResult") return message.prunedAt;
+	return undefined;
+}
+
+type ReplayBlock = Exclude<SessionMessage["content"], string>[number]
+	| { type: "redacted_thinking"; data: string };
+
+interface ReplayOptions {
+	customToolNameToSdk?: Map<string, string>;
+	retainedToolIds?: Iterable<string>;
+	modelId?: string;
+	rewriteAt?: number;
+}
+
 /** Convert OMP message array to Anthropic API format. */
 export function convertPiMessages(
 	messages: PiMessage[],
-	customToolNameToSdk?: Map<string, string>,
-	retainedToolIds?: Iterable<string>,
+	{ customToolNameToSdk, retainedToolIds, modelId, rewriteAt = -Infinity }: ReplayOptions = {},
 ): { anthropicMessages: SessionMessage[]; sanitizedIds: Map<string, string> } {
 	const anthropicMessages: SessionMessage[] = [];
 	const sanitizedIds = new Map<string, string>();
@@ -77,8 +107,11 @@ export function convertPiMessages(
 	};
 	let afterAssistant = 0;
 	let toolResults: ToolResultBlock[] | undefined;
+	const replayModel = modelId?.replace(/\[1m\]$/, "");
 
 	for (const msg of messages) {
+		const marker = thinkingRewriteAt(msg);
+		if (marker !== undefined) rewriteAt = Math.max(rewriteAt, marker);
 		// OMP 18 "developer" messages (auto-continue, injected notes) have no Claude Code
 		// counterpart; they reach the model as user-turn text rather than vanishing.
 		if (msg.role === "user" || msg.role === "developer") {
@@ -98,23 +131,26 @@ export function convertPiMessages(
 			}
 		} else if (msg.role === "assistant") {
 			const content = Array.isArray(msg.content) ? msg.content : [];
-			const blocks = [];
+			const blocks: ReplayBlock[] = [];
+			let keepThinking: boolean | undefined;
 			for (const block of content) {
 				if (block.type === "text" && block.text) {
 					blocks.push({ type: "text", text: block.text });
-				} else if (block.type === "thinking") {
-					const sig = block.thinkingSignature;
-					const isAnthropicProvider = msg.provider === PROVIDER_ID || msg.api === "anthropic";
-					if (isAnthropicProvider && sig) {
-						blocks.push({ type: "thinking", thinking: block.thinking ?? "", signature: sig });
-					}
+				} else if (block.type === "thinking" || block.type === "redactedThinking") {
+					if (!isProtectedThinking(block)) continue;
+					keepThinking ??= replayModel !== undefined && msg.timestamp > rewriteAt && protectedThinkingModel(msg) === replayModel;
+					if (!keepThinking) continue;
+					if (block.type === "redactedThinking") blocks.push({ type: "redacted_thinking", data: block.data });
+					else blocks.push({ type: "thinking", thinking: block.thinking, signature: block.thinkingSignature! });
 				} else if (block.type === "toolCall") {
 					const toolName = mapPiToolNameToSdk(block.name, customToolNameToSdk);
 					blocks.push({ type: "tool_use", id: replayId(block.id), name: toolName, input: block.arguments ?? {} });
 				}
 			}
 			if (!blocks.length) blocks.push({ type: "text", text: "[incompatible content omitted]" });
-			anthropicMessages.push({ role: "assistant", content: blocks });
+			// cc-session-io's types omit redacted_thinking, but import and JSONL
+			// serialization pass all assistant blocks through unchanged.
+			anthropicMessages.push({ role: "assistant", content: blocks as SessionMessage["content"] });
 			afterAssistant = anthropicMessages.length;
 			toolResults = undefined;
 		} else if (msg.role === "toolResult") {

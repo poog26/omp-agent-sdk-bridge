@@ -20,7 +20,7 @@ import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from 
 import { dirname, join, resolve } from "path";
 import { fileURLToPath } from "url";
 import { createHash, randomUUID } from "crypto";
-import { PROVIDER_ID, messageContentToText, convertPiMessages } from "./convert.js";
+import { PROVIDER_ID, messageContentToText, convertPiMessages, isProtectedThinking, thinkingRewriteAt } from "./convert.js";
 import { buildVariantModels, buildModels, claudeCodeModelId, parseVariantId, type LongContextSettings, resolveModel } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
@@ -384,8 +384,12 @@ function convertAndImportMessages(
 	session: Session,
 	messages: Context["messages"],
 	customToolNameToSdk?: Map<string, string>,
+	modelId?: string,
+	rewriteAt?: number,
 ): void {
-	const { anthropicMessages, sanitizedIds } = convertPiMessages(messages, customToolNameToSdk, retainedToolIds(session));
+	const { anthropicMessages, sanitizedIds } = convertPiMessages(messages, {
+		customToolNameToSdk, retainedToolIds: retainedToolIds(session), modelId, rewriteAt,
+	});
 
 	debug(`convertAndImportMessages: ${messages.length} pi msgs → ${anthropicMessages.length} anthropic msgs`);
 	debug(`convertAndImportMessages: imported roles:`, anthropicMessages.map((m, i) => {
@@ -1054,7 +1058,7 @@ function syncSharedSession(
 	// EXTEND path: OMP's history before `cursor` is unchanged (no compaction or
 	// tree move), so keep CC's own records for it and convert only the rest.
 	if (!replaceActiveQuery && slot.s && priorMessages.length >= slot.s.cursor) {
-		const extended = extendCleanSession(slot, key, priorMessages, cwd, history, customToolNameToSdk);
+		const extended = extendCleanSession(slot, key, priorMessages, cwd, history, customToolNameToSdk, modelId);
 		if (extended) return extended;
 	}
 
@@ -1083,7 +1087,7 @@ function syncSharedSession(
 		...(targetId ? { sessionId: targetId } : {}),
 		...(modelId ? { model: modelId } : {}),
 	});
-	convertAndImportMessages(session, priorMessages, customToolNameToSdk);
+	convertAndImportMessages(session, priorMessages, customToolNameToSdk, modelId);
 	writeNewMirror(session);
 	verifyWrittenSession(session.jsonlPath, session.sessionId, session.messages.length, cwd);
 	slot.s = { sessionId: session.sessionId, cursor: priorMessages.length, cwd, history, cleanBytes: sessionFileBytes(session.sessionId, cwd), cleanCursor: priorMessages.length };
@@ -1109,11 +1113,20 @@ function extendCleanSession(
 	cwd: string,
 	history: readonly string[],
 	customToolNameToSdk?: Map<string, string>,
+	modelId?: string,
 ): SyncResult | undefined {
 	const state = slot.s;
 	if (!state) return undefined;
 	try {
-		const result = _extendCleanSession(state, priorMessages, cwd, (session, tail) => convertAndImportMessages(session, tail, customToolNameToSdk));
+		const result = _extendCleanSession(state, priorMessages, cwd, (session, tail) => {
+			if (!tail.length) return;
+			let rewriteAt = -Infinity;
+			for (let i = 0; i < priorMessages.length - tail.length; i++) {
+				const marker = thinkingRewriteAt(priorMessages[i]);
+				if (marker !== undefined) rewriteAt = Math.max(rewriteAt, marker);
+			}
+			convertAndImportMessages(session, tail, customToolNameToSdk, modelId, rewriteAt);
+		});
 		if (!result) return undefined;
 		verifyWrittenSession(sessionPath(result.sessionId, cwd), result.sessionId, result.totalRecords, cwd);
 		slot.s = { sessionId: result.sessionId, cursor: priorMessages.length, cwd, history, cleanBytes: result.cleanBytes, cleanCursor: priorMessages.length };
@@ -1350,6 +1363,11 @@ function responseText(c: QueryContext): string {
 	return text;
 }
 
+function dropResponseProtectedThinking(c: QueryContext): void {
+	const { responseStart, turnOutput } = c;
+	turnOutput!.content = turnOutput!.content.filter((block, index) => index < responseStart || !isProtectedThinking(block));
+}
+
 function toolArguments(value: unknown): Record<string, unknown> | undefined {
 	return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
@@ -1438,6 +1456,7 @@ function processStreamEvent(
 	const event = (message as SDKMessage & { event: any }).event;
 
 	if (event?.type === "message_start") {
+		if (c.streamedResponse && !c.streamedStop) dropResponseProtectedThinking(c);
 		c.responseStart = c.turnBlocks.length;
 		c.streamResponseId = event.message?.id;
 		c.streamedResponse = true;
@@ -1458,6 +1477,9 @@ function processStreamEvent(
 		} else if (event.content_block?.type === "thinking") {
 			c.turnBlocks.push({ type: "thinking", thinking: "", thinkingSignature: "", index: event.index });
 			c.currentPiStream!.push({ type: "thinking_start", contentIndex: c.turnBlocks.length - 1, partial: c.turnOutput });
+		} else if (event.content_block?.type === "redacted_thinking") {
+			// The start frame contains the whole opaque block; there is no UI delta.
+			c.turnBlocks.push({ type: "redactedThinking", data: event.content_block.data });
 		} else if (event.content_block?.type === "tool_use") {
 			c.turnSawToolCall = true;
 			c.turnToolCallIds.push(event.content_block.id);
@@ -1574,7 +1596,8 @@ function processAssistantMessage(message: Extract<SDKMessage, { type: "assistant
 		c.replacementPrefix = responseText(c);
 		c.streamedResponse = false;
 		c.turnSawToolCall = false;
-		output.content = output.content.filter((block) => block.type !== "toolCall");
+		output.content = output.content.filter((block, index) =>
+			block.type !== "toolCall" && (index < c.responseStart || !isProtectedThinking(block)));
 	}
 	if (assistantMsg.stop_reason != null) {
 		output.stopReason = mapStopReason(assistantMsg.stop_reason);
@@ -1596,11 +1619,18 @@ function processAssistantMessage(message: Extract<SDKMessage, { type: "assistant
 			emitTextBlock(stream, output, text);
 		} else if (block.type === "thinking") {
 			ensureTurnStarted(c);
-			c.turnBlocks.push({ type: "thinking", thinking: block.thinking ?? "", thinkingSignature: block.signature ?? "" });
+			c.turnBlocks.push({
+				type: "thinking", thinking: block.thinking ?? "",
+				...(c.replacementPrefix === undefined ? { thinkingSignature: block.signature } : {}),
+			});
 			const idx = c.turnBlocks.length - 1;
 			c.currentPiStream?.push({ type: "thinking_start", contentIndex: idx, partial: c.turnOutput });
 			if (block.thinking) c.currentPiStream?.push({ type: "thinking_delta", contentIndex: idx, delta: block.thinking, partial: c.turnOutput });
 			c.currentPiStream?.push({ type: "thinking_end", contentIndex: idx, content: block.thinking ?? "", partial: c.turnOutput });
+		} else if (block.type === "redacted_thinking") {
+			if (c.replacementPrefix !== undefined) continue;
+			ensureTurnStarted(c);
+			c.turnBlocks.push({ type: "redactedThinking", data: block.data });
 		} else if (block.type === "tool_use") {
 			// A fallback is delivered one block at a time with no documented
 			// tool-batch boundary. It is unsafe to release just its first call.
@@ -1727,6 +1757,7 @@ async function consumeQuery(
 					const checkReplacement = (queryCtx.streamedResponse && !queryCtx.streamedStop) || queryCtx.replacementPrefix !== undefined;
 					if (!emitted || checkReplacement) {
 						if (!message.result.startsWith(emitted)) throw new Error(REPLACEMENT_MISMATCH);
+						if (queryCtx.streamedResponse && !queryCtx.streamedStop) dropResponseProtectedThinking(queryCtx);
 						ensureTurnStarted(queryCtx);
 						emitTextBlock(queryCtx.currentPiStream, queryCtx.turnOutput, message.result.slice(emitted.length));
 					}

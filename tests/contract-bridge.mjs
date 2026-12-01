@@ -163,6 +163,51 @@ console.log("ok   completed assistant + result fallback emits the answer once");
 	}
 }
 console.log("ok   SDK block interleaving, replacement replies, and truncation preserve the stream contract");
+{
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const question = context.messages[0];
+	const text = { type: "text", text: "visible reply" };
+	const opaque = { type: "redacted_thinking", data: "b3BhcXVlLXdpcmU=" };
+	const event = (ev) => ({ type: "stream_event", event: ev });
+	const start = event({ type: "message_start", message: { id: "msg_protected" } });
+	const open = event({ type: "content_block_start", index: 0, content_block: opaque });
+	const close = event({ type: "content_block_stop", index: 0 });
+	const end = event({ type: "message_stop" });
+	const stop = event({ type: "message_delta", delta: { stop_reason: "end_turn" } });
+	const complete = (id, ...content) => ({ type: "assistant", message: { id, content } });
+	const replay = async (answer, key, first = question) => {
+		const cwd = agentDir;
+		const next = { role: "user", content: "follow-up", timestamp: 9 };
+		const turn = { ...context, messages: [first, answer, next] };
+		assert.equal((await run([success("follow-up answer")], turn, { cwd, sessionId: `protected-${key}` })).stopReason, "stop");
+		const mirror = readFileSync(sessionPath(queries.at(-1).options.resume, cwd), "utf8");
+		return mirror.trim().split("\n").map(JSON.parse).filter((record) => record.type === "assistant")
+			.flatMap((record) => record.message.content);
+	};
+	for (const [kind, frames] of [
+		["streamed", [start, open, complete("msg_protected", opaque), close, stop, end]],
+		["completed", [complete("msg_protected", opaque, text)]],
+	]) {
+		const answer = await run([...frames, success(text.text)], context, { cwd: agentDir, sessionId: `source-${kind}` });
+		assert.deepEqual(await replay(answer, kind), [opaque, text], kind);
+	}
+	const nativeSigned = { type: "thinking", thinking: "Native thinking", signature: "native+/=signature" };
+	const native = {
+		role: "assistant", api: "anthropic-messages", provider: "anthropic", model: model.id, stopReason: "stop", timestamp: 3,
+		content: [{ type: "thinking", thinking: nativeSigned.thinking, thinkingSignature: nativeSigned.signature },
+			{ type: "redactedThinking", data: opaque.data }, text],
+	};
+	assert.deepEqual(await replay(native, "native"), [nativeSigned, opaque, text]);
+	// Same content and cursor, but the route is no longer eligible to replay native thinking.
+	assert.deepEqual(await replay({ ...native, provider: "foreign-gateway" }, "native"), [text]);
+	assert.deepEqual(await replay({ ...native, model: "claude-opus-4-6" }, "different-model"), [text]);
+	assert.deepEqual(await replay(native, "rewritten-prefix", { ...question, historyRewriteAt: 4 }), [text]);
+	const rewritten = await run([start, open, close, end,
+		complete("msg_replacement", { ...opaque, data: "bm90LXJlcGxheWFibGU=" }, text), success(text.text),
+	], context, { cwd: agentDir, sessionId: "source-rewritten" });
+	assert.deepEqual(await replay(rewritten, "rewritten-response"), [text]);
+}
+console.log("ok   compatible protected thinking survives a cold mirror rebuild; incompatible and rewritten blocks do not");
 
 {
 	const ledgerPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge", "usage-ledger.jsonl");
