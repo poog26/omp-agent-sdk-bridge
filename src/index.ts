@@ -465,6 +465,11 @@ function extractUserPromptBlocks(messages: Context["messages"]): ContentBlockPar
 	return hasImage ? blocks : null;
 }
 
+function emptyUsage(): Usage {
+	return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+}
+
 function newAssistantOutput(model: Model<any>, text: string, stopReason: AssistantMessage["stopReason"], errorMessage?: string): AssistantMessage {
 	return {
 		role: "assistant",
@@ -472,8 +477,7 @@ function newAssistantOutput(model: Model<any>, text: string, stopReason: Assista
 		api: model.api,
 		provider: model.provider,
 		model: model.id,
-		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+		usage: emptyUsage(),
 		stopReason,
 		...(errorMessage ? { errorMessage } : {}),
 		timestamp: Date.now(),
@@ -557,6 +561,9 @@ async function runCacheWarm(
 	stream: AssistantMessageEventStream,
 ): Promise<void> {
 	const owner = bridgeSession();
+	const journal = owner.ctx?.sessionManager;
+	const journalId = journal?.getSessionId();
+	const leafId = journal?.getLeafId();
 	const output = newAssistantOutput(model, "", "stop");
 	let sdkQuery: Query | undefined;
 	let startedAt: number | undefined;
@@ -648,13 +655,22 @@ async function runCacheWarm(
 		owner.stopQueries.delete(cancel);
 		signal?.removeEventListener("abort", cancel);
 		recipe.cancel = undefined;
+		const sameJournal = !journal || (journal.getSessionId() === journalId && journal.getLeafId() === leafId);
+		if (!sameJournal) {
+			output.stopReason = "aborted";
+			output.errorMessage = "Operation aborted";
+		}
 		if (startedAt !== undefined) {
 			const { input, output: generated, cacheRead, cacheWrite } = output.usage;
 			debug(`cache-warm: ${output.stopReason} cacheRead=${cacheRead} cacheWrite=${cacheWrite} output=${generated}`);
 			recordCall({ ts: startedAt, kind: "warm", model: model.id, session: recipe.sessionKey.slice(-8),
 				input, output: generated, cacheRead, cacheWrite, ...(output.stopReason === "stop" ? {} : { aborted: true }) },
-				owner.warmRecipe === recipe ? recipe.sessionKey : undefined);
+				sameJournal && owner.warmRecipe === recipe ? recipe.sessionKey : undefined);
 		}
+		// OMP journals the result against its current leaf. If it moved,
+		// keep the charge only in the ledger, including for the partial
+		// message OMP retains on cancellation.
+		if (!sameJournal) output.usage = emptyUsage();
 		markStreamComplete(stream);
 		if (output.stopReason === "stop") {
 			stream.push({ type: "done", reason: "stop", message: output });

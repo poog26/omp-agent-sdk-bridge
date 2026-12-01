@@ -1305,6 +1305,34 @@ console.log("ok   warm fork closes on thinking start or first delta, records usa
 		assert.equal(await decided.promise, "stop", "OMP's idle dollar floor would stop");
 		assert.equal((await warmed.promise)?.message.usage.cacheRead, 5000, "a profitable idle refresh still runs on a Claude plan");
 		assert.equal(streams, sent + 1);
+
+		// Switch the actual journal while the SDK is waiting after acceptance.
+		// The host's persistence callback would write to the new journal.
+		const switchAccepted = Promise.withResolvers();
+		const switchEnded = Promise.withResolvers();
+		const oldJournal = manager.getSessionId();
+		const rowsBeforeSwitch = warmRows().length;
+		messages = async function* (closed) {
+			yield warmUsage;
+			switchAccepted.resolve();
+			await closed;
+		};
+		warmer.onRefreshEnd = switchEnded.resolve;
+		warmer.onWarmed = (message, _, refresh) => manager.appendModelUsage({
+			purpose: "cache-warm", api: message.api, model: message.model, provider: message.provider,
+			usage: message.usage, stopReason: message.stopReason, cacheRefresh: refresh,
+		}, { sessionId: manager.getSessionId(), parentId: manager.getLeafId() });
+		(await startAtScheduledSlot())();
+		await switchAccepted.promise;
+		await manager.newSession();
+		assert.notEqual(manager.getSessionId(), oldJournal);
+		warmer.cancel();
+		await runner.emit({ type: "session_switch", reason: "new" });
+		assert.equal((await switchEnded.promise).outcome, "aborted");
+		assert.ok(!manager.getEntries().some((entry) => entry.type === "model_usage"), "refresh usage must not reach the successor journal");
+		assert.equal(warmer.confirmedEntry, undefined);
+		assert.deepEqual(warmRows().slice(rowsBeforeSwitch).map(({ aborted, cacheRead, session }) => [aborted, cacheRead, session]),
+			[[true, 5000, oldJournal.slice(-8)]]);
 	} finally {
 		clearTimeout(timeout);
 		warmer.cancel();
