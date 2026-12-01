@@ -618,8 +618,12 @@ async function runCacheWarm(
 			} else if (message.type === "stream_event") {
 				const event = message.event;
 				if (event.type === "message_start" && event.message.usage) {
-					startedAt ??= Date.now();
 					updateUsage(output, event.message.usage as unknown as Record<string, unknown>, model);
+					if (startedAt === undefined) {
+						startedAt = Date.now();
+						// OMP needs a partial to count usage if the refresh is cancelled.
+						stream.push({ type: "start", partial: output });
+					}
 				} else if (event.type === "message_delta" && event.usage && startedAt !== undefined) {
 					updateUsage(output, event.usage as unknown as Record<string, unknown>, model);
 				} else if (event.type === "content_block_start" || event.type === "content_block_delta" || event.type === "message_stop") {
@@ -654,7 +658,6 @@ async function runCacheWarm(
 		}
 		markStreamComplete(stream);
 		if (output.stopReason === "stop") {
-			stream.push({ type: "start", partial: output });
 			stream.push({ type: "done", reason: "stop", message: output });
 		} else {
 			stream.push({ type: "error", reason: output.stopReason === "aborted" ? "aborted" : "error", error: output });
@@ -2649,7 +2652,8 @@ export default async function (pi: ExtensionAPI) {
 		if (ctx.model?.provider !== PROVIDER_ID || event.action === "compact") return undefined;
 		const recipe = ctx.sessionManager?.getSessionFile() ? readyWarmRecipe(owner, ctx.model) : undefined;
 		if (!recipe || event.method === "prewarm") return event.action === "warm" ? { action: "stop" } : undefined;
-		const action = subscriptionWarmingAction(event, providerSettings.cacheWarming !== "omp" && recipe.onSubscription);
+		const action = subscriptionWarmingAction(event,
+			ctx.isIdle() && providerSettings.cacheWarming !== "omp" && recipe.onSubscription);
 		debug(`cache-warm decision: omp=${event.action} bridge=${action ?? "-"} p=${event.continuationProbability} miss=$${event.missCost.toFixed(4)} warm=$${event.warmCost.toFixed(4)}`);
 		return action ? { action } : undefined;
 	});

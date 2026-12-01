@@ -1,6 +1,6 @@
-// Claude-plan usage is not billed in dollars per request. Keep OMP's estimates,
-// but drop its dollar threshold when the expected saving exceeds the refresh cost.
-// OMP's lifetime and idle limits still apply, and a decision to compact stands.
+// Claude-plan usage is not billed in dollars per request. On idle decisions,
+// drop OMP's dollar floor when the expected saving exceeds the refresh cost.
+// Streaming spend stops, compaction, lifetime and idle limits still apply.
 interface WarmingDecision {
 	warmCost: number;
 	missCost: number;

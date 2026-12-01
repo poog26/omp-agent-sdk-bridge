@@ -985,28 +985,35 @@ console.log("ok   warm fork closes on thinking start or first delta, records usa
 		assert.match(capped.errorMessage, /cannot enforce an output token cap/);
 		assert.equal(queries.length, before);
 	}
+	const configPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
+	const originalConfig = readFileSync(configPath, "utf8");
+	const originalAccount = accountInfo;
+	writeFileSync(configPath, JSON.stringify({ ...JSON.parse(originalConfig), provider: { billing: "subscription" } }));
+	accountInfo = { apiProvider: "firstParty", subscriptionType: "max", tokenSource: "claude.ai" };
 	const binding = await bind();
 	const manager = SessionManager.create(agentDir, join(agentDir, "journal-real-warmer"));
 	const { runner, options } = await hostBinding(binding, manager);
-	await run([success("real warmer fixture")], context, options);
+	const seed = await run([success("real warmer fixture")], context, options);
+	assert.equal(seed.stopReason, "stop", seed.errorMessage);
 	messages = [warmUsage, warmThinking];
 	const { CacheWarmer } = await import("@oh-my-pi/pi-coding-agent/session/cache-warmer");
 	const onDecision = binding.extensions[0].handlers.get("cache_warming_decision")[0];
-	const warmed = Promise.withResolvers();
+	let warmed = Promise.withResolvers();
 	let decided = Promise.withResolvers();
 	let pendingDecision;
 	let streams = 0;
+	let idle = false;
 	const warmer = new CacheWarmer({
-		getMode: () => "streaming",
+		getMode: () => idle ? "idle" : "streaming",
 		getPromptTokens: () => 100_000,
 		stream: (model, ctx, opts) => { streams++; return registered.streamSimple(model, ctx, opts); },
 		decide: async (event) => {
 			decided.resolve(event.action);
 			if (pendingDecision) return pendingDecision.promise;
-			return (await onDecision(event, { model, sessionManager: manager }))?.action ?? event.action;
+			return (await onDecision(event, { model, sessionManager: manager, isIdle: () => idle }))?.action ?? event.action;
 		},
 	});
-	warmer.onWarmed = (message) => warmed.resolve(message);
+	warmer.onWarmed = (message, _, refresh) => warmed.resolve({ message, refresh });
 	const timeout = setTimeout(() => {
 		decided.reject(new Error("no warmer decision"));
 		warmed.resolve(undefined);
@@ -1016,28 +1023,34 @@ console.log("ok   warm fork closes on thinking start or first delta, records usa
 		// Run the real decision at its scheduled slot without waiting for the cache TTL
 		// or racing the warmer's strict wall-clock expiry margin.
 		const schedule = globalThis.setTimeout;
-		const startAtScheduledSlot = () => {
-			let tick;
-			let timer;
-			globalThis.setTimeout = (task) => { tick = task; return timer = schedule(() => {}, 60_000); };
-			try {
-				warmer.start({ model: warmModel, context, options: { ...options, cacheRetention: "short" } }, () => undefined);
-			} finally {
-				globalThis.setTimeout = schedule;
-				clearTimeout(timer);
-			}
-			tick();
+		const takeScheduledSlot = async (drive) => {
+			let slot;
+			globalThis.setTimeout = (task, delay, ...args) => {
+				if (delay < 60_000) return schedule(task, delay, ...args);
+				assert.equal(slot, undefined, "only one refresh was scheduled");
+				const timer = schedule(() => {}, 60_000);
+				timer.unref();
+				slot = () => { clearTimeout(timer); task(...args); };
+				return timer;
+			};
+			try { await drive(); } finally { globalThis.setTimeout = schedule; }
+			assert.ok(slot, "a refresh was scheduled");
+			return slot;
 		};
-		startAtScheduledSlot();
+		const startAtScheduledSlot = () => takeScheduledSlot(() => {
+			warmer.start({ model: warmModel, context, options: { ...options, cacheRetention: "short" } }, () => undefined);
+			if (idle) warmer.onAgentSettled();
+		});
+		(await startAtScheduledSlot())();
 		assert.equal(await decided.promise, "warm", "OMP otherwise would replay");
-		assert.equal((await warmed.promise)?.usage.cacheRead, 5000, "OMP receives the refresh usage");
+		assert.equal((await warmed.promise)?.message.usage.cacheRead, 5000, "OMP receives the refresh usage");
 		assert.equal(streams, 1);
 		assert.equal(queries.length, before + 2, "only the real turn and one refresh reached the SDK");
 		// Cancel while OMP is waiting on an extension decision. Even approving the
 		// stale decision must not dispatch a refresh.
 		decided = Promise.withResolvers();
 		pendingDecision = Promise.withResolvers();
-		startAtScheduledSlot();
+		(await startAtScheduledSlot())();
 		await new Promise(setImmediate);
 		assert.equal(await Promise.race([decided.promise, Promise.resolve(undefined)]), "warm");
 		warmer.cancel();
@@ -1045,13 +1058,72 @@ console.log("ok   warm fork closes on thinking start or first delta, records usa
 		await new Promise(setImmediate);
 		assert.equal(streams, 1, "late approval cannot replay after cancellation");
 		assert.equal(queries.length, before + 2);
+
+		// Cancellation after the provider accepted the replay, before generation.
+		const accepted = Promise.withResolvers();
+		const cancelled = Promise.withResolvers();
+		const ledgerPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge", "usage-ledger.jsonl");
+		const warmRows = () => readFileSync(ledgerPath, "utf8").trim().split("\n").map(JSON.parse).filter(row => row.kind === "warm");
+		const priorRows = warmRows().length;
+		warmer.onRefreshEnd = cancelled.resolve;
+		pendingDecision = undefined;
+		warmed = Promise.withResolvers();
+		messages = async function* (closed) {
+			yield warmUsage;
+			accepted.resolve();
+			await closed;
+		};
+		(await startAtScheduledSlot())();
+		await accepted.promise;
+		warmer.cancel();
+		assert.equal((await cancelled.promise).outcome, "aborted");
+		const observed = await Promise.race([warmed.promise, Promise.resolve(undefined)]);
+		assert.equal(observed?.message.stopReason, "aborted");
+		assert.equal(observed.message.usage.cacheRead, 5000, "OMP can journal already-observed usage");
+		assert.equal(observed.refresh, undefined);
+		assert.equal(warmer.confirmedEntry, undefined, "cancelled usage does not renew the cache");
+		assert.deepEqual(warmRows().slice(priorRows).map(({ aborted, cacheRead }) => [aborted, cacheRead]), [[true, 5000]]);
+
+		// The first hit spends more than buying out the streaming wait. The
+		// completed recipe is still eligible, but OMP's second decision must stand.
+		messages = [{ ...warmUsage, event: { ...warmUsage.event, message: {
+			usage: { ...warmUsage.event.message.usage, cache_read_input_tokens: 2_000_000 },
+		} } }, warmThinking];
+		const first = await startAtScheduledSlot();
+		const next = await takeScheduledSlot(async () => {
+			const ended = Promise.withResolvers();
+			warmer.onRefreshEnd = ended.resolve;
+			first();
+			assert.equal((await ended.promise).outcome, "hit");
+		});
+		const spent = warmer.status.decision;
+		assert.equal(spent.phase, "streaming");
+		assert.equal(spent.action, "stop");
+		assert.ok(spent.spentCost + spent.warmCost > spent.missCost && spent.expectedSavings > 0.05);
+		const sent = streams;
+		next();
+		await new Promise(setImmediate);
+		assert.equal(streams, sent, "subscription must not reverse the streaming spend stop");
+		assert.equal(warmer.status.reason, "refresh spend reached the cost of losing the cache");
+
+		idle = true;
+		decided = Promise.withResolvers();
+		warmed = Promise.withResolvers();
+		messages = [warmUsage, warmThinking];
+		(await startAtScheduledSlot())();
+		assert.equal(await decided.promise, "stop", "OMP's idle dollar floor would stop");
+		assert.equal((await warmed.promise)?.message.usage.cacheRead, 5000, "a profitable idle refresh still runs on a Claude plan");
+		assert.equal(streams, sent + 1);
 	} finally {
 		clearTimeout(timeout);
 		warmer.cancel();
 		await runner.emit({ type: "session_shutdown" });
+		accountInfo = originalAccount;
+		writeFileSync(configPath, originalConfig);
+		await bind();
 	}
 }
-console.log("ok   bridge models reject hard caps while a real OMP warmer can refresh but cannot dispatch after cancellation");
+console.log("ok   real OMP warming journals cancelled usage, preserves streaming spend stops, and overrides the idle dollar floor");
 {
 	const directory = join(agentDir, "journal-lifecycle");
 	const main = await hostBinding(parent, SessionManager.create(agentDir, directory));
