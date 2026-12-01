@@ -401,6 +401,61 @@ console.log("ok   plan-limit retries use their own typed reset; credit requireme
 	}
 }
 console.log("ok   truncated or malformed tool input never reaches OMP as a runnable call");
+{
+	const { readdirSync } = await import("node:fs");
+	const projects = join(process.env.CLAUDE_CONFIG_DIR, "projects");
+	const files = readdirSync(projects, { recursive: true }).sort();
+	const withHistory = { ...context, messages: [{ role: "user", content: "prior", timestamp: 0 }, ...context.messages] };
+	const before = queries.length;
+	for (const ctx of [withHistory, summaryContext]) {
+		const result = await run([success("not sent")], ctx, { signal: AbortSignal.abort() });
+		assert.equal(result.stopReason, "aborted");
+		assert.equal(queries.length, before);
+	}
+	assert.deepEqual(readdirSync(projects, { recursive: true }).sort(), files);
+
+	for (const ctx of [context, summaryContext]) {
+		const controller = new AbortController();
+		const waiting = Promise.withResolvers();
+		messages = async function* (closed) {
+			waiting.resolve();
+			await closed;
+			throw new Error("offline iterator rejected after abort");
+		};
+		const answer = registered.streamSimple(model, ctx, { signal: controller.signal }).result();
+		await waiting.promise;
+		controller.abort();
+		assert.equal((await answer).stopReason, "aborted");
+	}
+}
+console.log("ok   cancellation stops before SDK and mirror work; an aborted iterator is not a provider error");
+{
+	const forced = ["required", "any", { type: "tool", name: "read" }];
+	const before = queries.length;
+	for (const [ctx, toolChoice] of forced.flatMap((choice) => [[context, choice], [summaryContext, choice]])) {
+		const failure = await run([success("not sent")], ctx, { toolChoice });
+		assert.match(failure.errorMessage, /cannot enforce a required or named tool choice/);
+	}
+	assert.equal(queries.length, before);
+	const none = await run([success("no tools")], context, { toolChoice: "none", sessionId: "none-fresh" });
+	assert.equal(none.content[0]?.text, "no tools");
+	assert.equal(queries.at(-1).options.mcpServers, undefined);
+	for (const [index, toolChoice] of [...forced, "none"].entries()) {
+		const opts = { sessionId: `restricted-${index}`, cwd: agentDir };
+		const id = `toolu_restricted_${index}`;
+		messages = async function* (closed) { yield toolRequest(id); await closed; };
+		const call = await registered.streamSimple(model, context, opts).result();
+		assert.equal(call.stopReason, "toolUse");
+		const query = queries.at(-1);
+		const count = queries.length;
+		const history = { ...context, messages: [...context.messages, call, toolResult(id, "MUST NOT RELEASE")] };
+		const failure = await registered.streamSimple(model, history, { ...opts, toolChoice }).result();
+		assert.match(failure.errorMessage, /cannot enforce this tool choice on an open tool round/);
+		assert.equal(query.closed, true);
+		assert.equal(queries.length, count);
+	}
+}
+console.log("ok   hard tool choices never release an incompatible request or a parked tool result");
 
 for (const sessionId of ["main:side:one-off", "main:side:conversation:btw:test:0"]) {
 	messages = async function* (closed) {
@@ -582,6 +637,7 @@ await startBinding(parent, askContext);
 	const invoke = (signal) => ask.execute("cancelled", { prompt: "test cancellation", isolated: true }, signal, undefined, askContext);
 	const before = queries.length;
 	const preAborted = await invoke(AbortSignal.abort());
+	assert.equal(preAborted.isError, true);
 	assert.equal(preAborted.details.error, true);
 	assert.match(preAborted.content[0].text, /cancelled/i);
 	assert.equal(queries.length, before, "a pre-aborted delegation never opens a query");
@@ -600,16 +656,29 @@ await startBinding(parent, askContext);
 		controller.abort();
 		assert.equal(queries.at(-1).closed, true, "abort closes the stuck iterator without waiting on interrupt");
 		const result = await answer;
+		assert.equal(result.isError, true);
 		assert.equal(result.details.error, true);
 		assert.match(result.content[0].text, /cancelled/i);
 		assert.doesNotMatch(result.content[0].text, /PARTIAL WORK/);
 	}
 	messages = [partial];
 	const incomplete = await invoke(undefined);
+	assert.equal(incomplete.isError, true);
 	assert.equal(incomplete.details.error, true);
 	assert.match(incomplete.content[0].text, /terminal result/);
 }
 console.log("ok   AskClaude does not spawn when cancelled, closes blocked work, and rejects partial EOF");
+{
+	const { wrapRegisteredTool } = await import("@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper");
+	const manager = SessionManager.inMemory(agentDir);
+	const { runner } = await hostBinding(parent, manager);
+	const tool = wrapRegisteredTool(parent.extensions[0].tools.get("AskClaude"), runner);
+	messages = [{ type: "result", subtype: "error_during_execution", errors: ["Delegation failed offline"] }];
+	const result = await tool.execute("host-wrapper", { prompt: "test", isolated: true });
+	assert.equal(result.isError, true);
+	assert.match(result.content[0].text, /Delegation failed offline/);
+}
+console.log("ok   OMP’s registered tool adapter receives a failed AskClaude result");
 messages = [success("read-only answer")];
 const defaultRead = await ask.execute("read", { prompt: "test", isolated: true }, undefined, undefined, askContext);
 assert.equal(defaultRead.details.error, undefined);
@@ -619,6 +688,7 @@ assert.ok(queries.at(-1).options.allowedTools.includes("mcp__custom-tools__read"
 assert.ok(queries.at(-1).options.mcpServers["custom-tools"]);
 const before = queries.length;
 const denied = await ask.execute("full", { prompt: "test", mode: "full", isolated: true }, undefined, undefined, askContext);
+assert.equal(denied.isError, true);
 assert.equal(denied.details.error, true);
 assert.match(denied.content[0].text, /full mode is disabled/);
 assert.equal(queries.length, before);

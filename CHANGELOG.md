@@ -13,6 +13,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Reject hard output-token caps the SDK cannot enforce, including automatic cache refreshes.
 - Resume a cold turn from its recorded tool results, or report a pairing error without rerunning tools.
 - Reconcile replacement replies after an interrupted stream, report truncation, and preserve images and reply text on tool-free side turns.
+- Reject unsupported tool choices without releasing parked work, flag AskClaude failures for OMP, and preserve cancellation even when the SDK iterator throws.
 - Keep back-to-back Claude queries isolated and retry failed tool rounds without running their tools again.
 - Use the rejecting Claude query's reset time, distinguish credit requirements from timed limits, and reject malformed billing and permission opt-ins. Explicit billing modes also honor Windows environment-variable casing.
 - Never dispatch incomplete tool calls; side requests such as `/btw` cannot run tools or leave a Claude query waiting for their results.

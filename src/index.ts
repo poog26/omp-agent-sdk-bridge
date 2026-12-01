@@ -623,9 +623,9 @@ async function runOneShot(
 		stream.push({ type: "done", reason: stopReason, message: done });
 		stream.end();
 	} catch (err) {
-		const msg = explainRateLimitFailure(errorMessage(err), limit);
-		debug("one-shot threw; pushing terminal error");
-		stream.push({ type: "error", reason: "error", error: newAssistantOutput(model, "", "error", msg) });
+		const reason = wasAborted || options?.signal?.aborted ? "aborted" : "error";
+		const msg = reason === "aborted" ? "Operation aborted" : explainRateLimitFailure(errorMessage(err), limit);
+		stream.push({ type: "error", reason, error: newAssistantOutput(model, "", reason, msg) });
 		stream.end();
 	} finally {
 		owner.stopQueries.delete(onAbort);
@@ -1682,6 +1682,8 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 	if (options?.maxTokens !== undefined) {
 		throw new Error("claude-bridge: Claude Agent SDK cannot enforce an output token cap (maxTokens); no request was sent.");
 	}
+	const choice = options?.toolChoice;
+	const unsupportedChoice = choice !== undefined && choice !== "auto" && choice !== "none";
 	const parentSessionId = options?.parentSessionId;
 	const sideRequest = !!parentSessionId && sessionKey.startsWith(`${parentSessionId}:side:`);
 	const persistent = ctx?.sessionManager
@@ -1690,6 +1692,7 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 	// Utility calls own their system prompt. In-memory side turns can supply their
 	// snapshot as labelled input because they never need to execute tools.
 	if (sideRequest ? !persistent : !isAgentPrompt(context.systemPrompt)) {
+		if (unsupportedChoice) throw new Error("claude-bridge: the Agent SDK cannot enforce a required or named tool choice.");
 		void runOneShot(model, context, options, stream);
 		return stream;
 	}
@@ -1708,6 +1711,18 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 	const pendingRecovery = pendingToolRecoveries.get(sessionKey);
 	const { results: allResults, ids: resultIds } = toolResultTail(context.messages);
 	const resultCtx = contextForToolResults(sessionKey, resultIds);
+	if (resultCtx && (unsupportedChoice || choice === "none")) {
+		// An open SDK turn cannot change its tools. Don't release its results
+		// or any steer under a different request policy.
+		const previous = slot.s;
+		if (previous) slot.s = { ...previous, needsRebuild: true, forceRotate: true, completed: false };
+		resultCtx.retire?.();
+		pendingToolRecoveries.delete(sessionKey);
+		throw new Error("claude-bridge: cannot enforce this tool choice on an open tool round. Retry with automatic tool choice.");
+	}
+	if (unsupportedChoice) {
+		throw new Error("claude-bridge: the Agent SDK cannot enforce a required or named tool choice.");
+	}
 	// OMP carries this stamp on its normalized compaction summary. Read the actual
 	// provider context: an extension event may not have run yet, or may belong to
 	// another session. Keeping the old SDK query would ignore the summary entirely.
@@ -1814,8 +1829,9 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 	const promptStream = makePromptStream();
 	void promptStream.push(userMessage(promptBlocks ?? [{ type: "text", text: promptText }])).catch(() => {});
 	queryCtx.promptStream = promptStream;
-	queryCtx.toolsDisabled = sideRequest || options?.toolChoice === "none";
-	const mcpServers = buildMcpServers(mcpTools, queryCtx);
+	const noTools = choice === "none";
+	queryCtx.toolsDisabled = sideRequest || noTools;
+	const mcpServers = noTools ? undefined : buildMcpServers(mcpTools, queryCtx);
 	// OMP's persona, skills/rules, project context and append text, verbatim.
 	const promptParts = extractOmpPromptParts(context.systemPrompt);
 	const forward = forwardSettings(providerSettings.forward);
@@ -1823,7 +1839,7 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 	// With the persona delivered as the output style, don't append it a second time.
 	const systemPromptAppend = composeAppend(promptParts, personaStyle ? { ...forward, personality: false } : forward);
 
-	const strictMcpConfigEnabled = providerSettings.strictMcpConfig !== false;
+	const strictMcpConfigEnabled = noTools || providerSettings.strictMcpConfig !== false;
 	const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
 	const thinking = planThinking(model as any, options ?? {});
 
@@ -1844,7 +1860,7 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 		// Least privilege: only OMP's MCP tools are allowed, everything else is denied
 		// without a prompt. OMP applies its own approvals when it runs the tool.
 		permissionMode: "dontAsk",
-		allowedTools: [`mcp__${MCP_SERVER_NAME}`],
+		allowedTools: mcpServers ? [`mcp__${MCP_SERVER_NAME}`] : [],
 		...(queryCtx.toolsDisabled ? { hooks: denyToolHooks } : {}),
 		includePartialMessages: true,
 		// User settings only: a repository's .claude/settings*.json can carry hooks, env
@@ -2044,10 +2060,7 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 					queryCtx.resetTurnState(model);
 
 					const resumeId = slot.s?.sessionId;
-					if (!resumeId) {
-						debug(`WARNING: no session to resume for deferred message, dropping`);
-						break;
-					}
+					if (!resumeId) throw new Error("claude-bridge: cannot replay an undelivered steer without a saved transcript.");
 
 					// --session-id can't accompany --resume.
 					const { sessionId: _freshId, ...baseOptions } = queryOptions;
@@ -2587,6 +2600,7 @@ export default async function (pi: ExtensionAPI) {
 					return {
 						content: [{ type: "text" as const, text: "AskClaude is unavailable when OMP’s Hide Secrets is enabled or its policy cannot be determined. Delegation does not use OMP’s outbound secret filter." }],
 						details: { error: true },
+						isError: true,
 					};
 				}
 				// Guard: circular delegation
@@ -2595,6 +2609,7 @@ export default async function (pi: ExtensionAPI) {
 					return {
 						content: [{ type: "text" as const, text: "Error: AskClaude cannot be used when the active provider is claude-bridge — you're already running through Claude Code." }],
 						details: { error: true },
+						isError: true,
 					};
 				}
 
@@ -2606,6 +2621,7 @@ export default async function (pi: ExtensionAPI) {
 					return {
 						content: [{ type: "text" as const, text: errorMessage(error) }],
 						details: { error: true },
+						isError: true,
 					};
 				}
 				const isolated = askParams.isolated ?? defaultIsolated;
@@ -2652,6 +2668,7 @@ export default async function (pi: ExtensionAPI) {
 					return {
 						content: [{ type: "text" as const, text: `Error: ${msg}` }],
 						details: { prompt: askParams.prompt, executionTime: Date.now() - start, error: true },
+						isError: true,
 					};
 				} finally {
 					clearInterval(progressInterval);
