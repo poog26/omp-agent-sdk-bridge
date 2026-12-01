@@ -1130,6 +1130,7 @@ console.log("ok   real OMP tool-free side turns return replyText, retain images,
 		console.error = (message) => warnings.push(String(message));
 		for (const config of [
 			{ provider: { excludeModels: null, forceTwoHundredK: {}, forward: [] }, askClaude: "invalid" },
+			{ provider: { billing: { toString: null } }, askClaude: { defaultMode: { toString: null } } },
 			{ provider: { excludeModels: [null], forceTwoHundredK: ["opus", 1] }, askClaude: { forward: { skills: "yes" } } },
 			{ provider: [] },
 		]) {

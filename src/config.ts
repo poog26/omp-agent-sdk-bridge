@@ -94,8 +94,8 @@ export function tryParseJson(path: string): Partial<Config> {
 		if (isSection(parsed)) return parsed;
 		console.error(`claude-bridge: invalid config in ${path}: expected an object, using defaults`);
 		return {};
-	} catch (e) {
-		console.error(`claude-bridge: failed to parse ${path}: ${e}`);
+	} catch {
+		console.error(`claude-bridge: could not read or parse config in ${path}, using defaults`);
 		return {};
 	}
 }
@@ -143,23 +143,23 @@ export function validateConfig(config: Config, warn: (msg: string) => void = con
 		}
 	}
 	if (p.billing !== undefined && !BILLING_MODES.has(p.billing)) {
-		warn(`claude-bridge: invalid provider.billing "${String(p.billing)}", using "inherit"`);
+		warn('claude-bridge: invalid provider.billing, using "inherit"');
 		delete p.billing;
 	}
 	if (p.contextWindow !== undefined && !WINDOW_MODES.has(p.contextWindow)) {
-		warn(`claude-bridge: invalid provider.contextWindow "${String(p.contextWindow)}", using "auto"`);
+		warn('claude-bridge: invalid provider.contextWindow, using "auto"');
 		delete p.contextWindow;
 	}
 	if (p.personaAs !== undefined && p.personaAs !== "outputStyle" && p.personaAs !== "append") {
-		warn(`claude-bridge: invalid provider.personaAs "${String(p.personaAs)}", using "outputStyle"`);
+		warn('claude-bridge: invalid provider.personaAs, using "outputStyle"');
 		delete p.personaAs;
 	}
 	if (p.promptCacheTtl !== undefined && !CACHE_TTLS.has(p.promptCacheTtl)) {
-		warn(`claude-bridge: invalid provider.promptCacheTtl "${String(p.promptCacheTtl)}", using "5m"`);
+		warn('claude-bridge: invalid provider.promptCacheTtl, using "5m"');
 		delete p.promptCacheTtl;
 	}
 	if (p.plan !== undefined && p.plan !== "pro" && p.plan !== "max") {
-		warn(`claude-bridge: invalid provider.plan "${String(p.plan)}", using "pro"`);
+		warn('claude-bridge: invalid provider.plan, using "pro"');
 		delete p.plan;
 	}
 	for (const key of ["name", "label", "description", "defaultModel"] as const) {
@@ -181,7 +181,7 @@ export function validateConfig(config: Config, warn: (msg: string) => void = con
 		a.allowFullMode = false;
 	}
 	if (a.defaultMode !== undefined && !ASK_MODES.has(a.defaultMode)) {
-		warn(`claude-bridge: invalid askClaude.defaultMode "${String(a.defaultMode)}", using "read"`);
+		warn('claude-bridge: invalid askClaude.defaultMode, using "read"');
 		delete a.defaultMode;
 	}
 	if (a.defaultMode === "full" && a.allowFullMode === false) {
