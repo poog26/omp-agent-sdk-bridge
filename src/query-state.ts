@@ -7,6 +7,7 @@ import type { AssistantMessage, AssistantMessageEventStream, Context, Model } fr
 import type { McpResult } from "./extract-tool-results.js";
 import type { PromptStream } from "./prompt-stream.js";
 import type { SDKRateLimitInfo } from "@anthropic-ai/claude-agent-sdk";
+import type { ThinkingPlan } from "./effort.js";
 
 export interface PendingToolCall {
 	toolName: string;
@@ -17,6 +18,7 @@ export class QueryContext {
 	// Query-scoped (fully isolated per query)
 	activeQuery: unknown | null = null;
 	sessionKey?: string;
+	modelPlan?: { cliModel: string; thinking: ThinkingPlan };
 	/** A session-owned SDK query that keeps its history only in memory. */
 	memory?: {
 		requestKey: string;

@@ -1972,13 +1972,21 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	if (unsupportedChoice) {
 		throw new Error("claude-bridge: the Agent SDK cannot enforce a required or named tool choice.");
 	}
+	// The live SDK child cannot change its model or thinking plan mid-query.
+	const cliModel = cliModelFor(model);
+	const thinking = planThinking(model, options ?? {});
+	const runningPlan = resultCtx?.modelPlan;
 	// OMP can rewrite the already-dispatched prefix, including a tool call,
 	// without changing its length or emitting a compaction stamp.
 	const history = context.messages.map(messageFingerprint);
 	const historyRewriteAt = newestHistoryRewrite(context.messages);
 	const replacement = resultCtx && (historyRewriteAt > resultCtx.historyRewriteAt ||
 		!historyMatches(resultCtx.history, history, resultCtx.history.length) ||
-		resultCtx.toolAssistant !== history[resultCtx.history.length]) ? resultCtx.retire : undefined;
+		resultCtx.toolAssistant !== history[resultCtx.history.length] ||
+		runningPlan?.cliModel !== cliModel ||
+		runningPlan.thinking.effort !== thinking.effort ||
+		runningPlan.thinking.disabled !== thinking.disabled ||
+		runningPlan.thinking.display !== thinking.display) ? resultCtx.retire : undefined;
 
 	// --- Tool result delivery ---
 	// Pi appends tool results to context and calls back. Extract this turn's results
@@ -2033,7 +2041,6 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 
 	const cwd = options?.cwd ?? process.cwd();
 	const promptParts = hasProjectPrompt ? extractOmpPromptParts(requestPrompt) : { customText: systemPromptText(requestPrompt) };
-	const thinking = planThinking(model, options ?? {});
 	const memoryKey = !persistent && ctx?.sessionManager && !sideRequest
 		? createHash("sha256").update(JSON.stringify([
 			model.id, cwd, choice === "none", thinking, promptParts, context.tools, providerSettings,
@@ -2074,6 +2081,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	// Routing and teardown own this context by identity, even between back-to-back turns.
 	const queryCtx = new QueryContext();
 	queryCtx.sessionKey = sessionKey;
+	queryCtx.modelPlan = { cliModel, thinking };
 	if (replacement) {
 		const mirror = slot.s;
 		if (mirror) slot.s = { ...mirror, needsRebuild: true, forceRotate: true, completed: false };
@@ -2091,7 +2099,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	try {
 		env = childEnv();
 		if (persistent) {
-			syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModelFor(model), sessionKey, replacement !== undefined, history);
+			syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, sessionKey, replacement !== undefined, history);
 		} else {
 			if (context.messages.length !== 1 || lastMsgRole !== "user") {
 				throw new Error("claude-bridge: this continuation needs a transcript, but OMP session persistence is off or unavailable.");
@@ -2140,8 +2148,6 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const strictMcpConfigEnabled = noTools || providerSettings.strictMcpConfig !== false;
 	const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
 
-	// cliModel is the id sent to Claude Code (may carry [1m]); model.id is OMP's picker id.
-	const cliModel = cliModelFor(model);
 	// replay-user-messages: Claude Code echoes each input message it takes in, which
 	// is how the bridge knows a steer was consumed and the input may be closed.
 	const extraArgs: Record<string, string | null> = { model: cliModel, "replay-user-messages": null };

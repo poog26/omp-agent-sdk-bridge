@@ -715,6 +715,60 @@ async function hostBinding(binding, manager, identity, settings = askSettings) {
 }
 await startBinding(parent, askContext);
 {
+	const { readdirSync } = await import("node:fs");
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const opus = registry.find("claude-bridge", "claude-opus-5-5");
+	assert.ok(opus);
+	const resultMarker = "completed settings-round result";
+	const park = async (options, id) => {
+		messages = async function* () {
+			const { mcpServers } = queries.at(-1).options;
+			yield toolRequest(id);
+			await withToolClient(mcpServers["custom-tools"], (client) =>
+				client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) }));
+			yield success("continued on old settings");
+		};
+		const call = await registered.streamSimple(opus, context, { ...options, reasoning: "low" }).result();
+		assert.equal(call.stopReason, "toolUse");
+		return { ...context, messages: [...context.messages, call, toolResult(id, resultMarker)] };
+	};
+	for (const change of ["model", "effort"]) {
+		const options = { cwd: agentDir, sessionId: `parked-settings-${change}` };
+		const continuation = await park(options, `toolu_${change}`);
+		const parked = queries.at(-1);
+		messages = [success("continued on new settings")];
+		const selected = change === "model" ? model : opus;
+		const stream = registered.streamSimple(selected, continuation, { ...options, reasoning: change === "model" ? "low" : "high" });
+		const answer = await stream.result();
+		assert.equal(answer.content[0]?.text, "continued on new settings", answer.errorMessage);
+		assert.ok(parked.closed);
+		const next = queries.at(-1).options;
+		if (change === "model") assert.match(next.extraArgs.model, /^claude-haiku-5-5(?:\[1m\])?$/);
+		else assert.equal(next.effort, "high");
+		assert.ok(next.resume);
+		const mirror = readFileSync(sessionPath(next.resume, options.cwd), "utf8");
+		assert.equal(mirror.split(resultMarker).length, 2);
+		assert.doesNotMatch(mirror, /no tool result recorded/);
+	}
+
+	const { runner, options } = await hostBinding(await bind(), SessionManager.inMemory(agentDir));
+	const projects = join(process.env.CLAUDE_CONFIG_DIR, "projects");
+	const beforeFiles = readdirSync(projects, { recursive: true }).sort();
+	try {
+		const continuation = await park(options, "toolu_unsaved_effort");
+		const parked = queries.at(-1);
+		const count = queries.length;
+		const answer = await registered.streamSimple(opus, continuation, { ...options, reasoning: "high" }).result();
+		assert.match(answer.errorMessage, /persistence is off/);
+		assert.ok(parked.closed);
+		assert.equal(queries.length, count);
+		assert.deepEqual(readdirSync(projects, { recursive: true }).sort(), beforeFiles);
+	} finally {
+		await runner.emit({ type: "session_shutdown" });
+	}
+}
+console.log("ok   changing effective SDK model or effort replaces a parked tool round without rerunning tools");
+{
 	let hookCalls = 0;
 	const replacePayload = (pi) => pi.on("before_provider_request", () => {
 		hookCalls++;
