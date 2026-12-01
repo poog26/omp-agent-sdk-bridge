@@ -1,7 +1,7 @@
 // Offline SDK-boundary checks: real bridge registration, routing and stream consumption.
 // The SDK query boundary is replaced so these never contact Anthropic or spend usage.
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mock } from "bun:test";
@@ -1155,6 +1155,29 @@ const warmThinking = { type: "stream_event", event: {
 	}
 }
 console.log("ok   warm fork closes on thinking start or first delta, records usage, and stops on pre-cut-off Extra Usage");
+{
+	const { ensurePersonaStyle } = await import("../src/persona-style.ts");
+	const cwd = process.env.PI_CODING_AGENT_DIR;
+	const binding = await bind();
+	const { runner, options } = await hostBinding(binding, SessionManager.create(cwd, join(agentDir, "journal-warm-persona")));
+	const body = "Original refresh persona fixture";
+	const ctx = { ...context, systemPrompt: [`# Personality\n${body}\n⁂ Runtime`, ...context.systemPrompt] };
+	try {
+		await run([success("ready")], ctx, options);
+		const turn = queries.at(-1);
+		const root = turn.options.plugins[0].path;
+		const path = join(root, "output-styles", `omp-persona-${turn.options.settings.outputStyle.split(" ").at(-1)}.md`);
+		utimesSync(path, 0, 0);
+		for (let i = 0; i < 8; i++) ensurePersonaStyle(`# Personality\nNewer fixture ${i}`, root);
+		assert.equal(existsSync(path), false, "newer styles evicted the original");
+		const refreshed = await run([warmUsage, warmThinking], ctx, { ...options, maxTokens: 1 });
+		assert.equal(refreshed.stopReason, "stop", refreshed.errorMessage);
+		assert.equal(queries.at(-1).options.settings.outputStyle, turn.options.settings.outputStyle);
+		assert.match(readFileSync(path, "utf8"), /Original refresh persona fixture/);
+	} finally {
+		await runner.emit({ type: "session_shutdown" });
+	}
+}
 {
 	const { supportsOutputTokenLimit } = await import("@oh-my-pi/pi-catalog/compat/output-limits");
 	assert.equal(supportsOutputTokenLimit(model), false, "OMP must not advertise a hard cap for this model");

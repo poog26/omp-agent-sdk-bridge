@@ -315,6 +315,7 @@ interface WarmRecipe {
 	lastMessage: Context["messages"][number];
 	requestLength: number;
 	mcpTools: Tool[];
+	personality?: string;
 	options: SdkOptions;
 	onSubscription: boolean;
 	cancel?: () => void;
@@ -575,6 +576,11 @@ async function runCacheWarm(
 	signal?.addEventListener("abort", cancel, { once: true });
 	try {
 		signal?.throwIfAborted();
+		if (recipe.personality) {
+			// A different session can have pruned this content-addressed style.
+			// Never refresh with a different system prompt if it can't be restored.
+			ensurePersonaStyle(recipe.personality, PERSONA_PLUGIN_DIR);
+		}
 		const toolContext = new QueryContext();
 		toolContext.toolsDisabled = true;
 		// Keep the original catalog, system prompt and thinking settings. MCP
@@ -2392,6 +2398,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 					debug: _debug, debugFile: _file, extraArgs: { "replay-user-messages": _replay, ...warmArgs } = {}, ...base } = queryOptions;
 				owner.warmRecipe = { sessionKey, model: model.id, mirror, lastMessage: lastRequestMessage,
 					requestLength: queryCtx.history.length, mcpTools: noTools ? [] : mcpTools,
+					personality: personaStyle ? promptParts.personality : undefined,
 					options: { ...base, extraArgs: warmArgs }, onSubscription };
 			}
 			finalizeCurrentStream(queryCtx, queryCtx.turnOutput?.stopReason);

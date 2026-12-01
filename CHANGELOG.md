@@ -26,6 +26,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Close cancelled AskClaude work, reject incomplete SDK streams, and recover from missing or interrupted mirrors without discarding a usable checkpoint.
 - Report real cache writes. Distinguish streamed requests from SDK turn totals and price result-only replies.
 - Keep concurrent `/usage` updates and ledger appends from overwriting one another; recover after a torn ledger line.
+- Rebuild Claude history when OMP changes already-sent messages, including during a tool round, instead of replaying the old content.
+- Keep saved Claude turns bound to their OMP session even when an extension replaces the provider payload, and notify OMP when subsequent requests dispatch.
+- Treat utility and AskClaude prompts as literal text rather than expanding file mentions or running slash commands. This also skips Claude Code's turn-start attachments.
+- Preserve custom CLI and SDK system prompts without disabling the agent's tools.
+- Apply AskClaude's project policy from the session workspace and honor OMP's Block Images setting in shared history.
+- Restore a pruned persona style before reusing it for an idle cache refresh.
 
 ### Changed
 - Routine debug logs no longer contain prompts or tool results. Raw CLI debug and stderr capture now require `CLAUDE_BRIDGE_CLI_DEBUG=1`.
