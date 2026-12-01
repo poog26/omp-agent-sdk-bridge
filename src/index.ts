@@ -1869,8 +1869,9 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	const stream = newAssistantMessageEventStream();
 	const providerState = options?.providerSessionState;
 	let owner = providerState && byProviderState.get(providerState);
+	let dispatchEpoch = owner?.epoch;
 	const fail = (error: unknown) => {
-		const reason = options?.signal?.aborted || owner?.closed ? "aborted" : "error";
+		const reason = options?.signal?.aborted || owner?.closed || owner?.epoch !== dispatchEpoch ? "aborted" : "error";
 		stream.push({ type: "error", reason, error: newAssistantOutput(model, "", reason, reason === "aborted" ? "Operation aborted" : errorMessage(error)) });
 		markStreamComplete(stream);
 		stream.end();
@@ -1881,6 +1882,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// cannot be used to rewrite Claude Code's request.
 		await options.onPayload!({ model: cliModelFor(model) }, model, options.signal);
 		options.signal?.throwIfAborted();
+		if (owner?.epoch !== dispatchEpoch) throw new Error("Session ended before dispatch");
 	});
 	const run = (dispatch?: NotifyDispatch) => {
 		options?.signal?.throwIfAborted();
@@ -1891,6 +1893,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		const binding: { owner?: BridgeSession } = {};
 		void bindingScope.run(binding, notify).then(() => {
 			owner = binding.owner;
+			dispatchEpoch = owner?.epoch;
 			if (providerState && owner) byProviderState.set(providerState, owner);
 			return run();
 		}).catch(fail);
@@ -2221,10 +2224,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	let retired = false;
 	let mirrorId = resumeSessionId ?? freshSessionId;
 	queryCtx.mirrorSessionId = mirrorId;
-	if (dispatch) {
-		await dispatch();
-		if (owner.epoch !== epoch) throw new Error("Session ended before dispatch");
-	}
+	if (dispatch) await dispatch();
 	const started = startQuery({ prompt: promptStream.stream, options: queryOptions });
 	const { sdkQuery, ready } = started;
 	let turnSignal: AbortSignal | undefined;

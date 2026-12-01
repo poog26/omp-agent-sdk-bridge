@@ -1632,12 +1632,23 @@ console.log("ok   explicit billing withholds prompts on conflicting environment 
 {
 	const { createAgentSession } = await import("@oh-my-pi/pi-coding-agent");
 	const { initializeExtensions } = await import("@oh-my-pi/pi-coding-agent/modes/runtime-init");
+	const entered = Promise.withResolvers();
+	const release = Promise.withResolvers();
+	let pauseDispatch = false;
+	const gate = {
+		path: "fixture-gated-dispatch", resolvedPath: "fixture-gated-dispatch", error: null,
+		factory: (pi) => pi.on("before_provider_request", async () => {
+			if (!pauseDispatch) return;
+			entered.resolve();
+			await release.promise;
+		}),
+	};
 	const { session } = await createAgentSession({
 		cwd: agentDir, agentDir: process.env.PI_CODING_AGENT_DIR,
 		model, modelRegistry: registry, authStorage: auth,
 		sessionManager: SessionManager.inMemory(agentDir),
 		settings: Settings.isolated({ "secrets.enabled": false }),
-		preloadedPreparedExtensions: prepared, disableExtensionDiscovery: true, cacheWarming: "off",
+		preloadedPreparedExtensions: [...prepared, gate], disableExtensionDiscovery: true, cacheWarming: "off",
 		deferStartupModelCacheHydration: true, deferInteractiveStartupWork: true, deferRetryFallbackValidation: true,
 	});
 	try {
@@ -1683,11 +1694,23 @@ console.log("ok   explicit billing withholds prompts on conflicting environment 
 				`expected a supported image, saw ${last.input.map((block) => block.type).join(", ")}`);
 			if (promptText) assert.ok(last.input.some((block) => block.type === "text" && block.text.includes(promptText)));
 		}
+		const count = queries.length;
+		pauseDispatch = true;
+		messages = [success("not dispatched")];
+		const side = session.runEphemeralTurn({ promptText: "Pending side note", tools: false });
+		const cancelled = assert.rejects(side, /Operation aborted/);
+		await Promise.race([entered.promise, side]);
+		await session.dispose();
+		release.resolve();
+		await cancelled;
+		assert.equal(queries.length, count, "the disposed session must not launch an SDK request");
 	} finally {
+		release.resolve();
 		await session.dispose();
 	}
 }
 console.log("ok   real OMP tool-free side turns return replyText, retain images, and decline hard caps");
+console.log("ok   disposing a bound OMP session cancels a side turn waiting to dispatch");
 {
 	const path = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
 	const original = readFileSync(path, "utf8");
