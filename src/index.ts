@@ -13,7 +13,7 @@ import type { Base64ImageSource, ContentBlockParam, MessageParam } from "@anthro
 import * as piTui from "@oh-my-pi/pi-tui";
 import { getAgentDir, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
 import { clearStreamingPartialJson, getStreamingPartialJson, kStreamingLastParseLen, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
-import { createSession, deleteSession, getClaudeDir, repairToolPairing } from "cc-session-io";
+import { createSession, deleteSession, getClaudeDir, repairToolPairing, type Session } from "cc-session-io";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { extendCleanSession as _extendCleanSession, sessionFileBytes, sessionPath, writeNewMirror, type ToolRound } from "./session-extend.js";
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
@@ -371,17 +371,21 @@ function sessionSlot(key: string): SessionSlot {
 }
 
 
-// Convert pi messages to Anthropic API format for session import.
-// Lossy: non-Anthropic thinking blocks are dropped (no valid signature), and only
-// text/image/toolCall block types are handled. If all blocks in an assistant message
-// are filtered, the message is dropped — which can create invalid sequences (e.g.
-// two user messages in a row, or tool_result without preceding tool_use).
+function* retainedToolIds(session: Session) {
+	for (const record of session.messages) {
+		if (record.type !== "assistant") continue;
+		for (const block of record.message.content) {
+			if (block.type === "tool_use") yield block.id;
+		}
+	}
+}
+
 function convertAndImportMessages(
-	session: ReturnType<typeof createSession>,
+	session: Session,
 	messages: Context["messages"],
 	customToolNameToSdk?: Map<string, string>,
 ): void {
-	const { anthropicMessages, sanitizedIds } = convertPiMessages(messages, customToolNameToSdk);
+	const { anthropicMessages, sanitizedIds } = convertPiMessages(messages, customToolNameToSdk, retainedToolIds(session));
 
 	debug(`convertAndImportMessages: ${messages.length} pi msgs → ${anthropicMessages.length} anthropic msgs`);
 	debug(`convertAndImportMessages: imported roles:`, anthropicMessages.map((m, i) => {

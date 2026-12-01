@@ -1123,6 +1123,47 @@ console.log("ok   shared delegations keep separate mirrors, rebuild missing file
 }
 console.log("ok   shared AskClaude replays OMP journal summaries and eligible custom messages");
 {
+	const manager = SessionManager.create(askContext.cwd, join(agentDir, "journal-ask-tool-ids"));
+	const ctx = { ...askContext, sessionManager: manager };
+	await startBinding(parent, ctx);
+	const addRound = (ids, time) => {
+		manager.appendMessage({ role: "user", content: `tool round ${time}`, timestamp: time });
+		manager.appendMessage({ role: "assistant", api: "openai-responses", provider: "openai", timestamp: time + 1,
+			content: ids.map((id, i) => ({ type: "toolCall", id, name: "read", arguments: { path: `${time}-${i}` } })),
+		});
+		for (const [i, id] of ids.entries()) manager.appendMessage(toolResult(id, `result ${time}-${i}`));
+	};
+	const inspect = async () => {
+		messages = [success("delegation answer")];
+		const answer = await ask.execute("replay-ids", { prompt: "test", isolated: false }, undefined, undefined, ctx);
+		assert.equal(answer.content[0].text, "delegation answer");
+		const mirror = queries.at(-1).options.resume;
+		const blocks = readFileSync(askMirrorPath(mirror, ctx.cwd), "utf8").trim().split("\n").flatMap((line) => {
+			const content = JSON.parse(line).message?.content;
+			return Array.isArray(content) ? content : [];
+		});
+		const calls = blocks.filter((block) => block.type === "tool_use");
+		const ids = calls.map((block) => block.id);
+		assert.ok(ids.every((id) => /^[A-Za-z0-9_-]{1,64}$/.test(id)), "all replay IDs meet Anthropic's contract");
+		assert.equal(new Set(ids).size, ids.length, "distinct calls have distinct IDs");
+		assert.deepEqual(
+			blocks.filter((block) => block.type === "tool_result").map((block) => [block.tool_use_id, block.content]),
+			calls.map((block) => [block.id, `result ${block.input.path}`]),
+		);
+		assert.equal(calls.find((block) => block.input.path === "1-3").id, "a_b");
+		return { mirror, ids };
+	};
+	addRound([`call_${"a".repeat(40)}|fc_${"b".repeat(40)}`, "a:b", "a/b", "a_b"], 1);
+	const initial = await inspect();
+	assert.equal(initial.ids.length, 4);
+	addRound(["a.b"], 4);
+	const extended = await inspect();
+	assert.equal(extended.mirror, initial.mirror);
+	assert.deepEqual(extended.ids.slice(0, 4), initial.ids);
+	assert.equal(extended.ids.length, 5);
+}
+console.log("ok   replayed tool IDs remain valid, unique, and paired across a cold import and an append");
+{
 	const manager = SessionManager.create(askContext.cwd, join(agentDir, "journal-ask-pending"));
 	const ctx = { ...askContext, sessionManager: manager };
 	await startBinding(parent, ctx);
