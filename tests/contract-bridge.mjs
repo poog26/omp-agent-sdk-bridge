@@ -1116,4 +1116,29 @@ console.log("ok   explicit billing withholds prompts on conflicting environment 
 	}
 }
 console.log("ok   real OMP tool-free side turns return replyText, retain images, and decline hard caps");
+{
+	const path = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
+	const original = readFileSync(path, "utf8");
+	const warn = console.error;
+	const warnings = [];
+	try {
+		console.error = (message) => warnings.push(String(message));
+		for (const config of [
+			{ provider: { excludeModels: null, forceTwoHundredK: {}, forward: [] }, askClaude: "invalid" },
+			{ provider: { excludeModels: [null], forceTwoHundredK: ["opus", 1] }, askClaude: { forward: { skills: "yes" } } },
+			{ provider: [] },
+		]) {
+			writeFileSync(path, JSON.stringify(config));
+			applyExtensionProviders(await bind());
+			assert.ok(registry.find("claude-bridge", model.id), "a bad config must not take the provider offline");
+		}
+		for (const field of ["provider.excludeModels", "provider.forceTwoHundredK", "provider.forward", "askClaude.forward.skills"]) {
+			assert.ok(warnings.some((warning) => warning.includes(field)), `missing warning for ${field}`);
+		}
+	} finally {
+		console.error = warn;
+		writeFileSync(path, original);
+	}
+}
+console.log("ok   malformed catalog and section fields cannot prevent OMP provider registration");
 auth.close();

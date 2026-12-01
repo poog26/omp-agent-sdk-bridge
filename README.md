@@ -190,6 +190,8 @@ Global: `~/.omp/agent/claude-bridge.json`. Project: `.omp/claude-bridge.json`, w
 
 Use JSON booleans, not quoted strings. A malformed Extra Usage or hooks opt-in is treated as off. An explicitly malformed `allowFullMode` disables full mode rather than enabling it.
 
+`excludeModels` and `forceTwoHundredK` must be arrays of strings. If a catalog field or configuration section has the wrong type, the bridge reports the field and uses its default without dropping the provider.
+
 ## How it works
 
 - **Provider turns**: Claude Code runs with its built-in tools off. OMP's tools are served over an in-process MCP server; Claude Code may call only those (`dontAsk` with an allow rule for that one server), and OMP executes them with its own approvals.

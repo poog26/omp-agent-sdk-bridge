@@ -81,12 +81,19 @@ const BILLING_MODES = new Set(["subscription", "apiKey", "inherit"]);
 const CACHE_TTLS = new Set(["5m", "1h", "default"]);
 const WINDOW_MODES = new Set(["auto", "1m", "200k"]);
 const ASK_MODES = new Set(["read", "none", "full"]);
+const FORWARD_KEYS = ["personality", "skills", "projectContext", "appendText"] as const;
+
+function isSection(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
 
 export function tryParseJson(path: string): Partial<Config> {
 	if (!existsSync(path)) return {};
 	try {
 		const parsed = JSON.parse(readFileSync(path, "utf-8"));
-		return parsed && typeof parsed === "object" ? parsed : {};
+		if (isSection(parsed)) return parsed;
+		console.error(`claude-bridge: invalid config in ${path}: expected an object, using defaults`);
+		return {};
 	} catch (e) {
 		console.error(`claude-bridge: failed to parse ${path}: ${e}`);
 		return {};
@@ -97,9 +104,37 @@ export function globalConfigPath(): string {
 	return join(getAgentDir(), "claude-bridge.json");
 }
 
-/** Validate enum values and fail closed on malformed billing and permission guards. */
+/** Validate config before its values reach registration, billing or forwarding. */
 export function validateConfig(config: Config, warn: (msg: string) => void = console.error): Config {
-	const p = config.provider ?? {};
+	const p = config.provider === undefined || isSection(config.provider) ? config.provider ?? {} : {};
+	const a = config.askClaude === undefined || isSection(config.askClaude) ? config.askClaude ?? {} : {};
+	if (config.provider !== undefined && p !== config.provider) warn("claude-bridge: invalid provider: expected an object, using defaults");
+	if (config.askClaude !== undefined && a !== config.askClaude) warn("claude-bridge: invalid askClaude: expected an object, using defaults");
+	for (const key of ["excludeModels", "forceTwoHundredK"] as const) {
+		const value = p[key];
+		if (value !== undefined && !(Array.isArray(value) && value.every((item) => typeof item === "string"))) {
+			warn(`claude-bridge: invalid provider.${key}: expected an array of strings, using default`);
+			delete p[key];
+		}
+	}
+	if (p.pathToClaudeCodeExecutable !== undefined && typeof p.pathToClaudeCodeExecutable !== "string") {
+		warn("claude-bridge: invalid provider.pathToClaudeCodeExecutable: expected a string, using bundled executable");
+		delete p.pathToClaudeCodeExecutable;
+	}
+	for (const [section, settings] of [["provider", p], ["askClaude", a]] as const) {
+		if (settings.forward === undefined) continue;
+		if (!isSection(settings.forward)) {
+			warn(`claude-bridge: invalid ${section}.forward: expected an object, using defaults`);
+			delete settings.forward;
+		} else {
+			for (const key of FORWARD_KEYS) {
+				if (settings.forward[key] !== undefined && typeof settings.forward[key] !== "boolean") {
+					warn(`claude-bridge: invalid ${section}.forward.${key}: expected a boolean, using default`);
+					delete settings.forward[key];
+				}
+			}
+		}
+	}
 	for (const key of ["allowExtraUsage", "claudeHooks", "longContextExtraUsage", "autoMemoryEnabled", "claudeOutputStyle", "strictMcpConfig"] as const) {
 		if (p[key] !== undefined && typeof p[key] !== "boolean") {
 			const fallback = key === "strictMcpConfig";
@@ -127,7 +162,20 @@ export function validateConfig(config: Config, warn: (msg: string) => void = con
 		warn(`claude-bridge: invalid provider.plan "${String(p.plan)}", using "pro"`);
 		delete p.plan;
 	}
-	const a = config.askClaude ?? {};
+	for (const key of ["name", "label", "description", "defaultModel"] as const) {
+		if (a[key] !== undefined && typeof a[key] !== "string") {
+			warn(`claude-bridge: invalid askClaude.${key}: expected a string, using default`);
+			delete a[key];
+		}
+	}
+	if (a.enabled !== undefined && typeof a.enabled !== "boolean") {
+		warn("claude-bridge: invalid askClaude.enabled: expected a boolean, disabling delegation");
+		a.enabled = false;
+	}
+	if (a.defaultIsolated !== undefined && typeof a.defaultIsolated !== "boolean") {
+		warn("claude-bridge: invalid askClaude.defaultIsolated: expected a boolean, using isolated delegation");
+		a.defaultIsolated = true;
+	}
 	if (a.allowFullMode !== undefined && typeof a.allowFullMode !== "boolean") {
 		warn("claude-bridge: invalid askClaude.allowFullMode: expected a boolean, disabling full mode");
 		a.allowFullMode = false;
@@ -158,7 +206,6 @@ export function loadConfig(cwd: string, globalPath: string = globalConfigPath())
 }
 
 const MODE_ACCESS: Record<AskClaudeMode, number> = { none: 0, read: 1, full: 2 };
-const FORWARD_KEYS = ["personality", "skills", "projectContext", "appendText"] as const;
 
 /** Project settings may customize presentation or restrict access, never widen it. */
 function narrowOnly(global: Config["askClaude"], project: Config["askClaude"]): Config["askClaude"] {
