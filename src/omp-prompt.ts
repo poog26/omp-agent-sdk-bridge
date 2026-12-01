@@ -35,6 +35,22 @@ export interface ProjectionOptions {
 
 // OMP's top-level section lines: "§ Runtime" until 18.18.1, "⁂ Runtime" since 18.18.2.
 const SECTION_ENDS = ["\n§ ", "\n⁂ "];
+const HARNESS_ROLE = "You are omp's trusted coding assistant.";
+const PROJECT_START = "<project-context>";
+const PROJECT_END = "</project-context>";
+
+function projectBlock(blocks: readonly string[]): string | undefined {
+	for (let i = blocks.length - 1; i >= 0; i--) {
+		const block = blocks[i];
+		if (block.startsWith(PROJECT_START) && block.includes(PROJECT_END)) return block;
+	}
+	return undefined;
+}
+
+function isHarnessBlock(head: string): boolean {
+	return SECTION_ENDS.some((section) => head.includes(`${section}Runtime`)) &&
+		(head.startsWith(`${HARNESS_ROLE}\n`) || SECTION_ENDS.some((section) => head.includes(`${section}Role\n${HARNESS_ROLE}`)));
+}
 
 /** Text from `start` up to (not including) the first of `ends` found after it. */
 function sliceSection(text: string, start: string, ends: string[]): string | undefined {
@@ -52,29 +68,27 @@ function sliceSection(text: string, start: string, ends: string[]): string | und
 export function extractOmpPromptParts(systemPrompt: string[] | string | undefined): OmpPromptParts {
 	const blocks = Array.isArray(systemPrompt) ? systemPrompt : systemPrompt ? [systemPrompt] : [];
 	const parts: OmpPromptParts = {};
-	// --system-prompt renders user text in the leading block, then emits
-	// the same trailing project block. The custom head has no harness runtime.
+	// OMP renders the harness (or the explicit custom prompt) first and the
+	// project/append block later. Headings in user text do not define sections.
 	const head = blocks[0];
-	if (head && blocks.slice(1).some((block) => block.includes("<project-context>")) &&
-		!SECTION_ENDS.some((end) => head.includes(`${end}Runtime`))) {
-		parts.customText = head;
-	}
-	for (const block of blocks) {
-		// Personality ends only at the next OMP section: PERSONALITY.md may use its own headings.
-		parts.personality ??= sliceSection(block, "# Personality\n", SECTION_ENDS);
-		parts.skillsAndRules ??= sliceSection(block, "# Skills & Rules\n", [...SECTION_ENDS, "\n# "]);
-
-		const ctxStart = block.indexOf("<project-context>");
-		const ctxEnd = block.indexOf("</project-context>");
-		if (parts.projectContext === undefined && ctxStart !== -1 && ctxEnd > ctxStart) {
-			parts.projectContext = block.slice(ctxStart, ctxEnd + "</project-context>".length).trim();
-			// The project block ends with OMP's <critical> reminders, then the
-			// user's append text (APPEND_SYSTEM.md / --append-system-prompt).
-			const tail = block.slice(ctxEnd + "</project-context>".length);
-			const criticalEnd = tail.indexOf("</critical>");
-			const append = (criticalEnd === -1 ? tail : tail.slice(criticalEnd + "</critical>".length)).trim();
-			if (append) parts.appendText = append;
+	const project = projectBlock(blocks);
+	if (head && head !== project) {
+		if (isHarnessBlock(head)) {
+			// PERSONALITY.md may have its own Markdown headings.
+			parts.personality = sliceSection(head, "# Personality\n", SECTION_ENDS);
+			parts.skillsAndRules = sliceSection(head, "# Skills & Rules\n", [...SECTION_ENDS, "\n# "]);
+		} else if (project) {
+			parts.customText = head;
 		}
+	}
+	if (project) {
+		const end = project.indexOf(PROJECT_END) + PROJECT_END.length;
+		parts.projectContext = project.slice(0, end);
+		// OMP's <critical> reminders precede the user's append in this block.
+		const tail = project.slice(end);
+		const criticalEnd = tail.indexOf("</critical>");
+		const append = (criticalEnd === -1 ? tail : tail.slice(criticalEnd + "</critical>".length)).trim();
+		if (append) parts.appendText = append;
 	}
 	return parts;
 }
@@ -100,5 +114,5 @@ export function composeAppend(parts: OmpPromptParts, opts: ProjectionOptions = {
 /** True when the prompt is OMP's main agent prompt rather than a one-off (summary, title…). */
 export function isAgentPrompt(systemPrompt: string[] | string | undefined): boolean {
 	const blocks = Array.isArray(systemPrompt) ? systemPrompt : systemPrompt ? [systemPrompt] : [];
-	return blocks.some((b) => b.includes("<project-context>"));
+	return projectBlock(blocks) !== undefined;
 }

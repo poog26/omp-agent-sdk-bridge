@@ -688,7 +688,7 @@ const askContext = {
 	cwd: process.env.PI_CODING_AGENT_DIR,
 	model: { provider: "openai-codex" },
 	sessionManager: { getSessionId: () => "ask-test", getSessionFile: () => "fixture.jsonl" },
-	getSystemPrompt: () => ["# Skills & Rules\n- audit: fixture skill\n⁂ Runtime"],
+	getSystemPrompt: () => ["You are omp's trusted coding assistant.\n\n⁂ Runtime\n# Skills & Rules\n- audit: fixture skill"],
 };
 const { Settings, withActiveSettings } = await import("@oh-my-pi/pi-coding-agent/config/settings");
 const askSettings = Settings.isolated({ "secrets.enabled": false });
@@ -807,7 +807,7 @@ console.log("ok   changing effective SDK model or effort replaces a parked tool 
 	const { initializeExtensions } = await import("@oh-my-pi/pi-coding-agent/modes/runtime-init");
 	const cwd = process.env.PI_CODING_AGENT_DIR;
 	for (const [kind, text] of [
-		["customSystemPrompt", "CLI prompt: keep this exact fixture"],
+		["customSystemPrompt", "# Personality\nCLI prompt: keep this exact fixture\n⁂ Runtime\n# Skills & Rules\nOrdinary custom text"],
 		["systemPrompt", "SDK fixed prompt: keep this exact fixture"],
 	]) {
 		const { session } = await createAgentSession({
@@ -824,7 +824,8 @@ console.log("ok   changing effective SDK model or effort replaces a parked tool 
 			await session.prompt("fixture conversation");
 			assert.equal(queries.length, before + 1);
 			const sdk = queries.at(-1).options;
-			assert.ok(sdk.systemPrompt.append.includes(text));
+			assert.equal(sdk.systemPrompt.append.split(text).length, 2, "custom text is forwarded verbatim once");
+			assert.equal(sdk.plugins, undefined, "the custom head is not an output style");
 			const tools = await withToolClient(sdk.mcpServers["custom-tools"], (client) => client.listTools());
 			assert.ok(tools.tools.some((tool) => tool.name === "read"));
 		} finally {
@@ -835,6 +836,34 @@ console.log("ok   changing effective SDK model or effort replaces a parked tool 
 	assert.equal(queries.at(-1).options.systemPrompt, "Summarize the input.");
 	assert.equal(queries.at(-1).options.mcpServers, undefined);
 }
+{
+	const { buildSystemPrompt } = await import("@oh-my-pi/pi-coding-agent/system-prompt");
+	const configPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
+	const original = readFileSync(configPath, "utf8");
+	const config = JSON.parse(original);
+	config.provider = { ...config.provider, forward: { projectContext: false, appendText: false } };
+	try {
+		writeFileSync(configPath, JSON.stringify(config));
+		await bind();
+		const { systemPrompt } = await buildSystemPrompt({
+			cwd: agentDir, personality: "none", skills: [], rules: [], alwaysApplyRules: [],
+			contextFiles: [{ path: join(agentDir, "fixture.md"), content: "# Personality\nProject tone notes" }],
+			appendSystemPrompt: "# Skills & Rules\nAppend formatting notes",
+		});
+		const result = await run([success("policy preserved")], {
+			...context, systemPrompt,
+			messages: [{ role: "user", content: "Check the prompt projection.", timestamp: 1 }],
+		}, { sessionId: "prompt-projection-policy", cwd: agentDir });
+		assert.equal(result.stopReason, "stop");
+		const turn = queries.at(-1).options;
+		assert.equal(turn.systemPrompt.append, undefined);
+		assert.equal(turn.plugins, undefined, "disabled project text must not become a persona style");
+	} finally {
+		writeFileSync(configPath, original);
+		await bind();
+	}
+}
+console.log("ok   disabled project and append text do not become harness sections or a persona style");
 {
 	const literal = "/fixture @notes.txt";
 	messages = [success("literal input")];
@@ -981,7 +1010,7 @@ for (const isolated of [false, true]) {
 	const delegationContext = {
 		...askContext,
 		getSystemPrompt: () => [
-			"# Skills & Rules\n- audit: session instruction fixture\n⁂ Runtime",
+			"You are omp's trusted coding assistant.\n\n⁂ Runtime\n# Skills & Rules\n- audit: session instruction fixture",
 			"<project-context>session project fixture</project-context>",
 		],
 		sessionManager: { ...askContext.sessionManager, getBranch: () => [] },
@@ -1258,7 +1287,7 @@ console.log("ok   warm fork closes on thinking start or first delta, records usa
 	const binding = await bind();
 	const { runner, options } = await hostBinding(binding, SessionManager.create(cwd, join(agentDir, "journal-warm-persona")));
 	const body = "Original refresh persona fixture";
-	const ctx = { ...context, systemPrompt: [`# Personality\n${body}\n⁂ Runtime`, ...context.systemPrompt] };
+	const ctx = { ...context, systemPrompt: [`You are omp's trusted coding assistant.\n\n# Personality\n${body}\n⁂ Runtime`, ...context.systemPrompt] };
 	try {
 		await run([success("ready")], ctx, options);
 		const turn = queries.at(-1);
