@@ -648,6 +648,14 @@ assert.deepEqual(queries.at(-1).delivered, ["rate_limit_event"]);
 assert.equal(queries.at(-1).closed, true);
 console.log("ok   one-shot Extra Usage stops before subsequent response messages");
 
+{
+	const literal = "/fixture @notes.txt";
+	const summary = { ...summaryContext, messages: [{ role: "user", content: literal, timestamp: 1 }] };
+	assert.equal((await run([success("literal input")], summary)).stopReason, "stop");
+	assert.equal(queries.at(-1).input, literal);
+	assert.equal(queries.at(-1).options.verbatimPrompts, true);
+}
+
 const ask = parent.extensions[0].tools.get("AskClaude").definition;
 assert.equal(ask.approval, "read");
 const askContext = {
@@ -746,6 +754,14 @@ await startBinding(parent, askContext);
 	await run([success("utility path")], summaryContext);
 	assert.equal(queries.at(-1).options.systemPrompt, "Summarize the input.");
 	assert.equal(queries.at(-1).options.mcpServers, undefined);
+}
+{
+	const literal = "/fixture @notes.txt";
+	messages = [success("literal input")];
+	const answer = await ask.execute("literal", { prompt: literal, isolated: true }, undefined, undefined, askContext);
+	assert.equal(answer.content[0].text, "literal input");
+	assert.equal(queries.at(-1).input, literal);
+	assert.equal(queries.at(-1).options.verbatimPrompts, true);
 }
 {
 	const invoke = (signal) => ask.execute("cancelled", { prompt: "test cancellation", isolated: true }, signal, undefined, askContext);
@@ -857,6 +873,29 @@ assert.equal(queries.at(-1).options.mcpServers, undefined);
 assert.ok(!queries.at(-1).options.systemPrompt.append?.includes("mcp__custom-tools__read"));
 console.log("ok   restricted defaults and explicit full calls cannot enable permission bypass; none has no resolver");
 
+{
+	const bindings = [];
+	for (const [name, askClaude] of [
+		["disabled", { enabled: false }],
+		["restricted", { name: "ProjectAsk", allowFullMode: false }],
+	]) {
+		const cwd = join(agentDir, name);
+		mkdirSync(join(cwd, ".omp"), { recursive: true });
+		writeFileSync(join(cwd, ".omp", "claude-bridge.json"), JSON.stringify({ askClaude }));
+		bindings.push({ cwd, binding: await bindPreparedExtensions(prepared, cwd) });
+	}
+	assert.equal(bindings[0].binding.extensions[0].tools.has("AskClaude"), false);
+	const { binding, cwd } = bindings[1];
+	const tool = binding.extensions[0].tools.get("ProjectAsk").definition;
+	assert.equal(tool.approval, "read");
+	const ctx = { ...askContext, cwd };
+	await startBinding(binding, ctx);
+	const count = queries.length;
+	const answer = await tool.execute("full-disabled", { prompt: "fixture", mode: "full", isolated: true }, undefined, undefined, ctx);
+	assert.equal(answer.isError, true);
+	assert.match(answer.content[0].text, /full mode is disabled/);
+	assert.equal(queries.length, count);
+}
 // Exercise the real MCP server and OMP's real instruction protocols, not a fake reader.
 const { setActiveSkills } = await import("@oh-my-pi/pi-coding-agent/extensibility/skills");
 const { setActiveRules } = await import("@oh-my-pi/pi-coding-agent/capability/rule");
@@ -928,6 +967,38 @@ for (const sessionId of ["omp-a", "omp-b"]) {
 	assert.match(failed.content[0].text, /not a regular file/);
 }
 console.log("ok   shared delegations keep separate mirrors, rebuild missing files, and surface other I/O failures");
+{
+	const id = "shared-block-images";
+	const bytes = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWvQAAAAASUVORK5CYII=";
+	const image = { type: "image", mimeType: "image/png", data: bytes };
+	const call = { role: "assistant", provider: "claude-bridge", content: [
+		{ type: "toolCall", id: "toolu_fixture", name: "read", arguments: {} },
+	], timestamp: 2 };
+	const history = [
+		{ role: "user", content: [{ type: "text", text: "keep me" }, image], timestamp: 1 },
+		call,
+		{ ...toolResult("toolu_fixture", "keep this too"), content: [{ type: "text", text: "keep this too" }, image] },
+	];
+	const ctx = { ...askContext, sessionManager: {
+		...askContext.sessionManager, getSessionId: () => id,
+		getBranch: () => history.map((message, index) => ({
+			type: "message", id: String(index), parentId: index === 0 ? null : String(index - 1),
+			timestamp: new Date(index).toISOString(), message,
+		})),
+	} };
+	const inspect = async (blocked) => {
+		await startBinding(parent, ctx, Settings.isolated({ "secrets.enabled": false, "images.blockImages": blocked }));
+		messages = [success("delegation answer")];
+		const result = await ask.execute(id, { prompt: "test", isolated: false }, undefined, undefined, ctx);
+		assert.equal(result.content[0].text, "delegation answer");
+		return readFileSync(askMirrorPath(queries.at(-1).options.resume, ctx.cwd), "utf8");
+	};
+	assert.ok((await inspect(false)).includes(bytes));
+	const sanitized = await inspect(true);
+	assert.ok(!sanitized.includes(bytes));
+	assert.match(sanitized, /keep me/);
+	assert.match(sanitized, /keep this too/);
+}
 
 // After a large cache write, tool results are held until the write is readable, so the
 // request they trigger reads it instead of writing it again. The steer still goes first,

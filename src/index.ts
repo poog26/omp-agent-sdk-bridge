@@ -322,6 +322,7 @@ interface WarmRecipe {
 
 const DEFAULT_SESSION_KEY = "default";
 class BridgeSession {
+	askClaudeToolName = "AskClaude";
 	sessions = new Map<string, SessionState>();
 	warmRecipe?: WarmRecipe;
 	warmRevision = 0;
@@ -693,6 +694,7 @@ async function runOneShot(
 				cwd,
 				env: childEnv(),
 				tools: [],
+				verbatimPrompts: true,
 				strictMcpConfig: true,
 				settingSources: [] as SettingSource[],
 				settings: claudeSettings(),
@@ -2058,7 +2060,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	queryCtx.historyRewriteAt = historyRewriteAt;
 	queryCtx.history = history;
 
-	const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context, askClaudeToolName);
+	const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context, owner.askClaudeToolName);
 	let syncResult: SyncResult;
 	let env: NodeJS.ProcessEnv;
 	try {
@@ -2522,6 +2524,7 @@ async function promptAndWait(
 			cwd,
 			env: childEnv(),
 			tools: policy.tools,
+			verbatimPrompts: true,
 			permissionMode: policy.permissionMode,
 			...(policy.permissionMode === "bypassPermissions" ? { allowDangerouslySkipPermissions: true } : {}),
 			...(policy.allowedTools ? { allowedTools: [...policy.allowedTools, ...(instructions ? [INSTRUCTION_READ_TOOL] : [])] } : {}),
@@ -2653,7 +2656,6 @@ const DEFAULT_TOOL_DESCRIPTION = "Delegate to Claude (running in Claude Code) fo
 const PREVIEW_MAX_CHARS = 1000;
 const PREVIEW_MAX_LINES = 6;
 
-let askClaudeToolName = "AskClaude";
 
 // OMP refreshes its Anthropic catalog daily; the catalog bundled with OMP only changes with
 // an OMP release. Read the refreshed one from OMP's cache through OMP's own catalog manager:
@@ -2671,7 +2673,10 @@ async function liveAnthropicCatalog() {
 }
 
 export default async function (pi: ExtensionAPI) {
-	const config = loadConfig(process.cwd());
+	// OMP's prepared-extension loader passes the binding cwd to the concrete API.
+	// Without it we can't enforce a workspace policy when registering a tool.
+	const bindingCwd = "cwd" in pi && typeof pi.cwd === "string" ? pi.cwd : undefined;
+	const config = loadConfig(bindingCwd);
 	debug(`load: ${CLIENT_APP} module=${moduleInstanceId}`);
 	providerSettings = config.provider ?? {};
 	longContextSettings = {
@@ -2812,7 +2817,7 @@ export default async function (pi: ExtensionAPI) {
 	const allowFull = askConf?.allowFullMode !== false;
 	const defaultMode = askConf?.defaultMode ?? "read";
 	const defaultIsolated = askConf?.defaultIsolated ?? false;
-	askClaudeToolName = askConf?.name ?? "AskClaude";
+	owner.askClaudeToolName = askConf?.name ?? "AskClaude";
 
 	const modeValues = allowFull ? ["read", "full", "none"] as const : ["read", "none"] as const;
 	type AskClaudeToolParams = {
@@ -2844,7 +2849,7 @@ export default async function (pi: ExtensionAPI) {
 	if (allowFull) modeDesc += ` "full": allows writing and bash execution (careful: runs without feedback to OMP).`;
 	const defaultModel = askConf?.defaultModel ?? "opus";
 
-	if (askConf?.enabled !== false) {
+	if (bindingCwd && askConf?.enabled !== false) {
 		const askClaudeParams = Type.Object({
 			prompt: Type.String({ description: "The question or task for Claude. By default Claude sees the full conversation history. Don't research up front, let Claude explore." }),
 			mode: Type.Optional(StringEnum(modeValues, { description: modeDesc })),
@@ -2853,7 +2858,7 @@ export default async function (pi: ExtensionAPI) {
 			isolated: Type.Optional(Type.Boolean({ description: "When true, Claude sees only this prompt (clean session). When false (default), Claude sees the full conversation history." })),
 		});
 		pi.registerTool<typeof askClaudeParams>({
-			name: askConf?.name ?? "AskClaude",
+			name: owner.askClaudeToolName,
 			label: askConf?.label ?? "Ask Claude",
 			description: askConf?.description ?? (allowFull ? DEFAULT_TOOL_DESCRIPTION_FULL : DEFAULT_TOOL_DESCRIPTION),
 			parameters: askClaudeParams,
@@ -2936,6 +2941,10 @@ export default async function (pi: ExtensionAPI) {
 					};
 				}
 				const isolated = askParams.isolated ?? defaultIsolated;
+				const branch = isolated ? undefined : buildSessionContext(ctx.sessionManager.getBranch()).messages;
+				const history = branch && cfgImagesBlockImages.get(privacy)
+					? replaceLlmImagesWithText(branch as Context["messages"], "Image reading is disabled.")
+					: branch as Context["messages"] | undefined;
 				const toolCalls = new Map<string, ToolCallState>();
 				const start = Date.now();
 
@@ -2959,7 +2968,7 @@ export default async function (pi: ExtensionAPI) {
 						isolated,
 						persistent: Boolean(ctx.sessionManager.getSessionFile()),
 						sessionId: isolated ? undefined : ctx.sessionManager.getSessionId(),
-						context: isolated ? undefined : buildSessionContext(ctx.sessionManager.getBranch()).messages as Context["messages"],
+						context: history,
 					}));
 					if (signal?.aborted) throw new Error("AskClaude cancelled");
 					onUpdate?.({ content: [{ type: "text", text: "" }], details: {} });

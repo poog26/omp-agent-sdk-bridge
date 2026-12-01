@@ -197,10 +197,10 @@ export function validateConfig(config: Config, warn: (msg: string) => void = con
 	return { askClaude: a, provider: p };
 }
 
-export function loadConfig(cwd: string, globalPath: string = globalConfigPath()): Config {
+export function loadConfig(cwd: string | undefined, globalPath: string = globalConfigPath()): Config {
 	const global = tryParseJson(globalPath);
-	const project = tryParseJson(join(cwd, CONFIG_DIR_NAME, "claude-bridge.json"));
-	if (project.provider) {
+	const project = cwd === undefined ? {} : tryParseJson(join(cwd, CONFIG_DIR_NAME, "claude-bridge.json"));
+	if (cwd !== undefined && project.provider) {
 		console.error(`claude-bridge: ignoring "provider" in ${join(cwd, CONFIG_DIR_NAME, "claude-bridge.json")}; provider settings are global-only`);
 	}
 	const validatedGlobal = validateConfig(global);
