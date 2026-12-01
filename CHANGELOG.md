@@ -7,6 +7,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
+- Keep ordinary `--no-session` follow-ups in the same unsaved Claude conversation without creating a transcript.
+- Report cache-refresh usage already received before cancellation without renewing the cache, and respect OMP's streaming refresh spend limit.
+- Retain separate Usage windows for a verified Claude login even when Claude omits the key-source field.
+- Keep both ledger generations visible to `/claude-usage` while another OMP process rotates the ledger.
 - Withhold prompts in explicit billing modes when the SDK can't verify the requested authentication route.
 - Block AskClaude when OMP’s Hide Secrets is enabled or cannot be checked, in both shared and isolated modes.
 - Keep Claude queries and mirrors scoped to their owning OMP session. Do not overwrite another process’s mirror or save Claude transcripts under `--no-session`.
