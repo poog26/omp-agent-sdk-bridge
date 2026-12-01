@@ -7,6 +7,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
+- Keep disabled project and append text out of Claude's persona and skill instructions.
+- Apply model and thinking changes at a tool boundary without rerunning completed tools. If no transcript is available, report that the turn cannot resume.
+- Cancel side requests still waiting to dispatch when their OMP session closes.
+- Create imported and recovered Claude transcripts with owner-only permissions on POSIX.
+- Keep AskClaude progress and replies working when Claude returns malformed checklist items.
 - Keep AskClaude from reading another workspace's instructions. Delegation omits OMP skills and rules when it can't read them through the calling session.
 - Keep a cancelled cache refresh's usage out of the next conversation. The bridge ledger still records the charge.
 - Show Claude all required arguments for tools whose input schema combines object schemas with `allOf`.

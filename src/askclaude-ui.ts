@@ -61,10 +61,15 @@ export function formatToolAction(tc: ToolCallState): string | undefined {
 		const name = typeof input?.skill === "string" ? input.skill.slice(0, 40) : "";
 		return name ? `Skill(${name})` : "Skill";
 	} else if (verb === "todowrite" || verb === "taskcreate" || verb === "taskupdate") {
-		const todos = Array.isArray((tc.rawInput as any)?.todos) ? (tc.rawInput as any).todos : [];
-		const current = todos.find((t: any) => t.status === "in_progress") ?? todos.find((t: any) => t.status === "pending");
-		const label = current ? String(current.content ?? "").slice(0, 40) : "";
-		return label || undefined;
+		const input = tc.rawInput as { todos?: unknown } | undefined;
+		if (!Array.isArray(input?.todos)) return undefined;
+		let pending: string | undefined;
+		for (const entry of input.todos) {
+			if (!entry || typeof entry.content !== "string" || !entry.content) continue;
+			if (entry.status === "in_progress") return entry.content.slice(0, 40);
+			if (entry.status === "pending") pending ??= entry.content;
+		}
+		return pending?.slice(0, 40);
 	} else if (verb === "askclaude") {
 		// Recursive — don't show AskClaude in its own action summary
 		return undefined;

@@ -908,6 +908,34 @@ console.log("ok   disabled project and append text do not become harness section
 }
 console.log("ok   AskClaude does not spawn when cancelled, closes blocked work, and rejects partial EOF");
 {
+	const interval = globalThis.setInterval;
+	let tick;
+	messages = async function* () {
+		yield { type: "assistant", message: { content: [{
+			type: "tool_use", id: "toolu_checklist", name: "TodoWrite",
+			input: { todos: [null, { status: "in_progress", content: 42 }, { status: "pending", content: "Review fixture notes" }] },
+		}] } };
+		tick();
+		yield success("review complete");
+	};
+	const status = [];
+	let answer;
+	try {
+		globalThis.setInterval = (update, delay) => {
+			tick = update;
+			return interval(update, delay);
+		};
+		answer = ask.execute("checklist", { prompt: "Review the fixture", isolated: true }, undefined,
+			(update) => status.push(update.content[0].text), askContext);
+	} finally {
+		globalThis.setInterval = interval;
+	}
+	const result = await answer;
+	assert.ok(status.some((text) => text.endsWith("— Review fixture notes")));
+	assert.equal(result.content[0].text, "review complete\n\n[Claude actions: Review fixture notes]");
+}
+console.log("ok   malformed checklist entries don't interrupt AskClaude progress or its answer");
+{
 	const { wrapRegisteredTool } = await import("@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper");
 	const manager = SessionManager.inMemory(agentDir);
 	const { runner } = await hostBinding(parent, manager);
