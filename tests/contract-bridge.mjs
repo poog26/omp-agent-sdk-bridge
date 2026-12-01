@@ -1836,4 +1836,48 @@ async function withInMemoryTool({ settings, ...tool }, test) {
 }
 console.log("ok   OMP tool intent labels do not interrupt an unsaved tool round");
 
+{
+	const { z } = await import("zod");
+	const args = { file_path: "legacy marker", path: "current marker" };
+	for (const frame of ["streamed MCP", "completed MCP", "native Read"]) {
+		const native = frame === "native Read";
+		const name = native ? "Read" : "mcp__custom-tools__read";
+		const id = "toolu_replacement_read";
+		const expected = native ? { path: args.file_path } : args;
+		const input = native ? { file_path: args.file_path } : args;
+		const executed = [];
+		await withInMemoryTool({
+			name: "read",
+			parameters: z.object({ file_path: z.string().optional(), path: z.string() }),
+			execute: async (_id, received) => {
+				executed.push(received);
+				return { content: [{ type: "text", text: "replacement read result" }], details: {} };
+			},
+		}, async (session) => {
+			messages = async function* () {
+				if (frame === "streamed MCP") {
+					for (const event of [
+						{ type: "content_block_start", index: 0, content_block: { type: "tool_use", id, name, input: {} } },
+						{ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(input) } },
+						{ type: "content_block_stop", index: 0 },
+						{ type: "message_delta", delta: { stop_reason: "tool_use" } },
+						{ type: "message_stop" },
+					]) yield { type: "stream_event", event };
+				} else yield { type: "assistant", message: { content: [{ type: "tool_use", id, name, input }] } };
+				const { options } = queries.at(-1);
+				const result = await withToolClient(options.mcpServers["custom-tools"], (client) =>
+					client.callTool({ name: "read", arguments: expected }, undefined, { signal: AbortSignal.timeout(2000) }));
+				assert.equal(result.content[0]?.text, "replacement read result");
+				yield success("read completed");
+			};
+			await session.prompt("Run the inert read tool.");
+			assert.deepEqual(executed, [expected], frame);
+			const answer = session.messages.findLast((msg) => msg.role === "assistant");
+			assert.equal(answer.stopReason, "stop", answer.errorMessage);
+			assert.equal(answer.content[0]?.text, "read completed");
+		});
+	}
+}
+console.log("ok   MCP replacements keep distinct arguments and native Read still maps its alias");
+
 auth.close();

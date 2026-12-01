@@ -1182,17 +1182,19 @@ const SDK_KEY_RENAMES: Record<string, Record<string, string>> = {
 	write: { file_path: "path" },
 	edit:  { file_path: "path", old_string: "oldText", new_string: "newText", old_text: "oldText", new_text: "newText" },
 };
+const kSdkToolName = Symbol("sdkToolName");
 
-// Maps SDK tool args to pi tool args via key renaming + pass-through.
-// Pi's own prepareArguments hooks handle any structural transforms (e.g. edit oldText/newText → edits[]).
+// Map native SDK keys only. Namespaced MCP calls already use the OMP tool schema.
+// OMP's prepareArguments handles any further structural transforms (e.g. edit).
 function mapToolArgs(
-	toolName: string, args: Record<string, unknown> | undefined,
+	sdkToolName: string, args: Record<string, unknown> | undefined,
 ): Record<string, unknown> {
 	const input = args ?? {};
-	const renames = SDK_KEY_RENAMES[toolName.toLowerCase()];
+	const renames = SDK_KEY_RENAMES[sdkToolName.toLowerCase()];
+	if (!renames) return input;
 	const result: Record<string, unknown> = {};
 	for (const [key, value] of Object.entries(input)) {
-		const piKey = renames?.[key] ?? key;
+		const piKey = renames[key] ?? key;
 		if (!(piKey in result)) result[piKey] = value; // first alias wins
 	}
 	// No injected bash timeout: OMP 18's bash applies its own default, and a value
@@ -1461,6 +1463,7 @@ function processStreamEvent(
 				name: mapToolName(event.content_block.name, customToolNameToPi),
 				arguments: (event.content_block.input as Record<string, unknown>) ?? {},
 				index: event.index,
+				[kSdkToolName]: event.content_block.name,
 			};
 			setStreamingPartialJson(toolBlock, "");
 			c.turnBlocks.push(toolBlock);
@@ -1486,7 +1489,7 @@ function processStreamEvent(
 			setStreamingPartialJson(block, partialJson);
 			const parsed = parseStreamingJsonThrottled(partialJson, block[kStreamingLastParseLen] ?? 0);
 			if (parsed) {
-				block.arguments = mapToolArgs(block.name, parsed.value);
+				block.arguments = mapToolArgs(block[kSdkToolName], parsed.value);
 				block[kStreamingLastParseLen] = parsed.parsedLen;
 			}
 			c.currentPiStream!.push({ type: "toolcall_delta", contentIndex: index, delta: event.delta.partial_json, partial: c.turnOutput });
@@ -1513,7 +1516,8 @@ function processStreamEvent(
 			clearStreamingPartialJson(block);
 			if (!args) return; // retain the unfinished marker, never publish a preview as final
 			delete block.index;
-			block.arguments = mapToolArgs(block.name, args);
+			block.arguments = mapToolArgs(block[kSdkToolName], args);
+			delete block[kSdkToolName];
 			c.currentPiStream!.push({ type: "toolcall_end", contentIndex: index, toolCall: block, partial: c.turnOutput });
 		}
 		return;
@@ -1605,7 +1609,7 @@ function processAssistantMessage(message: Extract<SDKMessage, { type: "assistant
 			const args = toolArguments(block.input);
 			c.turnBlocks.push({
 				type: "toolCall", id: block.id, name,
-				arguments: args ? mapToolArgs(name, args) : {},
+				arguments: args ? mapToolArgs(block.name, args) : {},
 				...(args ? {} : { index: -1 }), // invalid final input
 			});
 			const idx = c.turnBlocks.length - 1;

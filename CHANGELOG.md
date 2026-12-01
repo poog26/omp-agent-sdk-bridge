@@ -8,6 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 - Keep tool rounds in the same Claude conversation when OMP adds a tool-intent label, including under `--no-session`.
+- Preserve the arguments of registered tools that replace a built-in tool, such as `read`.
 - Keep disabled project and append text out of Claude's persona and skill instructions.
 - Apply model and thinking changes at a tool boundary without rerunning completed tools. If no transcript is available, report that the turn cannot resume.
 - Cancel side requests still waiting to dispatch when their OMP session closes.
