@@ -823,6 +823,42 @@ await startBinding(parent, askContext);
 }
 console.log("ok   changing effective SDK model or effort replaces a parked tool round without rerunning tools");
 {
+	const cwd = process.env.PI_CODING_AGENT_DIR;
+	const configPath = join(cwd, "claude-bridge.json");
+	const original = readFileSync(configPath, "utf8");
+	const sessions = [];
+	const bindings = [];
+	const payloads = [];
+	try {
+		for (const window of ["1m", "200k"]) {
+			const config = JSON.parse(original);
+			config.provider = { ...config.provider, contextWindow: window };
+			writeFileSync(configPath, JSON.stringify(config));
+			const observer = {
+				path: "fixture-model-observer", resolvedPath: "fixture-model-observer", error: null,
+				factory: (pi) => pi.on("before_provider_request", ({ payload }) => { payloads.push(payload); }),
+			};
+			const binding = await bindPreparedExtensions([...prepared, observer], cwd);
+			bindings.push(binding);
+			sessions.push(await hostBinding(binding, SessionManager.create(cwd, join(agentDir, `journal-window-${window}`))));
+		}
+		for (const [i, cliModel] of [`${model.id}[1m]`, model.id].entries()) {
+			applyExtensionProviders(bindings[1 - i]);
+			messages = [success("first dispatch")];
+			const apiKey = await registry.getApiKey(model);
+			const answer = await streamSimple(model, context, { ...sessions[i].options, apiKey }).result();
+			assert.equal(answer.content[0]?.text, "first dispatch", answer.errorMessage);
+			assert.equal(queries.at(-1).options.extraArgs.model, cliModel, "the initiating session still chooses the SDK model");
+		}
+		assert.deepEqual(payloads, [{ requestedModel: model.id }, { requestedModel: model.id }]);
+	} finally {
+		for (const { runner } of sessions) await runner.emit({ type: "session_shutdown" });
+		applyExtensionProviders(parent);
+		writeFileSync(configPath, original);
+	}
+}
+console.log("ok   first provider hooks report the requested model without borrowing another session's window");
+{
 	let hookCalls = 0;
 	const replacePayload = (pi) => pi.on("before_provider_request", () => {
 		hookCalls++;

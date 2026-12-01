@@ -1919,9 +1919,10 @@ function streamClaudeAgentSdk(registration: BridgeSession, model: Model<any>, co
 	};
 	const notify: NotifyDispatch | undefined = options?.onPayload && (async () => {
 		options.signal?.throwIfAborted();
-		// The Agent SDK owns the wire payload. This describes the dispatch but
-		// cannot be used to rewrite Claude Code's request.
-		await options.onPayload!({ model: cliModelFor(model, (owner ?? registration).provider) }, model, options.signal);
+		// The SDK owns the wire payload. Until this hook identifies the owner,
+		// report only the OMP request, not another binding's effective CLI model.
+		const payload = owner ? { model: cliModelFor(model, owner.provider) } : { requestedModel: model.id };
+		await options.onPayload!(payload, model, options.signal);
 		options.signal?.throwIfAborted();
 		if (owner?.epoch !== dispatchEpoch) throw new Error("Session ended before dispatch");
 	});
