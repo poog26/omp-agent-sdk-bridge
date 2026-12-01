@@ -2884,12 +2884,11 @@ export default async function (pi: ExtensionAPI) {
 	// --- AskClaude tool ---
 
 	const askConf = config.askClaude;
-	const allowFull = askConf?.allowFullMode !== false;
+	const registeredAllowsFull = askConf?.allowFullMode !== false;
 	const defaultMode = askConf?.defaultMode ?? "read";
-	const defaultIsolated = askConf?.defaultIsolated ?? false;
 	owner.askClaudeToolName = askConf?.name ?? "AskClaude";
 
-	const modeValues = allowFull ? ["read", "full", "none"] as const : ["read", "none"] as const;
+	const modeValues = registeredAllowsFull ? ["read", "full", "none"] as const : ["read", "none"] as const;
 	type AskClaudeToolParams = {
 		prompt: string;
 		mode?: "full" | "read" | "none";
@@ -2916,7 +2915,7 @@ export default async function (pi: ExtensionAPI) {
 	};
 
 	let modeDesc = `"read" (default): questions about the codebase — review, analysis, explain. "none": general knowledge only (no file access).`;
-	if (allowFull) modeDesc += ` "full": allows writing and bash execution (careful: runs without feedback to OMP).`;
+	if (registeredAllowsFull) modeDesc += ` "full": allows writing and bash execution (careful: runs without feedback to OMP).`;
 	const defaultModel = askConf?.defaultModel ?? "opus";
 
 	if (bindingCwd && askConf?.enabled !== false) {
@@ -2930,10 +2929,10 @@ export default async function (pi: ExtensionAPI) {
 		pi.registerTool<typeof askClaudeParams>({
 			name: owner.askClaudeToolName,
 			label: askConf?.label ?? "Ask Claude",
-			description: askConf?.description ?? (allowFull ? DEFAULT_TOOL_DESCRIPTION_FULL : DEFAULT_TOOL_DESCRIPTION),
+			description: askConf?.description ?? (registeredAllowsFull ? DEFAULT_TOOL_DESCRIPTION_FULL : DEFAULT_TOOL_DESCRIPTION),
 			parameters: askClaudeParams,
 			// Without full mode it can only read, so OMP's approval tier can say so.
-			approval: allowFull ? "exec" : "read",
+			approval: registeredAllowsFull ? "exec" : "read",
 			renderCall(args, _options, theme) {
 				const params = readAskClaudeParams(args, false);
 				let text = theme.fg("mdLink", theme.bold("AskClaude "));
@@ -2999,10 +2998,26 @@ export default async function (pi: ExtensionAPI) {
 					};
 				}
 
+				// /move keeps the tool registered but changes the session cwd.
+				const cwd = ctx.cwd;
+				const liveAskConf = loadConfig(cwd).askClaude;
+				if (liveAskConf?.enabled === false) {
+					return {
+						content: [{ type: "text" as const, text: "AskClaude is disabled in the current workspace." }],
+						details: { error: true },
+						isError: true,
+					};
+				}
+
 				const askParams = readAskClaudeParams(params, true);
 				let mode: AskClaudeMode;
 				try {
-					mode = resolveAskClaudeMode(askParams.mode, askConf);
+					const allowFullMode = registeredAllowsFull && liveAskConf?.allowFullMode !== false;
+					const liveDefaultMode = liveAskConf?.defaultMode;
+					mode = resolveAskClaudeMode(askParams.mode, {
+						defaultMode: !allowFullMode && liveDefaultMode === "full" ? "read" : liveDefaultMode,
+						allowFullMode,
+					});
 				} catch (error) {
 					return {
 						content: [{ type: "text" as const, text: errorMessage(error) }],
@@ -3010,7 +3025,7 @@ export default async function (pi: ExtensionAPI) {
 						isError: true,
 					};
 				}
-				const isolated = askParams.isolated ?? defaultIsolated;
+				const isolated = askParams.isolated ?? liveAskConf?.defaultIsolated ?? false;
 				const branch = isolated ? undefined : convertToLlm(buildSessionContext(ctx.sessionManager.getBranch()).messages);
 				const history = branch && cfgImagesBlockImages.get(privacy)
 					? replaceLlmImagesWithText(branch, "Image reading is disabled.")
@@ -3030,10 +3045,10 @@ export default async function (pi: ExtensionAPI) {
 
 				try {
 					const responseText = await bridgeScope.run(owner, () => promptAndWait(askParams.prompt, mode, toolCalls, signal, {
-						cwd: ctx.cwd,
+						cwd,
 						systemPrompt: ctx.getSystemPrompt(),
-						forward: askConf?.forward,
-						model: askParams.model ?? defaultModel,
+						forward: liveAskConf?.forward,
+						model: askParams.model ?? liveAskConf?.defaultModel,
 						thinking: askParams.thinking,
 						isolated,
 						persistent: Boolean(ctx.sessionManager.getSessionFile()),

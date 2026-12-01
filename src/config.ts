@@ -1,4 +1,4 @@
-// User-facing extension config, loaded once at registration.
+// User-facing extension config, loaded at registration and when AskClaude runs.
 //
 //   global:  <agentDir>/claude-bridge.json      (~/.omp/agent/claude-bridge.json)
 //   project: <cwd>/.omp/claude-bridge.json      (askClaude settings only)

@@ -7,6 +7,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
+- After `/move`, AskClaude follows the destination workspace’s settings without gaining permissions beyond those approved when the tool was registered.
 - Include compaction summaries, branch summaries, and model-visible journal notes in shared AskClaude history.
 - Keep imported tool-call IDs valid and distinct when rebuilding or extending Claude history, so recorded results still answer the right calls.
 - Preserve signed and redacted Claude thinking across compatible history rebuilds, without replaying thinking from replaced replies or rewritten history.
