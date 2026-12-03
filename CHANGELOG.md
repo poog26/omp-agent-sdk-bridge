@@ -6,6 +6,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- Keep saved Claude turns running when only the effort level changes between tool calls, and apply the new level on the next user prompt without rebuilding the conversation.
+
 ## [0.11.7] - 2026-12-02
 
 ### Fixed

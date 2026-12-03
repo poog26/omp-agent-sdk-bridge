@@ -2050,7 +2050,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	if (unsupportedChoice) {
 		throw new Error("claude-bridge: the Agent SDK cannot enforce a required or named tool choice.");
 	}
-	// The live SDK child cannot change its model, thinking plan, cwd, system prompt, or tools mid-query.
+	// Model, thinking mode, cwd, system prompt, and tools must match to keep a parked query.
 	const cliModel = cliModelFor(model, owner.provider);
 	const thinking = planThinking(model, options ?? {});
 	const cwd = options?.cwd ?? process.cwd();
@@ -2066,6 +2066,10 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		[thinkingOptions(thinking), thinking.display],
 	);
 	const runningPlan = resultCtx?.modelPlan;
+	const steer = resultCtx ? steerBlocks(context.messages, resultStopIdx + 1) : null;
+	// A tool result alone is not a new user turn. Finish a saved turn at its
+	// original effort; the next prompt can change effort on the same transcript.
+	const deferEffortChange = persistent && !steer;
 	// OMP can rewrite the already-dispatched prefix, including a tool call,
 	// without changing its length or emitting a compaction stamp.
 	const history = context.messages.map(messageFingerprint);
@@ -2074,7 +2078,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		!historyMatches(resultCtx.history, history, resultCtx.history.length) ||
 		resultCtx.toolAssistant !== history[resultCtx.history.length] ||
 		runningPlan?.cliModel !== cliModel ||
-		runningPlan.thinking.effort !== thinking.effort ||
+		(!deferEffortChange && runningPlan.thinking.effort !== thinking.effort) ||
 		runningPlan.thinking.disabled !== thinking.disabled ||
 		runningPlan.thinking.display !== thinking.display ||
 		(runningPlan.cwd !== undefined && runningPlan.cwd !== cwd) ||
@@ -2096,7 +2100,6 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		// results are released, so Claude Code takes it in at this tool boundary and
 		// answers it mid-turn, as a native agent would. Without this, Claude only saw
 		// e.g. "Wait interrupted by message." and went back to waiting.
-		const steer = steerBlocks(context.messages, resultStopIdx + 1);
 		const dispatchEpoch = owner.epoch;
 		const retire = resultCtx.retire;
 		void deliverToolResults(resultCtx, allResults, steer, dispatch).catch((error) => {

@@ -778,31 +778,55 @@ await startBinding(parent, askContext);
 		messages = async function* () {
 			const { mcpServers } = queries.at(-1).options;
 			yield toolRequest(id);
-			await withToolClient(mcpServers["custom-tools"], (client) =>
+			const result = await withToolClient(mcpServers["custom-tools"], (client) =>
 				client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) }));
-			yield success("continued on old settings");
+			yield success(result.content[0]?.text);
 		};
-		const call = await registered.streamSimple(opus, context, { ...options, reasoning: "low" }).result();
+		const call = await registered.streamSimple(opus, context, { ...options, reasoning: "high" }).result();
 		assert.equal(call.stopReason, "toolUse");
 		return { ...context, messages: [...context.messages, call, toolResult(id, resultMarker)] };
 	};
-	for (const change of ["model", "effort"]) {
+	for (const change of ["model", "thinking-display"]) {
 		const options = { cwd: agentDir, sessionId: `parked-settings-${change}` };
 		const continuation = await park(options, `toolu_${change}`);
 		const parked = queries.at(-1);
 		messages = [success("continued on new settings")];
 		const selected = change === "model" ? model : opus;
-		const stream = registered.streamSimple(selected, continuation, { ...options, reasoning: change === "model" ? "low" : "high" });
+		const stream = registered.streamSimple(selected, continuation, { ...options, reasoning: "high", hideThinkingSummary: change === "thinking-display" });
 		const answer = await stream.result();
 		assert.equal(answer.content[0]?.text, "continued on new settings", answer.errorMessage);
 		assert.ok(parked.closed);
 		const next = queries.at(-1).options;
 		if (change === "model") assert.match(next.extraArgs.model, /^claude-haiku-5-5(?:\[1m\])?$/);
-		else assert.equal(next.effort, "high");
+		else assert.equal(next.extraArgs["thinking-display"], "omitted");
 		assert.ok(next.resume);
 		const mirror = readFileSync(sessionPath(next.resume, options.cwd), "utf8");
 		assert.equal(mirror.split(resultMarker).length, 2);
 		assert.doesNotMatch(mirror, /no tool result recorded/);
+	}
+
+	{
+		const options = { cwd: agentDir, sessionId: "saved-effort-change", reasoning: "medium" };
+		const continuation = await park(options, "toolu_saved_effort");
+		const parked = queries.at(-1);
+		const count = queries.length;
+		messages = [success("unexpected replacement query")];
+		const answer = await registered.streamSimple(opus, continuation, options).result();
+		assert.equal(answer.content[0]?.text, resultMarker, answer.errorMessage);
+		assert.equal(queries.length, count, "the completed tool result must reach the original query");
+
+		const mirrorId = parked.options.sessionId ?? parked.options.resume;
+		const mirrorFile = sessionPath(mirrorId, options.cwd);
+		writeFileSync(mirrorFile, JSON.stringify({ type: "marker", sessionId: mirrorId, note: "kept-across-effort-change" }) + "\n");
+		messages = [success("next prompt")];
+		const follow = await registered.streamSimple(opus, {
+			...continuation,
+			messages: [...continuation.messages, answer, { role: "user", content: "Next?", timestamp: 4 }],
+		}, options).result();
+		assert.equal(follow.content[0]?.text, "next prompt", follow.errorMessage);
+		assert.equal(queries.at(-1).options.effort, "medium");
+		assert.equal(queries.at(-1).options.resume, mirrorId);
+		assert.match(readFileSync(mirrorFile, "utf8"), /kept-across-effort-change/);
 	}
 
 	const { runner, options } = await hostBinding(await bind(), SessionManager.inMemory(agentDir));
@@ -812,7 +836,7 @@ await startBinding(parent, askContext);
 		const continuation = await park(options, "toolu_unsaved_effort");
 		const parked = queries.at(-1);
 		const count = queries.length;
-		const answer = await registered.streamSimple(opus, continuation, { ...options, reasoning: "high" }).result();
+		const answer = await registered.streamSimple(opus, continuation, { ...options, reasoning: "medium" }).result();
 		assert.match(answer.errorMessage, /persistence is off/);
 		assert.ok(parked.closed);
 		assert.equal(queries.length, count);
@@ -821,7 +845,7 @@ await startBinding(parent, askContext);
 		await runner.emit({ type: "session_shutdown" });
 	}
 }
-console.log("ok   changing effective SDK model or effort replaces a parked tool round without rerunning tools");
+console.log("ok   saved tool rounds finish at their original effort and apply the new level on the next prompt without rebuilding");
 {
 	const cwd = process.env.PI_CODING_AGENT_DIR;
 	const configPath = join(cwd, "claude-bridge.json");
