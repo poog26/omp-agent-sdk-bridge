@@ -151,3 +151,75 @@ test("same-account observations accumulate, but accounts with different organiza
 	observe("seven_day_opus", account("me@example.invalid", "max", "Work"), 2);
 	assert.deepEqual(buildUsageReport("claude-bridge", state, NOW + 2).limits.map((limit) => limit.label), ["7 days (Opus)"]);
 });
+
+test("seven_day_overage_included gets a distinct label when current alongside seven_day", () => {
+	const state = emptyUsageState();
+	recordRateLimit(state, {
+		rateLimitType: "seven_day", utilization: 0.08, resetsAt: inHours(120),
+		unifiedWindows: {
+			seven_day: { utilization: 0.08, resetsAt: inHours(120) },
+			seven_day_overage_included: { utilization: 0.25, resetsAt: inHours(120) },
+		},
+	}, NOW);
+	const report = buildUsageReport("claude-bridge", state, NOW);
+	assert.deepEqual(
+		report.limits.map((limit) => [limit.label, limit.amount.usedFraction]),
+		[["7 days", 0.08], ["7 days (incl. Extra Usage)", 0.25]],
+	);
+});
+
+test("stale reset windows from older usage state are omitted from the report", () => {
+	// Observed on disk from before the fix: seven_day is current while seven_day_overage_included
+	// reset 5 days ago and was never reported again.
+	const state = {
+		windows: {
+			seven_day: { utilization: 0.08, resetsAt: inHours(7 * 24), seenAt: NOW },
+			seven_day_overage_included: { utilization: 0, resetsAt: inHours(-5 * 24), seenAt: NOW - 8 * 24 * 3_600_000 },
+		},
+		seenAt: NOW,
+	};
+	const report = buildUsageReport("claude-bridge", state, NOW);
+	assert.deepEqual(report.limits.map((limit) => [limit.label, limit.amount.usedFraction]), [["7 days", 0.08]]);
+
+	// Even after both reset later during an idle break, the long-stale window that already
+	// reset before the newer report still stays hidden.
+	const afterIdle = buildUsageReport("claude-bridge", state, NOW + 10 * 24 * 3_600_000);
+	assert.deepEqual(afterIdle.limits.map((limit) => [limit.label, limit.amount.usedFraction]), [["7 days", 0]]);
+});
+
+test("a reset window is hidden when another window for the same period and tier is still current", () => {
+	const state = emptyUsageState();
+	recordRateLimit(state, {
+		rateLimitType: "seven_day", utilization: 0.15, resetsAt: inHours(48),
+		unifiedWindows: {
+			seven_day: { utilization: 0.15, resetsAt: inHours(48) },
+			seven_day_overage_included: { utilization: 0.4, resetsAt: inHours(12) },
+		},
+	}, NOW);
+	const later = buildUsageReport("claude-bridge", state, NOW + 24 * 3_600_000);
+	assert.deepEqual(later.limits.map((limit) => [limit.label, limit.amount.usedFraction]), [["7 days", 0.15]]);
+});
+
+test("recordRateLimit prunes windows that have already reset and are omitted from a later report", () => {
+	const state = emptyUsageState();
+	const eightDaysAgo = NOW - 8 * 24 * 3_600_000;
+	recordRateLimit(state, {
+		rateLimitType: "seven_day_overage_included", utilization: 0.3, resetsAt: inHours(-5 * 24),
+	}, eightDaysAgo);
+	recordRateLimit(state, {
+		rateLimitType: "five_hour", utilization: 0.2, resetsAt: inHours(3),
+	}, NOW - 3_600_000);
+	assert.ok(recordRateLimit(state, {
+		rateLimitType: "seven_day", utilization: 0.08, resetsAt: inHours(7 * 24),
+	}, NOW));
+	assert.equal(state.windows.seven_day_overage_included, undefined);
+	assert.ok(state.windows.five_hour, "still-active windows are kept");
+	assert.ok(state.windows.seven_day);
+});
+
+test("a just-reported window with a slightly past reset time still renders as fresh", () => {
+	const state = emptyUsageState();
+	recordRateLimit(state, { rateLimitType: "five_hour", utilization: 0.95, resetsAt: Math.floor(NOW / 1000) - 5 }, NOW);
+	const report = buildUsageReport("claude-bridge", state, NOW);
+	assert.deepEqual(report.limits.map((limit) => [limit.label, limit.amount.usedFraction]), [["5 hours", 0]]);
+});

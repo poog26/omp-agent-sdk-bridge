@@ -8,6 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 - Keep saved Claude turns running when only the effort level changes between tool calls, and apply the new level on the next user prompt without rebuilding the conversation.
+- Prevent the `/usage` panel from showing a stale duplicate `7 days` bar after `seven_day_overage_included` resets and stops being reported, and label it `7 days (incl. Extra Usage)` when current.
 
 ## [0.11.7] - 2026-12-02
 

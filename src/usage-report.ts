@@ -41,7 +41,7 @@ const HOUR_MS = 3_600_000;
 const WINDOWS: Record<string, { label: string; windowId: string; durationMs?: number; tier?: string }> = {
 	five_hour: { label: "5 hours", windowId: "5h", durationMs: 5 * HOUR_MS },
 	seven_day: { label: "7 days", windowId: "7d", durationMs: 7 * 24 * HOUR_MS },
-	seven_day_overage_included: { label: "7 days", windowId: "7d", durationMs: 7 * 24 * HOUR_MS },
+	seven_day_overage_included: { label: "7 days (incl. Extra Usage)", windowId: "7d", durationMs: 7 * 24 * HOUR_MS },
 	seven_day_opus: { label: "7 days (Opus)", windowId: "7d", durationMs: 7 * 24 * HOUR_MS, tier: "opus" },
 	seven_day_sonnet: { label: "7 days (Sonnet)", windowId: "7d", durationMs: 7 * 24 * HOUR_MS, tier: "sonnet" },
 	overage: { label: "Extra Usage", windowId: "extra" },
@@ -57,6 +57,15 @@ function isFraction(value: unknown): value is number {
 	return typeof value === "number" && Number.isFinite(value);
 }
 
+function isReset(seen: ObservedWindow, now: number): boolean {
+	return seen.resetsAt !== undefined && seen.resetsAt * 1000 <= now;
+}
+
+function windowSlot(type: string): string {
+	const meta = WINDOWS[type];
+	return meta ? `${meta.windowId}\0${meta.tier ?? ""}` : type;
+}
+
 /**
  * Record one rate_limit_event. Returns true when the state changed.
  *
@@ -69,7 +78,7 @@ function isFraction(value: unknown): value is number {
  */
 export function recordRateLimit(state: UsageState, info: ReportedRateLimit | undefined, now = Date.now()): boolean {
 	if (!info) return false;
-	let changed = false;
+	const recorded = new Set<string>();
 	const breakdown = (info as { unifiedWindows?: unknown }).unifiedWindows;
 	if (breakdown && typeof breakdown === "object") {
 		for (const [type, window] of Object.entries(breakdown as Record<string, unknown>)) {
@@ -80,7 +89,7 @@ export function recordRateLimit(state: UsageState, info: ReportedRateLimit | und
 				...(isFraction(w.resetsAt) ? { resetsAt: w.resetsAt } : {}),
 				seenAt: now,
 			};
-			changed = true;
+			recorded.add(type);
 		}
 	}
 	if (info.rateLimitType && !Object.hasOwn(Object.prototype, info.rateLimitType) &&
@@ -91,9 +100,16 @@ export function recordRateLimit(state: UsageState, info: ReportedRateLimit | und
 			...(info.status ? { status: info.status } : {}),
 			seenAt: now,
 		};
-		changed = true;
+		recorded.add(info.rateLimitType);
 	}
-	return changed;
+	if (!recorded.size) return false;
+	// Drop previously recorded windows that have already reset and were omitted from this report.
+	for (const [type, seen] of Object.entries(state.windows)) {
+		if (!recorded.has(type) && seen.seenAt <= now && isReset(seen, now)) {
+			delete state.windows[type];
+		}
+	}
+	return true;
 }
 
 /** Apply an observation together with the account metadata from its own query.
@@ -134,14 +150,25 @@ export function buildUsageReport(provider: string, state: UsageState, now = Date
 		return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
 	});
 	if (!types.length) return null;
+	let latestObserved = state.seenAt ?? 0;
+	const activeSlots = new Set<string>();
+	for (const type of types) {
+		const seen = state.windows[type];
+		latestObserved = Math.max(latestObserved, seen.seenAt);
+		if (!isReset(seen, now)) activeSlots.add(windowSlot(type));
+	}
 	const limits = [];
 	let latest = 0;
 	for (const type of types) {
 		const seen = state.windows[type];
-		latest = Math.max(latest, seen.seenAt);
 		const meta = WINDOWS[type] ?? { label: type, windowId: type };
-		// A window that has reset since Claude Code last reported it starts again from zero.
-		const reset = seen.resetsAt !== undefined && seen.resetsAt * 1000 <= now;
+		// A window that has reset since Claude Code last reported it starts again from zero,
+		// unless a newer report omitted it after it reset or another window for the same slot is active.
+		const reset = isReset(seen, now);
+		if (reset && ((seen.seenAt < latestObserved && isReset(seen, latestObserved)) || activeSlots.has(windowSlot(type)))) {
+			continue;
+		}
+		latest = Math.max(latest, seen.seenAt);
 		const used = reset ? 0 : Math.min(Math.max(seen.utilization, 0), 1);
 		limits.push({
 			id: `${provider}:${type}`,
@@ -169,6 +196,7 @@ export function buildUsageReport(provider: string, state: UsageState, now = Date
 			status: statusFor(used),
 		});
 	}
+	if (!limits.length) return null;
 	const plan = state.account?.subscriptionType;
 	const email = state.account?.email;
 	return {
