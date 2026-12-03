@@ -85,3 +85,53 @@ test("messageFingerprint still detects real outbound changes across every block 
 		assert.notEqual(messageFingerprint(variant), base);
 	}
 });
+
+test("messageFingerprint ignores object key order in tool arguments while keeping array order and rewrite detection", () => {
+	const args = {
+		path: "a", i: "Editing a", edits: [{ oldText: "old", newText: "new" }, { oldText: "new", newText: "final" }],
+	};
+	const call = (extra) => ({
+		role: "assistant", content: [{ type: "toolCall", id: "t1", name: "edit", arguments: args, ...extra }],
+	});
+	const original = messageFingerprint(call());
+	assert.equal(original, messageFingerprint(call({
+		arguments: { edits: [{ newText: "new", oldText: "old" }, { newText: "final", oldText: "new" }], i: "Editing a", path: "a" },
+	})));
+	for (const change of [
+		{ id: "t2" },
+		{ name: "other" },
+		{ arguments: { ...args, path: "b" } },
+		{ arguments: { ...args, i: "Editing another file" } },
+		{ arguments: { ...args, edits: [...args.edits].reverse() } },
+		{ arguments: { ...args, edits: [{ ...args.edits[0], newText: "different" }, args.edits[1]] } },
+	]) assert.notEqual(original, messageFingerprint(call(change)));
+});
+
+test("messageFingerprint detects replayable signed thinking and tool-result pairing changes", () => {
+	const thinking = { type: "thinking", thinking: "Check the file.", thinkingSignature: "signed" };
+	const assistant = (block, source = {}) => ({
+		role: "assistant", provider: "claude-bridge", model: "claude-opus-5-5", ...source, content: [block, { type: "text", text: "I'll check." }],
+	});
+	const original = messageFingerprint(assistant(thinking));
+	assert.equal(original, messageFingerprint(assistant(thinking, { provider: "claude-bridge", model: "claude-opus-5-5-1m" })));
+	assert.notEqual(original, messageFingerprint(assistant({ ...thinking, thinking: "Check the directory." })));
+	assert.notEqual(original, messageFingerprint(assistant({ ...thinking, thinkingSignature: "different" })));
+	assert.notEqual(original, messageFingerprint(assistant(thinking, { provider: "other" })));
+	assert.notEqual(original, messageFingerprint(assistant(thinking, { model: "claude-sonnet-5-5" })));
+
+	const text = { type: "text", text: "File contents" };
+	const image = { type: "image", mimeType: "image/png", data: "aW1hZ2U=" };
+	const result = { role: "toolResult", toolCallId: "t1", isError: false, content: [text, image] };
+	const baseResult = messageFingerprint(result);
+	assert.equal(baseResult, messageFingerprint({
+		...result, details: { elapsed: 10 }, content: [text, { ...image, detail: "high" }],
+	}));
+	for (const change of [
+		{ toolCallId: "t2" },
+		{ isError: true },
+		{ content: [{ ...text, text: "Different contents" }, image] },
+		{ content: [text, { ...image, mimeType: "image/jpeg" }] },
+		{ content: [text, { ...image, data: "bmV3" }] },
+		{ content: [image, text] },
+	]) assert.notEqual(baseResult, messageFingerprint({ ...result, ...change }));
+});

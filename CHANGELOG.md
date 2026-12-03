@@ -9,6 +9,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 - Keep saved Claude turns running when only the effort level changes between tool calls, and apply the new level on the next user prompt without rebuilding the conversation.
 - Prevent the `/usage` panel from showing a stale duplicate `7 days` bar after `seven_day_overage_included` resets and stops being reported, and label it `7 days (incl. Extra Usage)` when current.
+- Fork the main conversation's Claude session for OMP's Auto-Learn capture turns instead of rebuilding it, so each capture reads the cached conversation rather than writing it again (ported from `@felixtremblay`'s fork).
+- Stop a private Auto-Learn capture if it requests a tool outside its capture permissions (`learn`, `manage_skill`), keeping all tool schemas in the prompt for cache reuse while preventing repeated retries (ported from `@felixtremblay`'s fork).
+- Keep tool results in the running Claude query when OMP reorders the keys of a tool call's arguments (ported from `@felixtremblay`'s fork).
 
 ## [0.11.7] - 2026-12-02
 

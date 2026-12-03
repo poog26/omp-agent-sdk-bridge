@@ -39,6 +39,20 @@ export function sessionFileBytes(sessionId: string, cwd: string): number | undef
 	}
 }
 
+/** Whether Claude Code's session file already holds the transcript entry `uuid`. */
+export function sessionFileHasEntry(sessionId: string, cwd: string, uuid: string): boolean {
+	let text: string;
+	try {
+		text = readFileSync(sessionPath(sessionId, cwd), "utf8");
+	} catch {
+		return false;
+	}
+	return text.split("\n").some((line) => {
+		if (!line.includes(uuid)) return false;
+		try { return JSON.parse(line).uuid === uuid; } catch { return false; }
+	});
+}
+
 /** A tool round of a running query, in OMP's messages and in Claude Code's records. */
 export interface ToolRound {
 	/** OMP messages through the assistant message whose tool calls the round answered. */

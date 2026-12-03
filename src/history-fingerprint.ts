@@ -23,6 +23,16 @@ function outboundBlock(block: ContentBlock): unknown {
 	}
 }
 
+// Tool inputs are JSON objects: key order does not change the call, but array order does.
+function canonicalObjectKeys(_key: string, value: unknown): unknown {
+	if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+	const keys = Object.keys(value);
+	if (keys.every((key, i) => i === 0 || keys[i - 1] <= key)) return value;
+	const ordered: Record<string, unknown> = Object.create(null);
+	for (const key of keys.sort()) ordered[key] = (value as Record<string, unknown>)[key];
+	return ordered;
+}
+
 /** Hash outbound content, tool pairing, and metadata that affects replay. */
 export function messageFingerprint(message: Message): string {
 	const hash = createHash("sha256");
@@ -30,7 +40,7 @@ export function messageFingerprint(message: Message): string {
 	// intent/index, thinking duration stamped separately by stream wrappers).
 	// Hash only the fields that affect the next Claude request.
 	const content = Array.isArray(message.content) ? message.content.map(outboundBlock) : message.content;
-	hash.update(JSON.stringify([message.role, content]));
+	hash.update(JSON.stringify([message.role, content], canonicalObjectKeys));
 	if (message.role === "toolResult") hash.update(JSON.stringify([message.toolCallId, message.isError]));
 	const rewriteAt = thinkingRewriteAt(message);
 	if (rewriteAt !== undefined) hash.update(JSON.stringify(["thinking-rewrite", rewriteAt]));
