@@ -1,10 +1,10 @@
 # omp-agent-sdk-bridge
 
-> **This is an updated version** of [DevVig/omp-claude-bridge](https://github.com/DevVig/omp-claude-bridge), which is itself an Oh My Pi port of Eli Dickinson's [pi-claude-bridge](https://github.com/elidickinson/pi-claude-bridge). It has been rebuilt for Oh My Pi 19.3.0 and the current Claude Agent SDK, with security, billing and compliance fixes; see the [CHANGELOG](CHANGELOG.md).
+> **Actively maintained fork** of [DevVig/omp-claude-bridge](https://github.com/DevVig/omp-claude-bridge) (itself an Oh My Pi port of Eli Dickinson's [pi-claude-bridge](https://github.com/elidickinson/pi-claude-bridge)). Made for OMP 19.3.0+ and the current Claude Agent SDK, with prompt-caching, security, billing, and compliance fixes — see the [CHANGELOG](CHANGELOG.md).
 >
-> **If you've come across this repository:** don't install it blind. Ask your own Claude Opus 5.5 (for example in Claude Code) to integrate it for you. It can check that your OMP and Claude Code versions are compatible, set up the config for your plan, and verify that everything works on your machine, so you don't run into problems. You can paste this:
+> **Recommended setup:** before installing a third-party extension, have your coding agent (e.g. Claude Code or OMP) review this repo and wire it up for your machine — checking your OMP and Claude Code versions, configuring `claude-bridge.json` for your plan and billing route, and running a quick test turn:
 >
-> *"Review https://github.com/poog26/omp-agent-sdk-bridge, then install and integrate it into my Oh My Pi setup. Check that my OMP and Claude Code versions are compatible, set up claude-bridge.json for my Claude plan, and verify it with a short test turn."*
+> *"Review https://github.com/poog26/omp-agent-sdk-bridge, check that my Oh My Pi and Claude Code versions are compatible, install and configure `~/.omp/agent/claude-bridge.json` for my Claude plan and billing setup, and verify it with a short test turn."*
 
 An [Oh My Pi](https://omp.sh) extension that uses the official [Claude Agent SDK](https://github.com/anthropics/claude-agent-sdk-typescript) to run Claude as an OMP model provider. OMP keeps its TUI, tools, approvals, sessions and memory. Claude Code's unmodified binary handles each model turn under your own Claude login.
 
@@ -133,18 +133,19 @@ Kept **out** of bridge turns by default, because OMP owns these:
 - **5-minute cache by default.** On a subscription Claude Code would otherwise write 1-hour cache entries, which cost 2× input against 1.25× for 5-minute ones (reads cost the same). Replayed over 21 real bridge sessions, 5 minutes came out about 10% cheaper, the extra misses from longer pauses included. Set `provider.promptCacheTtl` to `"1h"` for long idle gaps, or `"default"` to leave Claude Code's own choice. It uses Claude Code's documented `CLAUDE_CODE_PROMPT_CACHE_TTL` / `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`.
 - **Idle refreshes for saved conversations.** OMP can refresh the cache with an unsaved fork of the Claude session. The bridge keeps the model, prompt settings, thinking and tools unchanged, and closes the query at the first generated block or delta (including thinking). This is an early cutoff, not a hard one-token cap; other capped requests are still rejected. The ledger reports only the usage received before the cutoff.
 - **Claude-plan break-even rule.** With a verified Claude login the bridge also refreshes an idle conversation when the expected saving exceeds the refresh cost but falls below OMP's dollar threshold. OMP's streaming spend limits still apply. Set `provider.cacheWarming: "omp"` to keep OMP's decision rule on every billing route. If a refresh reports Extra Usage before the cutoff, the bridge stops warming that conversation unless you opted in. The refresh cannot observe events after it closes; the next real turn still checks for Extra Usage.
+- **Auto-Learn capture forks.** When OMP runs a private Auto-Learn capture turn against a completed main conversation, the bridge forks the main mirror (`forkSession` + `resumeSessionAt`) instead of rebuilding from OMP history, so the capture reads the cached prefix rather than rewriting it. All tool schemas remain in the prompt for prefix reuse, while execution is limited to `learn` and `manage_skill`, and the temporary fork is deleted when the capture finishes.
 - **Rebuilds can keep the cache.** When a clean checkpoint is available after an abort or failure, the bridge preserves Claude Code's records through that point and converts only the later messages. If the mirror is missing or the conversation was rewritten, it can rebuild from OMP's history instead.
 
 ### Watching for wasted usage
 
 The bridge writes token counts to `~/.omp/agent/claude-bridge/usage-ledger.jsonl`. Conversation entries come from streamed requests. AskClaude, one-shots, and conversation turns supplied only as a result are recorded as SDK main-loop totals, not individual request counts.
 
-- **Cache misses.** Each conversation request is compared with the one before it in the same OMP session. If it lands inside the cache lifetime but writes again what the previous request had cached, it's logged as a miss with the likeliest cause: OMP's tool list changed, the system prompt changed (persona, skills, rules, project context), thinking settings changed, it was sent seconds after a large cache write that wasn't readable yet, the bridge rebuilt the session, or unexplained. Misses after `/compact` or `/tree`, and `/btw` follow-ups after the main conversation changed, are logged as expected. A miss of 20K tokens or more also raises a warning.
+- **Cache misses.** Each conversation request is compared with the one before it in the same OMP session. If it lands inside the cache lifetime but writes again what the previous request had cached, it's logged as a miss with the likeliest cause: OMP's tool list changed, the system prompt changed (persona, skills, rules, project context), thinking settings changed, it was sent seconds after a large cache write that wasn't readable yet, the bridge rebuilt or rolled back the session, a partial cache hit on the first resume after a single-request start, or unexplained. Misses after `/compact` or `/tree`, and `/btw` follow-ups after the main conversation changed, are logged as expected. A miss of 20K tokens or more also raises a warning.
 - **Stream differences.** The bridge compares each SDK turn's main-loop total with the requests it saw in that turn. A substantial difference is logged as `unattributed`, not as proof that another request ran. The SDK's main-loop total excludes subagent and auxiliary calls; the ledger is not a complete account of Claude's usage.
 - **Footer cache status** is no longer supplied by the bridge. A separate OMP extension can display `cache N%` from normalized conversation usage across every provider; the bridge keeps its miss warnings, ledger and `/claude-usage` report without owning the footer.
 - **`/claude-usage [hours]`** (default 24) shows streamed request counts, SDK turn totals, differences, and the largest cache misses with their causes. `/claude-usage off` closes it.
 
-Compaction summaries, titles and recaps also report their usage to OMP now, so they count in OMP's stats like any other model's calls.
+Compaction summaries, titles and recaps also report their usage to OMP, so they count in OMP's stats like any other model's calls.
 
 ## AskClaude tool
 
@@ -191,7 +192,7 @@ Global: `~/.omp/agent/claude-bridge.json`. Project: `.omp/claude-bridge.json`, w
 
 **`askClaude`**: `enabled` (true), `name`, `label`, `description`, `defaultMode` (`"read"`), `defaultModel` (`"opus"`), `defaultIsolated` (false), `allowFullMode` (true), `forward` (personality off by default; skills are never forwarded).
 
-Use JSON booleans, not quoted strings. A malformed Extra Usage or hooks opt-in is treated as off. An explicitly malformed `allowFullMode` disables full mode rather than enabling it.
+Use JSON booleans, not quoted strings. Malformed boolean settings fail closed: invalid opt-ins (such as `allowExtraUsage`, `claudeHooks`, `askClaude.enabled`, or `askClaude.allowFullMode`) are treated as `false`, while invalid guards (`strictMcpConfig`, `askClaude.defaultIsolated`) stay `true`.
 
 `excludeModels` and `forceTwoHundredK` must be arrays of strings. If a catalog field or configuration section has the wrong type, the bridge reports the field and uses its default without dropping the provider.
 
@@ -203,7 +204,7 @@ Use JSON booleans, not quoted strings. A malformed Extra Usage or hooks opt-in i
 - **Side requests**: one-off side mirrors are removed when the request finishes. `/btw` keeps its own mirror for follow-ups until the OMP session ends or switches. These requests can see the tool catalog but cannot execute tools.
 - **Messages mid-turn**: a message you send while Claude runs a tool (say, waiting on a background job) is written into the running Claude Code session ahead of that tool's result, so Claude reads and answers it at once while the job continues. The same as a native OMP model.
 - **One-shot calls**: tool-less calls (compaction summaries, titles, recaps, handoffs) run as isolated, unpersisted single-turn queries with OMP's own prompt for that call. They never touch a mirror.
-- **Hard output caps**: Claude Agent SDK cannot enforce them. With a bridge model selected, OMP 19.3's `/annotate` can fall back to including the full source rather than a short summary. Switch to a model that supports output caps before using `/annotate`, or select a cap-capable model for OMP's `commit` role for uncached commit generation.
+- **Hard output caps**: Claude Agent SDK cannot enforce them. With a bridge model selected, OMP's `/annotate` can fall back to including the full source rather than a short summary. Switch to a model that supports output caps before using `/annotate`, or select a cap-capable model for OMP's `commit` role for uncached commit generation.
 - **Large cache writes**: a cache write of 64K tokens or more (a rebuilt or freshly started long session) takes a few seconds to become readable. If a tool result comes back sooner, the bridge holds it until 5 seconds after that response started, so Claude Code's next request reads the cache instead of writing the whole history again. Tools that take longer are never held; the hold shows as `heldMs` in the ledger.
 - **Failures**: SDK errors and streams that end without a terminal result fail the turn. If Claude fails while OMP is running a tool, the next callback gets that error even if you added a steer. A retry reuses the tool results that already ran. AskClaude cancellation reports an error, not partial work as success.
 
@@ -228,6 +229,7 @@ npm run test:live        # real calls through your Claude login: one-shot path +
 - **[pi-claude-bridge](https://github.com/elidickinson/pi-claude-bridge)** by Eli Dickinson: the streaming provider, MCP tool bridge, session sync and AskClaude this builds on, plus the measured context-window and Extra Usage research.
 - **Oh My Pi port** and on-demand 1M/200K variants by Jonathan Borgwing ([DevVig/omp-claude-bridge](https://github.com/DevVig/omp-claude-bridge)).
 - Initial inspiration from [claude-agent-sdk-pi](https://github.com/prateekmedia/claude-agent-sdk-pi) by Prateek Sunal.
+- Community fixes and improvements from [TobiasDV](https://github.com/TobiasDV) and [felixtremblay](https://github.com/felixtremblay).
 
 "Claude" and "Claude Code" are trademarks of Anthropic. This is an independent project, not built, endorsed or supported by Anthropic.
 
