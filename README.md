@@ -94,6 +94,7 @@ Newer models have 1M included on every plan, so they get **one entry**, at 1M an
 **Usable window.** Claude Code refuses requests locally at `window − 23K` (977K on 1M, 177K on 200K). The bridge registers that usable size, so OMP's auto-compaction fires before Claude Code would refuse. Where a model has both windows, the picker label still names the served one.
 
 Thinking levels map to Claude Code's effort, clamped to what each model supports (e.g. `xhigh` on Sonnet 4.6 sends `high`). `off` really turns thinking off.
+In a saved session, changing just the effort level while Claude is working does not restart a tool round. When only tool results come back, the current turn keeps its original level and the next user message uses the new one. Claude may still refresh its cache when it starts using the new level.
 
 ## What reaches Claude
 
