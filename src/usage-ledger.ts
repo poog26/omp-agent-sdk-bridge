@@ -5,8 +5,8 @@
 import { CACHE_SETTLE_MS, LARGE_CACHE_WRITE_TOKENS } from "./cache-settle.js";
 
 export type CallKind = "turn" | "turn-summary" | "one-shot" | "warm" | "askclaude" | "unattributed";
-/** How the bridge prepared Claude Code's session for a turn; "in-query" is a request after a tool result. */
-export type SyncPath = "reuse" | "extend" | "rebuild" | "clean-start" | "in-query" | "continuation";
+/** How the bridge prepared Claude Code's session for a turn; "in-query" is a request after a tool result, "fork" a one-off copy of another session's conversation. */
+export type SyncPath = "reuse" | "extend" | "rebuild" | "fork" | "clean-start" | "in-query" | "continuation";
 
 export interface CallTokens {
 	input: number;

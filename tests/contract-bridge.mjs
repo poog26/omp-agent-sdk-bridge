@@ -583,8 +583,110 @@ console.log("ok   one-off side requests and /btw reject tool attempts without pa
 		const inbound = typeof message.content === "string" ? message.content : message.content[0].text;
 		assert.deepEqual(await promptFor(message, "ordinary-or-unknown"), [{ type: "text", text: inbound }]);
 	}
+
+	const captureContext = {
+		...context,
+		messages: [capture],
+		tools: [...context.tools, ...["learn", "manage_skill"].map((name) => ({ ...context.tools[0], name }))],
+	};
+	const use = (name, id) => ({ type: "tool_use", id, name: `mcp__custom-tools__${name}`, input: {} });
+	const request = (...blocks) => ({ type: "assistant", message: { content: blocks } });
+	const captureOptions = (sessionId) => ({ sessionId, cwd: agentDir });
+	const expectDenied = async (batch, ctx, options) => {
+		messages = [...batch, success("This retry must not be consumed.")];
+		const before = queries.length;
+		const stream = registered.streamSimple(model, ctx, options);
+		for await (const event of stream) assert.ok(!event.type.startsWith("toolcall_"), "forbidden calls must not be published");
+		const failure = await stream.result();
+		assert.equal(failure.stopReason, "error");
+		assert.match(failure.errorMessage, /Auto-Learn capture stopped/);
+		assert.deepEqual(failure.content, []);
+		assert.equal(queries.length, before + 1);
+		const query = queries.at(-1);
+		assert.equal(query.closed, true);
+		assert.equal(query.delivered.length, batch.length, "stop before another SDK message");
+		return query;
+	};
+	const streamed = await expectDenied([
+		{ type: "stream_event", event: { type: "message_start" } },
+		{ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { ...use("bash", "toolu_capture_bash"), name: "Bash" } } },
+	], captureContext, captureOptions("capture-streamed-denial"));
+	const server = streamed.options.mcpServers["custom-tools"];
+	await withToolClient(server, async (client) => {
+		assert.ok((await client.listTools()).tools.some(({ name }) => name === "read"), "keep schemas for prefix reuse");
+		const refused = await client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) });
+		assert.equal(refused.isError, true);
+		assert.match(refused.content[0].text, /Auto-Learn capture stopped/);
+	});
+	await expectDenied(
+		[request(use("learn", "toolu_capture_mixed_learn"), use("read", "toolu_capture_mixed_read"))],
+		captureContext, captureOptions("capture-mixed-denial"),
+	);
+
+	const rounds = [["learn", "toolu_capture_learn"], ["manage_skill", "toolu_capture_manage"]];
+	const saved = rounds.map(() => Promise.withResolvers());
+	messages = async function* (closed) {
+		for (const [i, [name, id]] of rounds.entries()) {
+			yield request(use(name, id));
+			await Promise.race([saved[i].promise, closed]);
+		}
+		yield success("Done.");
+	};
+	const multiOptions = captureOptions("capture-multi-round");
+	const multiBefore = queries.length;
+	const history = [...captureContext.messages];
+	let response = await registered.streamSimple(model, captureContext, multiOptions).result();
+	const multiQuery = queries.at(-1);
+	await withToolClient(multiQuery.options.mcpServers["custom-tools"], async (client) => {
+		for (const [i, [name, id]] of rounds.entries()) {
+			assert.equal(response.stopReason, "toolUse");
+			assert.equal(response.content[0].name, name);
+			const text = `Persisted by OMP: ${name}`;
+			history.push(response, toolResult(id, text));
+			const result = client.callTool({ name, arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) });
+			const followup = registered.streamSimple(model, { ...captureContext, messages: history.slice() }, multiOptions).result();
+			const delivered = await result;
+			assert.ok(!delivered.isError);
+			assert.equal(delivered.content[0].text, text);
+			saved[i].resolve();
+			response = await followup;
+		}
+	});
+	assert.equal(response.stopReason, "stop");
+	assert.equal(response.content[0]?.text, "Done.");
+	assert.equal(queries.length, multiBefore + 1);
+
+	const cold = await expectDenied([toolRequest("toolu_capture_cold_read")],
+		{ ...captureContext, messages: history }, captureOptions("capture-cold-denial"));
+	assert.ok(cold.options.resume, "a cold tool-result tail rebuilds with the capture policy");
+	assert.equal(cold.input[0].text, "[continue]");
+
+	const rewriteOptions = captureOptions("capture-rewrite-denial");
+	const rewriteId = "toolu_capture_rewrite_learn";
+	messages = async function* (closed) {
+		yield request(use("learn", rewriteId));
+		await closed;
+	};
+	const parkedCall = await registered.streamSimple(model, captureContext, rewriteOptions).result();
+	assert.equal(parkedCall.stopReason, "toolUse");
+	const parkedQuery = queries.at(-1);
+	const rewritten = {
+		...captureContext,
+		messages: [{ role: "user", content: "Compacted prefix", historyRewriteAt: 2, timestamp: 2 }, parkedCall, toolResult(rewriteId, "Saved before rebuild")],
+	};
+	const replacement = await expectDenied([toolRequest("toolu_capture_replacement_read")], rewritten, rewriteOptions);
+	assert.equal(parkedQuery.closed, true);
+	assert.ok(replacement.options.resume);
+	assert.notEqual(replacement.options.resume, parkedQuery.options.sessionId);
+	assert.equal(__test.getSharedSession(rewriteOptions.sessionId), null, "drop the rebuilt private mirror");
+
+	const pasted = { role: "user", content: original, timestamp: 5 };
+	const ordinary = await run([toolRequest("toolu_regular_read"), success("No retries")],
+		{ ...captureContext, messages: [...history, response, pasted] }, multiOptions);
+	assert.equal(ordinary.stopReason, "toolUse", "neither quoted capture text nor earlier capture history restricts new user turns");
+	assert.equal(ordinary.content[0]?.name, "read");
 }
-console.log("ok   only OMP's private capture gets a completion instead of an instruction to stay silent");
+console.log("ok   private Auto-Learn captures allow persistence rounds and stop on other tools, even after a rebuild");
 
 const notices = [];
 await parent.extensions[0].handlers.get("session_start")[0]({ type: "session_start" }, {
@@ -1519,6 +1621,48 @@ console.log("ok   tool results wait for a large cache write to be readable; an e
 	assert.equal(existsSync(sessionPath(oneOffMirror, cwd)), false, "a one-off side request drops its mirror");
 }
 console.log("ok   /btw follow-ups resume their mirror until the main conversation changes; one-off side requests drop theirs");
+
+// OMP's Auto-Learn capture runs on a copy of the main conversation under a new
+// session ID, with the main session as its promptCacheKey. It forks the main
+// mirror instead of rebuilding one, and the fork is dropped when it finishes.
+{
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const cwd = process.env.PI_CODING_AGENT_DIR;
+	const mainKey = "omp-capture-main";
+	const user = (text, timestamp) => ({ role: "user", content: [{ type: "text", text }], timestamp });
+	const reply = (text, timestamp) => ({ role: "assistant", content: [{ type: "text", text }], stopReason: "stop", timestamp });
+	const capturePrompt = (timestamp) => ({ role: "developer", attribution: "agent", content: [{ type: "text", text: "capture lessons" }], timestamp });
+	const mainHistory = [user("earlier", 1), reply("earlier answer", 2), user("main question", 3)];
+	const finalUuid = "00000000-0000-4000-8000-00000000f1a1";
+	const answer = await run([{ ...assistant("main answer"), uuid: finalUuid }, success("main answer")], { ...context, messages: mainHistory }, { sessionId: mainKey, cwd });
+	const main = __test.getSharedSession(mainKey);
+	assert.ok(main?.completed && main.finalAssistant && main.finalUuid === finalUuid, "the main turn leaves a completed mirror");
+	const mainFile = sessionPath(main.sessionId, cwd);
+	const captured = [...mainHistory, { ...answer, timestamp: 9 }];
+
+	const capture = (key, history, opts = {}, batch = []) => run([...batch, assistant("Done."), success("Done.")],
+		{ ...context, messages: [...history, capturePrompt(10)] }, { sessionId: key, promptCacheKey: mainKey, cwd, ...opts });
+	await capture("capture-0", captured);
+	assert.notEqual(queries.at(-1).options.forkSession, true, "no fork before Claude Code has written the final answer");
+
+	appendFileSync(mainFile, JSON.stringify({ type: "assistant", uuid: finalUuid, sessionId: main.sessionId }) + "\n");
+	await capture("capture-1", captured, {}, [{ type: "system", subtype: "init", session_id: main.sessionId }]);
+	const forked = queries.at(-1).options;
+	assert.equal(forked.resume, main.sessionId, "the capture resumes the main mirror");
+	assert.equal(forked.forkSession, true, "as a fork, so the main mirror is never written");
+	assert.equal(forked.resumeSessionAt, finalUuid, "up to the final answer, so later appends stay out");
+	assert.ok(forked.sessionId && forked.sessionId !== main.sessionId, "the fork gets its own session ID");
+	assert.equal(__test.getSharedSession("capture-1"), null, "the fork's mirror is dropped when it finishes");
+	assert.equal(__test.getSharedSession(mainKey), main, "the main mirror is untouched");
+	assert.ok(existsSync(mainFile), "the main mirror file is kept, whatever ID Claude Code reports");
+
+	await capture("capture-2", [...mainHistory, reply("a different answer", 9)]);
+	assert.notEqual(queries.at(-1).options.forkSession, true, "a history that differs from the main mirror is rebuilt");
+	assert.notEqual(queries.at(-1).options.resume, main.sessionId);
+	await capture(`${mainKey}:side:x`, captured, { parentSessionId: mainKey });
+	assert.notEqual(queries.at(-1).options.forkSession, true, "side requests never fork");
+}
+console.log("ok   Auto-Learn captures fork the main mirror when their history matches it, and drop the fork afterwards");
 
 {
 	const { sessionPath } = await import("../src/session-extend.ts");

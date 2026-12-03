@@ -33,6 +33,8 @@ export class QueryContext {
 	retire: (() => void) | undefined;
 	/** The session file this query resumed, whose tool rounds a rollback can keep. */
 	mirrorSessionId: string | undefined;
+	/** Claude Code's transcript UUID for the newest top-level assistant message. */
+	lastAssistantUuid?: string;
 	currentPiStream: AssistantMessageEventStream | null = null;
 	history: readonly string[] = [];
 	toolAssistant?: string;
@@ -43,6 +45,7 @@ export class QueryContext {
 	/** The tool round feeding this OMP stream, kept even after message_start. */
 	deliveredToolIds?: readonly string[];
 	rateLimitStop?: SDKRateLimitInfo;
+	autoLearnCapture = false;
 	toolsDisabled = false;
 	/** Tool requests that must end locally and never wait for OMP results. */
 	terminalToolTurn = false;
