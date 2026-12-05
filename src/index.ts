@@ -2987,6 +2987,12 @@ export default async function (pi: ExtensionAPI) {
 	const askPrivacy = new WeakMap<object, ompSettings.Settings>();
 	// Older OMP releases may not export this policy module; only delegation fails closed.
 	const secretPolicy = await import("@oh-my-pi/pi-coding-agent/secrets/settings").catch(() => undefined);
+	// OMP 19.4.2 replaced the boolean with "auto" | "on" | "off" (false migrates to "off").
+	// Anything but an explicit off, including an unknown value, counts as hidden.
+	const secretsOff = (settings: ompSettings.Settings) => {
+		const mode: unknown = secretPolicy?.cfgSecretsEnabled.get(settings);
+		return mode === "off" || mode === false;
+	};
 	pi.on("session_start", (_event, ctx) => {
 		// The runner scopes settings to this binding during lifecycle events.
 		// Resolve here, not from the tool: another session can share its cwd.
@@ -3199,9 +3205,9 @@ export default async function (pi: ExtensionAPI) {
 			},
 			async execute(_id, params, signal, onUpdate, ctx) {
 				const privacy = ctx.sessionManager && askPrivacy.get(ctx.sessionManager);
-				if (!privacy || secretPolicy?.cfgSecretsEnabled.get(privacy) !== false) {
+				if (!privacy || !secretsOff(privacy)) {
 					return {
-						content: [{ type: "text" as const, text: "AskClaude is unavailable when OMP’s Hide Secrets is enabled or its policy cannot be determined. Delegation does not use OMP’s outbound secret filter." }],
+						content: [{ type: "text" as const, text: "AskClaude is unavailable unless OMP’s Hide Secrets (`secrets.enabled`) is off, or when its policy cannot be determined. Delegation does not use OMP’s outbound secret filter." }],
 						details: { error: true },
 						isError: true,
 					};

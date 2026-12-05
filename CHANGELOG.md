@@ -6,7 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- Updated for OMP 19.4.4 and Claude Agent SDK 0.3.337 (Claude Code 2.1.337); development and CI now run against them. The minimum stays OMP 19.3.0. A custom `pathToClaudeCodeExecutable` must now be Claude Code 2.1.326 or newer, since the SDK sends MCP servers in its initialize request.
+
 ### Fixed
+- AskClaude works again on OMP 19.4.2+ when Hide Secrets is off: OMP turned `secrets.enabled` into `auto`/`on`/`off`, and the bridge only accepted the old boolean `false`, so it refused every delegation. `auto` and `on` still block it.
 - Keep saved Claude turns running when only the effort level changes between tool calls, and apply the new level on the next user prompt without rebuilding the conversation.
 - Prevent the `/usage` panel from showing a stale duplicate `7 days` bar after `seven_day_overage_included` resets and stops being reported, and label it `7 days (incl. Extra Usage)` when current.
 - Fork the main conversation's Claude session for OMP's Auto-Learn capture turns instead of rebuilding it, so each capture reads the cached conversation rather than writing it again (ported from `@felixtremblay`'s fork).

@@ -2010,6 +2010,14 @@ console.log("ok   in-memory OMP main, side, and shared delegation do not create 
 	const ctx = { ...askContext, sessionManager: manager };
 	const enabled = Settings.isolated({ "secrets.enabled": true });
 	await startBinding(binding, ctx, enabled);
+	// OMP 19.4.2+ declares "auto" | "on" | "off"; older releases only take a boolean.
+	const { SECRETS_MODES } = await import("@oh-my-pi/pi-coding-agent/secrets/settings");
+	for (const mode of (SECRETS_MODES ?? []).filter((m) => m !== "off")) {
+		const other = await bind();
+		await startBinding(other, ctx, Settings.isolated({ "secrets.enabled": mode }));
+		const blocked = await other.extensions[0].tools.get("AskClaude").definition.execute("mode", { prompt: "x", isolated: true }, undefined, undefined, ctx);
+		assert.match(blocked.content[0].text, /Hide Secrets/, `Hide Secrets "${mode}" blocks delegation`);
+	}
 	const secret = "fixture-argument-secret";
 	const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
 	const params = deobfuscateToolArguments(obfuscator, { prompt: obfuscator.obfuscate(secret) });
