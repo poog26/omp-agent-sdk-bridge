@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.8] - 2026-12-05
+
 ### Changed
 - Updated for OMP 19.4.4 and Claude Agent SDK 0.3.337 (Claude Code 2.1.337); development and CI now run against them. The minimum stays OMP 19.3.0. A custom `pathToClaudeCodeExecutable` must now be Claude Code 2.1.326 or newer, since the SDK sends MCP servers in its initialize request.
 
