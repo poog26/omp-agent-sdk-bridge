@@ -1,6 +1,6 @@
 # omp-agent-sdk-bridge
 
-> **Actively maintained fork** of [DevVig/omp-claude-bridge](https://github.com/DevVig/omp-claude-bridge). Made for OMP 19.4.4 (works with 19.3.0+) and the current Claude Agent SDK, with prompt-caching, security, billing, and compliance fixes — see the [CHANGELOG](CHANGELOG.md).
+> **Actively maintained fork** of [DevVig/omp-claude-bridge](https://github.com/DevVig/omp-claude-bridge). Made for OMP 19.4.9 (works with 19.3.0+) and the current Claude Agent SDK, with prompt-caching, security, billing, and compliance fixes — see the [CHANGELOG](CHANGELOG.md).
 >
 > **Recommended setup:** before installing a third-party extension, have your coding agent (e.g. Claude Code or OMP) review this repo and wire it up for your machine — checking your OMP and Claude Code versions, configuring `claude-bridge.json` for your plan and billing route, and running a quick test turn:
 >
@@ -13,7 +13,7 @@ An [Oh My Pi](https://omp.sh) extension that uses the official [Claude Agent SDK
 - **Billing guardrails**: explicit billing modes check the SDK's reported route before sending your prompt, and the bridge stops on an Extra Usage event unless you opt in.
 - **AskClaude tool**: when another provider is active, delegate a review or question to Claude (read-only by default).
 
-Requires OMP 19.3.0 or newer and a working Claude Code login. The offline contract suite runs against OMP 19.4.4; the previously advertised 18.15 release lacks required extension APIs.
+Requires OMP 19.3.0 or newer and a working Claude Code login. The offline contract suite runs against OMP 19.4.9; the previously advertised 18.15 release lacks required extension APIs.
 
 ## Terms of Service: what this does and doesn't do
 

@@ -6,6 +6,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- Updated for OMP 19.4.9; development and CI now run against it. No bridge changes were needed: the bridge already drops foreign reasoning rather than replaying it as text, which OMP 19.4.9 fixed for its own Anthropic provider.
+
 ## [0.11.8] - 2026-12-05
 
 ### Changed
