@@ -14,6 +14,16 @@ export interface PendingToolCall {
 	resolve: (result: McpResult) => void;
 }
 
+/**
+ * OMP 19.4.9+ request-trace observers (`StreamOptions.onSseEvent` / `onProviderRetry`),
+ * typed here so older OMP typings still compile. They drive OMP's "waiting for a
+ * response" line, which shows after 20s unless frames keep arriving.
+ */
+export interface RequestTraceHooks {
+	onSseEvent?: (event: { event: string | null; data: string; raw: string[] }) => void;
+	onProviderRetry?: (retry: { at: number; attempt: number; maxAttempts?: number; status?: number; reason?: string; delayMs: number }) => void;
+}
+
 export class QueryContext {
 	// Query-scoped (fully isolated per query)
 	activeQuery: unknown | null = null;
@@ -21,6 +31,11 @@ export class QueryContext {
 	modelPlan?: { cliModel: string; thinking: ThinkingPlan; cwd?: string; systemKey?: string; toolsKey?: string };
 	/** Rebind the active AbortSignal for the current turn of this query (persistent or in-memory). */
 	setSignal?: (signal: AbortSignal | undefined) => void;
+	/**
+	 * The current OMP request's trace observers. Claude Code owns the HTTP stream,
+	 * so the bridge reports its stream events and API retries in their place.
+	 */
+	trace?: RequestTraceHooks;
 	/** A session-owned SDK query that keeps its history only in memory. */
 	memory?: {
 		requestKey: string;

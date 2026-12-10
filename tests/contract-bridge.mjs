@@ -164,6 +164,35 @@ console.log("ok   completed assistant + result fallback emits the answer once");
 }
 console.log("ok   SDK block interleaving, replacement replies, and truncation preserve the stream contract");
 {
+	// OMP 19.4.9+ shows "waiting for a response" 20s into a request unless frames reach
+	// its trace; Claude Code owns the HTTP stream, so the bridge reports them.
+	const event = (ev) => ({ type: "stream_event", event: ev });
+	const frames = [];
+	const retries = [];
+	const retry = { type: "system", subtype: "api_retry", attempt: 1, max_retries: 10, retry_delay_ms: 1500, error_status: 529, error: "overloaded" };
+	messages = [retry, event({ type: "message_start", message: { id: "msg_trace" } }),
+		event({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } }),
+		event({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "hmm" } }),
+		event({ type: "content_block_stop", index: 0 }), event({ type: "message_delta", delta: { stop_reason: "end_turn" } }),
+		event({ type: "message_stop" }), success("traced")];
+	const result = await registered.streamSimple(model, context, {
+		sessionId: "request-trace",
+		onSseEvent: (frame) => frames.push(frame.event),
+		onProviderRetry: (info) => retries.push(info),
+	}).result();
+	await new Promise(setImmediate);
+	assert.equal(result.stopReason, "stop");
+	assert.deepEqual(frames, ["message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"]);
+	assert.equal(retries.length, 1);
+	assert.deepEqual({ ...retries[0], at: 0 }, { at: 0, attempt: 1, maxAttempts: 11, status: 529, reason: "overloaded", delayMs: 1500 });
+	// A throwing observer is diagnostic only and must not fail the turn.
+	messages = [event({ type: "message_start", message: { id: "msg_throw" } }), success("still fine")];
+	const robust = await registered.streamSimple(model, context, { sessionId: "request-trace-throw", onSseEvent: () => { throw new Error("observer"); } }).result();
+	await new Promise(setImmediate);
+	assert.equal(robust.content.at(-1)?.text, "still fine");
+}
+console.log("ok   Claude stream events and API retries reach OMP's request trace");
+{
 	const { sessionPath } = await import("../src/session-extend.ts");
 	const question = context.messages[0];
 	const text = { type: "text", text: "visible reply" };
