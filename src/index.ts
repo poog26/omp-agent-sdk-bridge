@@ -9,7 +9,7 @@ import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-c
 import * as ompSettings from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgImagesBlockImages } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { convertToLlm, replaceLlmImagesWithText } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { createSdkMcpServer, query, type AccountInfo, type McpSdkServerConfigWithInstance, type Query, type SDKMessage, type SDKRateLimitInfo, type SDKUserMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
+import { createSdkMcpServer, query, type AccountInfo, type McpSdkServerConfigWithInstance, type Query, type SDKAPIRetryMessage, type SDKMessage, type SDKRateLimitInfo, type SDKUserMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
 import type { Base64ImageSource, ContentBlockParam, MessageParam } from "@anthropic-ai/sdk/resources";
 import * as piTui from "@oh-my-pi/pi-tui";
 import { getAgentDir, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
@@ -28,7 +28,7 @@ import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.
 import { isSideConversation } from "./side-conversation.js";
 import { messageFingerprint, historyMatches } from "./history-fingerprint.js";
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
-import { QueryContext } from "./query-state.js";
+import { QueryContext, type RequestTraceHooks } from "./query-state.js";
 import { makePromptStream, userMessage } from "./prompt-stream.js";
 import { loadConfig, type Config, type ForwardSettings } from "./config.js";
 import { composeAppend, extractOmpPromptParts, isAgentPrompt } from "./omp-prompt.js";
@@ -1505,6 +1505,34 @@ function clearOpenBlockIndices(c: QueryContext): void {
 	}
 }
 
+/** The request-trace observers OMP passed for this turn (OMP 19.4.9+; absent before). */
+function traceHooks(options: SimpleStreamOptions | undefined): RequestTraceHooks | undefined {
+	// Older OMP typings lack these fields; read them structurally.
+	const hooks: RequestTraceHooks = (options ?? {}) as unknown as RequestTraceHooks;
+	const { onSseEvent, onProviderRetry } = hooks;
+	return onSseEvent || onProviderRetry ? { onSseEvent, onProviderRetry } : undefined;
+}
+
+/** Report one Claude stream event as a provider frame, so OMP sees the request is live. */
+function reportFrame(c: QueryContext, event: { type: string }): void {
+	if (!c.trace?.onSseEvent || !c.currentPiStream) return;
+	try {
+		c.trace.onSseEvent({ event: event.type, data: JSON.stringify(event), raw: [] });
+	} catch {} // Diagnostic only: an observer failure must not touch the stream.
+}
+
+/** Report Claude Code's own API retry (`system/api_retry`) as a provider retry. */
+function reportRetry(c: QueryContext, message: SDKAPIRetryMessage): void {
+	if (!c.trace?.onProviderRetry || !c.currentPiStream) return;
+	try {
+		c.trace.onProviderRetry({
+			at: Date.now(), attempt: message.attempt, maxAttempts: message.max_retries + 1,
+			...(message.error_status != null ? { status: message.error_status } : {}),
+			reason: String(message.error).slice(0, 200), delayMs: message.retry_delay_ms,
+		});
+	} catch {}
+}
+
 /** Maps Anthropic stream events to OMP stream events (text, thinking, toolcall).
  *  On message_stop with tool_use: ends currentPiStream so pi can execute the tool. */
 function processStreamEvent(
@@ -1766,6 +1794,7 @@ async function consumeQuery(
 		// Every request's usage, whether or not an OMP stream is open to show it.
 		if (message.type === "stream_event") {
 			if (message.parent_tool_use_id) continue;
+			reportFrame(queryCtx, message.event);
 			meter.event(message.event);
 			if (message.event.type === "message_start") completed = false;
 		}
@@ -1773,6 +1802,7 @@ async function consumeQuery(
 		// Handled whether or not an OMP stream is open: after a tool call the stream is
 		// closed, and a failure or rate limit arriving then must still be recorded.
 		if (message.type === "system") {
+			if (message.subtype === "api_retry") reportRetry(queryCtx, message);
 			if ((message as any).subtype === "init" && (message as any).session_id) {
 				capturedSessionId = (message as any).session_id;
 			}
@@ -2155,6 +2185,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		resultCtx.resetTurnState(model);
 		resultCtx.deliveredToolIds = resultCtx.turnToolCallIds;
 		resultCtx.setSignal?.(options?.signal);
+		resultCtx.trace = traceHooks(options);
 		debug(`provider: tool results, ${allResults.length} results, ${resultCtx.pendingToolCalls.size} waiting handlers, ctx.msgs=${context.messages.length}`);
 		// A message the user sent while the tool ran (OMP appends it after or between tool
 		// results). It is written into Claude Code's open input *before* the tool
@@ -2237,6 +2268,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 				active.turnToolCallIds = [];
 				active.nextHandlerIdx = 0;
 				active.setSignal?.(options?.signal);
+				active.trace = traceHooks(options);
 				void active.promptStream!.push(userMessage(content)).catch(() => {});
 				return stream;
 			}
@@ -2451,6 +2483,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		owner.stopQueries.delete(onAbort);
 		activeQueryContexts.delete(queryCtx);
 		setSignal(undefined);
+		queryCtx.trace = undefined;
 		turnMeter.close();
 		try { (queryCtx.activeQuery as Query | null)?.close(); } catch {}
 		for (const pending of queryCtx.pendingToolCalls.values()) {
@@ -2497,6 +2530,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	}
 	owner.stopQueries.add(onAbort);
 	setSignal(options?.signal);
+	queryCtx.trace = traceHooks(options);
 
 	const stopForExtraUsage = () => {
 		debug("provider: request billed to Extra Usage; stopping query (allowExtraUsage=false)");
