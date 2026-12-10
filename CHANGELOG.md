@@ -7,6 +7,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Changed
+- Updated for OMP 19.4.11 and Claude Agent SDK 0.3.341 (Claude Code 2.1.341); development and CI now run against them. SDK 0.3.341 also fixes Auto-Learn capture forks (`forkSession` + `resumeSessionAt`) failing for a message from before a Claude Code compaction.
 - Updated for OMP 19.4.9; development and CI now run against it. No bridge changes were needed: the bridge already drops foreign reasoning rather than replaying it as text, which OMP 19.4.9 fixed for its own Anthropic provider.
 
 ## [0.11.8] - 2026-12-05
