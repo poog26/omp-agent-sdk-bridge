@@ -471,47 +471,67 @@ function isCaptureTool(name: string | undefined): boolean {
 	return name === "learn" || name === "manage_skill";
 }
 
-/** Extract the last user message from context as a prompt string. Returns null if last message is not a user message. */
-function extractUserPrompt(messages: Context["messages"]): string | null {
-	const last = messages[messages.length - 1];
-	if (!last || (last.role !== "user" && last.role !== "developer")) return null;
-	if (typeof last.content === "string") return last.content;
-	const text = messageContentToText(last.content);
-	// Without a private acknowledgment, Claude Code may retry a thinking-only completion.
-	return isCapturePrompt(last) && text.endsWith(CAPTURE_SILENT_ENDING)
-		? text.slice(0, -CAPTURE_SILENT_ENDING.length) + CAPTURE_COMPLETION : text;
+/**
+ * Index where this request's new input starts: the run of user/developer
+ * messages at the end of the history. OMP can put more than one message there
+ * (an extension's hidden context message after the user's prompt, for example).
+ * All of them are this turn's prompt. Writing all but the last into the resumed
+ * transcript leaves it ending on an unanswered user turn, which Claude Code
+ * closes with a synthetic "No response requested." reply. Returns
+ * messages.length when the history doesn't end with user input.
+ */
+function trailingPromptStart(messages: Context["messages"]): number {
+	let i = messages.length;
+	while (i > 0 && (messages[i - 1].role === "user" || messages[i - 1].role === "developer")) i--;
+	return i;
 }
 
-/** Extract the last user message as ContentBlockParam[] (preserving images).
+/** Extract this turn's trailing user/developer messages as one prompt string. Returns null if the history doesn't end with user input. */
+function extractUserPrompt(messages: Context["messages"]): string | null {
+	const prompt = messages.slice(trailingPromptStart(messages));
+	if (!prompt.length) return null;
+	const texts = prompt.map((message) => {
+		if (typeof message.content === "string") return message.content;
+		const text = messageContentToText(message.content);
+		// Without a private acknowledgment, Claude Code may retry a thinking-only completion.
+		return isCapturePrompt(message) && text.endsWith(CAPTURE_SILENT_ENDING)
+			? text.slice(0, -CAPTURE_SILENT_ENDING.length) + CAPTURE_COMPLETION : text;
+	});
+	return texts.filter((text) => text.trim()).join("\n\n");
+}
+
+/** Extract this turn's trailing user/developer messages as ContentBlockParam[] (preserving images).
  *  Returns null if no images — caller should fall back to string prompt. */
 function extractUserPromptBlocks(messages: Context["messages"]): ContentBlockParam[] | null {
-	const last = messages[messages.length - 1];
-	if (!last || (last.role !== "user" && last.role !== "developer")) return null;
-	if (typeof last.content === "string") {
-		debug(`extractUserPromptBlocks: content is string (length=${last.content.length})`);
-		return null;
-	}
-	if (!Array.isArray(last.content)) {
-		debug(`extractUserPromptBlocks: content is ${typeof last.content}`);
-		return null;
-	}
-	debug(`extractUserPromptBlocks: ${last.content.length} blocks, types=${last.content.map((b: any) => b.type).join(",")}`);
+	const prompt = messages.slice(trailingPromptStart(messages));
+	if (!prompt.length) return null;
 	let hasImage = false;
 	const blocks: ContentBlockParam[] = [];
-	for (const block of last.content) {
-		if (block.type === "text" && block.text) {
-			blocks.push({ type: "text", text: block.text });
-		} else if (block.type === "image") {
-			debug(`image block: mimeType=${(block as any).mimeType}, data length=${((block as any).data ?? "").length}, keys=${Object.keys(block).join(",")}`);
-			if (!(block as any).data || !(block as any).mimeType) {
-				debug(`image block missing data or mimeType, skipping`);
-				continue;
+	for (const message of prompt) {
+		if (typeof message.content === "string") {
+			if (message.content.trim()) blocks.push({ type: "text", text: message.content });
+			continue;
+		}
+		if (!Array.isArray(message.content)) {
+			debug(`extractUserPromptBlocks: content is ${typeof message.content}`);
+			continue;
+		}
+		debug(`extractUserPromptBlocks: ${message.content.length} blocks, types=${message.content.map((b) => b.type).join(",")}`);
+		for (const block of message.content) {
+			if (block.type === "text" && block.text) {
+				blocks.push({ type: "text", text: block.text });
+			} else if (block.type === "image") {
+				debug(`image block: mimeType=${block.mimeType}, data length=${(block.data ?? "").length}, keys=${Object.keys(block).join(",")}`);
+				if (!block.data || !block.mimeType) {
+					debug(`image block missing data or mimeType, skipping`);
+					continue;
+				}
+				hasImage = true;
+				blocks.push({
+					type: "image",
+					source: { type: "base64", media_type: block.mimeType as Base64ImageSource["media_type"], data: block.data },
+				});
 			}
-			hasImage = true;
-			blocks.push({
-				type: "image",
-				source: { type: "base64", media_type: block.mimeType as Base64ImageSource["media_type"], data: block.data },
-			});
 		}
 	}
 	return hasImage ? blocks : null;
@@ -1088,13 +1108,16 @@ function syncSharedSession(
 	replaceActiveQuery = false,
 	history = messages.map(messageFingerprint),
 	forkSource?: SessionState,
+	// Where the prompt sent with this resume starts. A provider turn sends the whole
+	// trailing run of user input; AskClaude appends exactly one delegated prompt.
+	promptStart = trailingPromptStart(messages),
 ): SyncResult {
 	const slot = sessionSlot(key);
 	const last = messages[messages.length - 1];
 	// A replacement or retry can start after a tool result rather than a prompt.
 	// All the completed results must be in the resumed mirror.
 	const priorMessages = last?.role === "toolResult" || (replaceActiveQuery && last?.role !== "user" && last?.role !== "developer")
-		? messages : messages.slice(0, -1);
+		? messages : messages.slice(0, promptStart);
 	if (slot.s && slot.s.cwd !== cwd) slot.s = null;
 	if (slot.s && !replaceActiveQuery) {
 		const state = slot.s;
@@ -2317,7 +2340,8 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 			const memory = active.memory;
 			if (active.sessionKey !== sessionKey || !memory?.idle || active.aborted) continue;
 			if (memory.requestKey === memoryKey && lastMsgRole === "user" &&
-				historyRewriteAt <= active.historyRewriteAt && history.length === active.history.length + 2 &&
+				historyRewriteAt <= active.historyRewriteAt && history.length > active.history.length + 1 &&
+				trailingPromptStart(context.messages) === active.history.length + 1 &&
 				historyMatches(active.history, history, active.history.length) &&
 				memory.finalAssistant === history[active.history.length]) {
 				const content = extractUserPromptBlocks(context.messages) ?? extractUserPrompt(context.messages);
@@ -2876,7 +2900,9 @@ async function promptAndWait(
 		if (!options.sessionId) throw new Error("AskClaude shared context requires an OMP session identity");
 		const contextWithPrompt = [...options.context, { role: "user" as const, content: prompt, timestamp: Date.now() }];
 		const sessionKey = `askclaude:${options.sessionId}`;
-		resumeSessionId = syncSharedSession(contextWithPrompt, cwd, undefined, cliModel, sessionKey).sessionId;
+		// Only the delegated prompt is new: OMP's history stays history even if it ends with user input.
+		resumeSessionId = syncSharedSession(contextWithPrompt, cwd, undefined, cliModel, sessionKey,
+			false, undefined, undefined, contextWithPrompt.length - 1).sessionId;
 	}
 
 	const policy = askClaudeToolPolicy(mode);

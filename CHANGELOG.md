@@ -13,6 +13,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 - Restore idle prompt-cache refreshes on OMP 19.5+. OMP 19.5 limited its cache warmer to providers in its built-in catalog, so it silently stopped refreshing Claude bridge conversations. The bridge now schedules those refreshes itself on 19.5+ with OMP's timing, 30-minute idle horizon, Cache Warming setting and cost rules; on older OMP, OMP's warmer still drives them. Upstream: can1357/oh-my-pi#22788.
+- Stop Claude from apologising for a "No response requested." it never wrote. When an extension adds a hidden message after your prompt (per-turn memory recall, for example), the bridge sent only that last message as the prompt and wrote your actual message into the resumed transcript, where Claude Code closed it with a synthetic `"No response requested."` reply. All user input at the end of the history is now this turn's prompt, in order, and stays out of the transcript. AskClaude still sends only its delegated prompt.
 - Stop OMP 19.4.9+ from showing "waiting for a response" while Claude is visibly thinking or writing. Claude Code owns the HTTP stream, so OMP's request trace never saw a frame; the bridge now reports Claude's stream events to it, and Claude Code's own API retries show as provider retries (e.g. `529 · retry 1/10 in 2s`).
 
 ## [0.11.8] - 2026-12-05

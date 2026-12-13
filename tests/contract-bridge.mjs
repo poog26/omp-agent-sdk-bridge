@@ -82,6 +82,14 @@ const context = {
 	messages: [{ role: "user", content: "test", timestamp: 1 }],
 };
 const summaryContext = { ...context, tools: [], systemPrompt: ["Summarize the input."] };
+// A finished exchange before the current prompt. Consecutive user messages are
+// one prompt, so earlier history needs an answer to be written to the mirror.
+const answeredHistory = (question) => [
+	{ role: "user", content: question, timestamp: 1 },
+	{ role: "assistant", api: "anthropic-messages", provider: "claude-bridge", model: model.id, stopReason: "stop", timestamp: 1,
+		content: [{ type: "text", text: `answer to ${question}` }],
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } },
+];
 async function run(batch, ctx = context, options = {}, provider = registered) {
 	messages = batch;
 	const result = await provider.streamSimple(model, ctx, options).result();
@@ -237,6 +245,41 @@ console.log("ok   Claude stream events and API retries reach OMP's request trace
 	assert.deepEqual(await replay(rewritten, "rewritten-response"), [text]);
 }
 console.log("ok   compatible protected thinking survives a cold mirror rebuild; incompatible and rewritten blocks do not");
+{
+	// An extension can add a hidden message after the user's prompt (per-turn memory
+	// recall). The whole trailing run is the new prompt. Leaving the user's message
+	// in the mirror makes it end on an unanswered user turn, which Claude Code closes
+	// with a synthetic "No response requested." reply before the real prompt.
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const cwd = agentDir;
+	const image = { type: "image", mimeType: "image/png", data: "aW1hZ2UtYnl0ZXM=" };
+	const cases = [
+		["user-context", { role: "user", content: "follow-up question", timestamp: 3 }, "user"],
+		["developer-context", { role: "user", content: [{ type: "text", text: "follow-up question" }], timestamp: 3 }, "developer"],
+		["image-prompt", { role: "user", content: [{ type: "text", text: "follow-up question" }, image], timestamp: 3 }, "developer"],
+	];
+	for (const [key, followUp, hiddenRole] of cases) {
+		const sessionId = `trailing-prompt-${key}`;
+		const answer = await run([success("first answer")], context, { cwd, sessionId });
+		const hidden = { role: hiddenRole, content: [{ type: "text", text: "<memories>recalled</memories>" }], attribution: "agent", timestamp: 4 };
+		const turn = { ...context, messages: [context.messages[0], answer, followUp, hidden] };
+		assert.equal((await run([success("second answer")], turn, { cwd, sessionId })).stopReason, "stop", key);
+		const call = queries.at(-1);
+		const records = readFileSync(sessionPath(call.options.resume, cwd), "utf8").trim().split("\n").map(JSON.parse)
+			.filter((record) => record.type === "user" || record.type === "assistant");
+		assert.equal(records.at(-1)?.type, "assistant", `${key}: the mirror ends on the previous answer`);
+		assert.ok(!JSON.stringify(records).includes("follow-up question"), `${key}: the new prompt stays out of the mirror`);
+		const sent = Array.isArray(call.input) ? call.input : [{ type: "text", text: String(call.input) }];
+		const texts = sent.filter((block) => block.type === "text").map((block) => block.text).join("\n\n");
+		assert.ok(texts.indexOf("follow-up question") >= 0 && texts.indexOf("follow-up question") < texts.indexOf("<memories>recalled</memories>"),
+			`${key}: the prompt carries the user's message, then the hidden context`);
+		if (key === "image-prompt") {
+			assert.deepEqual(sent.filter((block) => block.type === "image"),
+				[{ type: "image", source: { type: "base64", media_type: image.mimeType, data: image.data } }]);
+		}
+	}
+}
+console.log("ok   a hidden context message after the user's prompt joins the prompt instead of splitting it into the mirror");
 
 {
 	const ledgerPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge", "usage-ledger.jsonl");
@@ -329,8 +372,7 @@ console.log("ok   routine debug logs omit prompts, tool content, and CLI stderr"
 {
 	const { sessionPath } = await import("../src/session-extend.ts");
 	const options = { sessionId: "checkpoint-recovery", cwd: agentDir };
-	const prior = { role: "user", content: "first question", timestamp: 1 };
-	const history = { ...context, messages: [prior, ...context.messages] };
+	const history = { ...context, messages: [...answeredHistory("first question"), ...context.messages] };
 	const initial = await run([success("initial")], history, options);
 	const cleanId = queries.at(-1).options.resume;
 	const cleanPath = sessionPath(cleanId, agentDir);
@@ -978,6 +1020,34 @@ await startBinding(parent, askContext);
 }
 console.log("ok   saved tool rounds finish at their original effort and apply the new level on the next prompt without rebuilding");
 {
+	// An in-memory session keeps its idle query for the next prompt. A hidden context
+	// message after the user's prompt is part of that prompt, not a reason to leave.
+	const { runner, options } = await hostBinding(await bind(), SessionManager.inMemory(agentDir));
+	try {
+		const followUpSent = Promise.withResolvers();
+		messages = async function* (closed, input) {
+			yield success("first answer");
+			followUpSent.resolve((await input.next()).value?.message.content);
+			yield success("second answer");
+			await closed;
+		};
+		const first = await registered.streamSimple(model, context, options).result();
+		assert.equal(first.content[0]?.text, "first answer", first.errorMessage);
+		const count = queries.length;
+		const hidden = { role: "developer", content: [{ type: "text", text: "<memories>warm recall</memories>" }], attribution: "agent", timestamp: 4 };
+		const turn = { ...context, messages: [...context.messages, first, { role: "user", content: "warm follow-up", timestamp: 3 }, hidden] };
+		const second = await registered.streamSimple(model, turn, options).result();
+		assert.equal(second.content[0]?.text, "second answer", second.errorMessage);
+		assert.equal(queries.length, count, "the follow-up reuses the idle query");
+		const sent = await followUpSent.promise;
+		const sentText = typeof sent === "string" ? sent : sent.map((block) => block.text).join("\n\n");
+		assert.equal(sentText, "warm follow-up\n\n<memories>warm recall</memories>");
+	} finally {
+		await runner.emit({ type: "session_shutdown" });
+	}
+}
+console.log("ok   an idle in-memory query takes the user's prompt and its hidden context together");
+{
 	const cwd = process.env.PI_CODING_AGENT_DIR;
 	const configPath = join(cwd, "claude-bridge.json");
 	const original = readFileSync(configPath, "utf8");
@@ -1024,7 +1094,7 @@ console.log("ok   first provider hooks report the requested model without borrow
 	const binding = await bindPreparedExtensions([replacement, ...prepared], cwd);
 	const { runner, options } = await hostBinding(binding, SessionManager.create(cwd, join(agentDir, "journal-provider-replacement")));
 	try {
-		let history = { ...context, messages: [{ role: "user", content: "persisted fixture", timestamp: 1 }, ...context.messages] };
+		let history = { ...context, messages: [...answeredHistory("persisted fixture"), ...context.messages] };
 		const before = queries.length;
 		let dispatches = 0;
 		const request = { ...options, sessionId: "overridden-provider-key",
@@ -1697,7 +1767,7 @@ console.log("ok   Auto-Learn captures fork the main mirror when their history ma
 	const { sessionPath } = await import("../src/session-extend.ts");
 	const cwd = process.env.PI_CODING_AGENT_DIR;
 	const { runner, options } = await hostBinding(parent, SessionManager.create(cwd, join(agentDir, "journal-switch")));
-	const eligible = { ...context, messages: [{ role: "user", content: "history", timestamp: 1 }, ...context.messages] };
+	const eligible = { ...context, messages: [...answeredHistory("history"), ...context.messages] };
 	await run([success("ready")], eligible, options);
 	const main = sessionPath(queries.at(-1).options.resume, cwd);
 	const sideOpts = { ...options, parentSessionId: options.sessionId, sessionId: `${options.sessionId}:side:conversation:btw:scope:0` };

@@ -12,8 +12,12 @@ process.env.PI_CODING_AGENT_DIR = join(cwd, "bridge");
 process.env.CLAUDE_CONFIG_DIR = join(cwd, "bridge", "cc");
 const { __test } = await import("../src/index.ts");
 const { sessionPath } = await import("../src/session-extend.ts");
+// An answered exchange: consecutive user messages would all be the new prompt, leaving no mirror.
 const mirror = (text) => __test.syncSharedSession([
 	{ role: "user", content: text, timestamp: 1 },
+	{ role: "assistant", api: "anthropic-messages", provider: "claude-bridge", model: "claude-haiku-5-5", stopReason: "stop", timestamp: 1,
+		content: [{ type: "text", text: "answer" }],
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } },
 	{ role: "user", content: "next", timestamp: 2 },
 ], cwd, undefined, "claude-haiku-5-5", "shared-provider-session-key").sessionId;
 if (process.argv[2] === "writer") {
