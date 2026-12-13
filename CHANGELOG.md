@@ -7,10 +7,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Changed
+- Updated for OMP 19.6.0 and Claude Agent SDK 0.3.346 (Claude Code 2.1.346); development and CI now run against them.
 - Updated for OMP 19.4.11 and Claude Agent SDK 0.3.341 (Claude Code 2.1.341); development and CI now run against them. SDK 0.3.341 also fixes Auto-Learn capture forks (`forkSession` + `resumeSessionAt`) failing for a message from before a Claude Code compaction.
 - Updated for OMP 19.4.9; development and CI now run against it. No bridge changes were needed: the bridge already drops foreign reasoning rather than replaying it as text, which OMP 19.4.9 fixed for its own Anthropic provider.
 
 ### Fixed
+- Restore idle prompt-cache refreshes on OMP 19.5+. OMP 19.5 limited its cache warmer to providers in its built-in catalog, so it silently stopped refreshing Claude bridge conversations. The bridge now schedules those refreshes itself on 19.5+ with OMP's timing, 30-minute idle horizon, Cache Warming setting and cost rules; on older OMP, OMP's warmer still drives them. Upstream: can1357/oh-my-pi#22788.
 - Stop OMP 19.4.9+ from showing "waiting for a response" while Claude is visibly thinking or writing. Claude Code owns the HTTP stream, so OMP's request trace never saw a frame; the bridge now reports Claude's stream events to it, and Claude Code's own API retries show as provider retries (e.g. `529 · retry 1/10 in 2s`).
 
 ## [0.11.8] - 2026-12-05

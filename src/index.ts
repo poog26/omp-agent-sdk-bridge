@@ -38,7 +38,7 @@ import { planThinking, type ThinkingModel, type ThinkingPlan } from "./effort.js
 import { askClaudeToolPolicy, resolveAskClaudeMode, type AskClaudeMode } from "./askclaude-tools.js";
 import { jsonSchemaToZodSchema } from "./typebox-to-zod.js";
 import { applyClaudeUsage, type UsageTarget } from "./usage.js";
-import { subscriptionWarmingAction } from "./cache-warming.js";
+import { idleWarmWorthIt, MAX_IDLE_WARMING_AGE_MS, subscriptionWarmingAction, warmDelayMs } from "./cache-warming.js";
 import { cacheReadableAt } from "./cache-settle.js";
 import { buildUsageReport, recordUsageObservation } from "./usage-report.js";
 import { buildActionSummary, type ToolCallState } from "./askclaude-ui.js";
@@ -51,6 +51,14 @@ import { appendLedger, readLedger, readUsageState, updateUsageState } from "./us
 // The specifier must stay a string literal: OMP maps only literal imports of its own
 // packages to the copy inside its binary, so a computed one fails to resolve there.
 const widthHelpers: { wrap?: (text: string, width: number) => string[] } = await import("@oh-my-pi/pi-tui/text/width").catch(() => ({}));
+// OMP 19.5+ refreshes a prompt cache only for providers its catalog assigns a refresh
+// method; the module's absence means an older OMP whose own warmer drives the bridge.
+const cacheRefreshPolicy: { promptCacheRefresh?: (model: Model<any>) => string | undefined } =
+	await import("@oh-my-pi/pi-catalog/compat/prompt-cache-refresh").catch(() => ({}));
+// OMP's Cache Warming setting ("off" | "streaming" | "idle"), read from the session's scoped settings.
+// Dynamic for the same reason: a module absent from an older OMP must not fail activation.
+const ompSessionSettings: { cfgProvidersCacheWarming?: { get(settings: ompSettings.Settings): unknown } } =
+	await import("@oh-my-pi/pi-coding-agent/session/settings").catch(() => ({}));
 // Older pi-tui's `Text` component, which the 19.2 types this builds against no longer declare.
 const legacyTui = piTui as { Text?: new (text: string, paddingX: number, paddingY: number) => { render(width: number): string[] } };
 const LegacyText = legacyTui.Text;
@@ -330,6 +338,10 @@ interface WarmRecipe {
 	options: SdkOptions;
 	onSubscription: boolean;
 	cancel?: () => void;
+	/** Bridge-owned idle warming (OMP 19.5+): when the conversation went idle, the next refresh, and its billed output. */
+	idleSince?: number;
+	timer?: NodeJS.Timeout;
+	refreshOutputTokens?: number;
 }
 
 const DEFAULT_SESSION_KEY = "default";
@@ -590,8 +602,62 @@ function readyWarmRecipe(owner: BridgeSession, model: Model<any>): WarmRecipe | 
 
 function discardWarmRecipe(owner: BridgeSession): void {
 	owner.warmRevision++;
+	clearTimeout(owner.warmRecipe?.timer);
 	owner.warmRecipe?.cancel?.();
 	owner.warmRecipe = undefined;
+}
+
+/** True when OMP's warmer will not refresh this model, so the bridge schedules the idle refreshes itself. */
+function bridgeOwnsWarming(model: Model<any>): boolean {
+	const policy = cacheRefreshPolicy.promptCacheRefresh;
+	if (!policy) return false;
+	try { return policy(model) === undefined; } catch { return false; }
+}
+
+/** OMP's Cache Warming setting for this session; its default when unreadable. */
+function ompWarmingMode(owner: BridgeSession): unknown {
+	try { return owner.settings ? ompSessionSettings.cfgProvidersCacheWarming?.get(owner.settings) ?? "idle" : "idle"; }
+	catch { return "idle"; }
+}
+
+/** Arm the next idle refresh of `recipe`, 90% into its cache lifetime, within OMP's 30-minute idle horizon. */
+function scheduleBridgeWarm(owner: BridgeSession, model: Model<any>, recipe: WarmRecipe): void {
+	clearTimeout(recipe.timer);
+	recipe.timer = undefined;
+	if (owner.warmRecipe !== recipe || !bridgeOwnsWarming(model)) return;
+	const delay = warmDelayMs((model.promptCache?.short ?? 300) * 1000);
+	if (delay === undefined) return;
+	recipe.idleSince ??= Date.now();
+	if (Date.now() + delay > recipe.idleSince + MAX_IDLE_WARMING_AGE_MS) {
+		debug("cache-warm(bridge): idle horizon reached");
+		return;
+	}
+	const timer = setTimeout(() => {
+		recipe.timer = undefined;
+		void bridgeWarmTick(owner, model, recipe).catch((error) => debug(`cache-warm(bridge): ${errorMessage(error)}`));
+	}, delay);
+	timer.unref?.();
+	recipe.timer = timer;
+}
+
+async function bridgeWarmTick(owner: BridgeSession, model: Model<any>, recipe: WarmRecipe): Promise<void> {
+	if (owner.closed || readyWarmRecipe(owner, model) !== recipe) return;
+	const mode = ompWarmingMode(owner);
+	// Only a settled conversation has a recipe, so "streaming" (active runs only) never refreshes.
+	if (mode !== "idle") return debug(`cache-warm(bridge): OMP cache warming is ${String(mode)}`);
+	if (owner.ctx && !owner.ctx.isIdle()) return; // A new turn replaces the recipe.
+	const { settings: providerSettings } = owner.provider;
+	const promptTokens = owner.lastCalls.get(recipe.sessionKey)?.prompt ?? 0;
+	const breakEven = recipe.onSubscription && providerSettings.cacheWarming !== "omp";
+	if (!idleWarmWorthIt({ promptTokens, cost: model.cost, refreshOutputTokens: recipe.refreshOutputTokens }, breakEven)) {
+		return debug(`cache-warm(bridge): not worth it (prompt=${promptTokens}, breakEven=${breakEven})`);
+	}
+	const stream = newAssistantMessageEventStream();
+	await runCacheWarm(model, recipe, undefined, stream);
+	const result = await stream.result();
+	if (result.stopReason !== "stop") return debug(`cache-warm(bridge): stopped (${result.errorMessage ?? result.stopReason})`);
+	recipe.refreshOutputTokens = result.usage.output;
+	scheduleBridgeWarm(owner, model, recipe);
 }
 
 async function runCacheWarm(
@@ -2696,10 +2762,12 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 				// Do not retain the child environment or live MCP handlers in a recipe.
 				const { env: _env, resume: _resume, sessionId: _id, mcpServers: _mcp, stderr: _stderr,
 					debug: _debug, debugFile: _file, extraArgs: { "replay-user-messages": _replay, ...warmArgs } = {}, ...base } = queryOptions;
-				owner.warmRecipe = { sessionKey, model: model.id, mirror, lastMessage: lastRequestMessage,
+				const recipe: WarmRecipe = { sessionKey, model: model.id, mirror, lastMessage: lastRequestMessage,
 					requestLength: queryCtx.history.length, mcpTools: noTools ? [] : mcpTools,
 					personality: personaStyle ? promptParts.personality : undefined,
 					options: { ...base, extraArgs: warmArgs }, onSubscription };
+				owner.warmRecipe = recipe;
+				scheduleBridgeWarm(owner, model, recipe);
 			}
 			finalizeCurrentStream(queryCtx, queryCtx.turnOutput?.stopReason);
 		})

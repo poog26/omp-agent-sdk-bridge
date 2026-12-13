@@ -1,6 +1,6 @@
 # omp-agent-sdk-bridge
 
-> **Actively maintained fork** of [DevVig/omp-claude-bridge](https://github.com/DevVig/omp-claude-bridge). Made for OMP 19.4.11 (works with 19.3.0+) and the current Claude Agent SDK, with prompt-caching, security, billing, and compliance fixes — see the [CHANGELOG](CHANGELOG.md).
+> **Actively maintained fork** of [DevVig/omp-claude-bridge](https://github.com/DevVig/omp-claude-bridge). Made for OMP 19.6.0 (works with 19.3.0+) and the current Claude Agent SDK, with prompt-caching, security, billing, and compliance fixes — see the [CHANGELOG](CHANGELOG.md).
 >
 > **Recommended setup:** before installing a third-party extension, have your coding agent (e.g. Claude Code or OMP) review this repo and wire it up for your machine — checking your OMP and Claude Code versions, configuring `claude-bridge.json` for your plan and billing route, and running a quick test turn:
 >
@@ -13,7 +13,7 @@ An [Oh My Pi](https://omp.sh) extension that uses the official [Claude Agent SDK
 - **Billing guardrails**: explicit billing modes check the SDK's reported route before sending your prompt, and the bridge stops on an Extra Usage event unless you opt in.
 - **AskClaude tool**: when another provider is active, delegate a review or question to Claude (read-only by default).
 
-Requires OMP 19.3.0 or newer and a working Claude Code login. The offline contract suite runs against OMP 19.4.11; the previously advertised 18.15 release lacks required extension APIs.
+Requires OMP 19.3.0 or newer and a working Claude Code login. The offline contract suite runs against OMP 19.6.0; the previously advertised 18.15 release lacks required extension APIs.
 
 ## Terms of Service: what this does and doesn't do
 
@@ -131,7 +131,8 @@ Kept **out** of bridge turns by default, because OMP owns these:
 ### Prompt caching
 
 - **5-minute cache by default.** On a subscription Claude Code would otherwise write 1-hour cache entries, which cost 2× input against 1.25× for 5-minute ones (reads cost the same). Replayed over 21 real bridge sessions, 5 minutes came out about 10% cheaper, the extra misses from longer pauses included. Set `provider.promptCacheTtl` to `"1h"` for long idle gaps, or `"default"` to leave Claude Code's own choice. It uses Claude Code's documented `CLAUDE_CODE_PROMPT_CACHE_TTL` / `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`.
-- **Idle refreshes for saved conversations.** OMP can refresh the cache with an unsaved fork of the Claude session. The bridge keeps the model, prompt settings, thinking and tools unchanged, and closes the query at the first generated block or delta (including thinking). This is an early cutoff, not a hard one-token cap; other capped requests are still rejected. The ledger reports only the usage received before the cutoff.
+- **Idle refreshes for saved conversations.** The cache is refreshed with an unsaved fork of the Claude session. The bridge keeps the model, prompt settings, thinking and tools unchanged, and closes the query at the first generated block or delta (including thinking). This is an early cutoff, not a hard one-token cap; other capped requests are still rejected. The ledger reports only the usage received before the cutoff.
+- **Who schedules the refresh.** Up to OMP 19.4, OMP's cache warmer asks the bridge for each refresh. OMP 19.5 limited its warmer to providers its built-in catalog lists, so on 19.5+ the bridge schedules the same idle refreshes itself, with OMP's rules: 90% into the cache lifetime, while the conversation stays idle, for at most 30 minutes, only when OMP's **Cache Warming** setting is `idle` (the default; `off` and `streaming` send none), and only when the refresh is worth it (the break-even rule below on a Claude plan, OMP's dollar floor otherwise). These refreshes appear in `/claude-usage` and the ledger, but not in OMP's session cost. Tracked upstream in [can1357/oh-my-pi#22788](https://github.com/can1357/oh-my-pi/issues/22788).
 - **Claude-plan break-even rule.** With a verified Claude login the bridge also refreshes an idle conversation when the expected saving exceeds the refresh cost but falls below OMP's dollar threshold. OMP's streaming spend limits still apply. Set `provider.cacheWarming: "omp"` to keep OMP's decision rule on every billing route. If a refresh reports Extra Usage before the cutoff, the bridge stops warming that conversation unless you opted in. The refresh cannot observe events after it closes; the next real turn still checks for Extra Usage.
 - **Auto-Learn capture forks.** When OMP runs a private Auto-Learn capture turn against a completed main conversation, the bridge forks the main mirror (`forkSession` + `resumeSessionAt`) instead of rebuilding from OMP history, so the capture reads the cached prefix rather than rewriting it. All tool schemas remain in the prompt for prefix reuse, while execution is limited to `learn` and `manage_skill`, and the temporary fork is deleted when the capture finishes.
 - **Rebuilds can keep the cache.** When a clean checkpoint is available after an abort or failure, the bridge preserves Claude Code's records through that point and converts only the later messages. If the mirror is missing or the conversation was rewritten, it can rebuild from OMP's history instead.

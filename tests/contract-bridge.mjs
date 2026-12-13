@@ -1800,7 +1800,11 @@ console.log("ok   warm fork closes on thinking start or first delta, records usa
 		await runner.emit({ type: "session_shutdown" });
 	}
 }
-{
+// OMP 19.5+ refreshes only providers its catalog assigns a refresh method; for the
+// bridge it declines, and the bridge schedules the idle refreshes itself.
+const { promptCacheRefresh } = await import("@oh-my-pi/pi-catalog/compat/prompt-cache-refresh").catch(() => ({}));
+const ompWarmsBridge = !promptCacheRefresh || promptCacheRefresh(model) !== undefined;
+realWarmer: {
 	const { supportsOutputTokenLimit } = await import("@oh-my-pi/pi-catalog/compat/output-limits");
 	assert.equal(supportsOutputTokenLimit(model), false, "OMP must not advertise a hard cap for this model");
 	const before = queries.length;
@@ -1809,6 +1813,7 @@ console.log("ok   warm fork closes on thinking start or first delta, records usa
 		assert.match(capped.errorMessage, /cannot enforce an output token cap/);
 		assert.equal(queries.length, before);
 	}
+	if (!ompWarmsBridge) break realWarmer;
 	const configPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
 	const originalConfig = readFileSync(configPath, "utf8");
 	const originalAccount = accountInfo;
@@ -1974,7 +1979,104 @@ console.log("ok   warm fork closes on thinking start or first delta, records usa
 		writeFileSync(configPath, originalConfig);
 	}
 }
-console.log("ok   real OMP warming journals cancelled usage, preserves streaming spend stops, and overrides the idle dollar floor");
+if (ompWarmsBridge) console.log("ok   real OMP warming journals cancelled usage, preserves streaming spend stops, and overrides the idle dollar floor");
+if (!ompWarmsBridge) {
+	const { warmDelayMs } = await import("../src/cache-warming.ts");
+	const configPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
+	const originalConfig = readFileSync(configPath, "utf8");
+	const originalAccount = accountInfo;
+	writeFileSync(configPath, JSON.stringify({ ...JSON.parse(originalConfig), provider: { billing: "subscription" } }));
+	accountInfo = { apiProvider: "firstParty", subscriptionType: "max", tokenSource: "claude.ai" };
+	const ledgerPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge", "usage-ledger.jsonl");
+	const warmRows = () => readFileSync(ledgerPath, "utf8").trim().split("\n").map(JSON.parse).filter(row => row.kind === "warm");
+	const priced = { ...model, cost: { input: 4, output: 20, cacheRead: 0.4, cacheWrite: 5 } };
+	// Per-request usage comes from the stream, as in a real turn; it sizes the next refresh.
+	const turnFrames = (written) => [
+		{ type: "stream_event", event: { type: "message_start", message: { id: `msg_turn_${written}`,
+			usage: { input_tokens: 2, cache_read_input_tokens: 0, cache_creation_input_tokens: written, output_tokens: 1 } } } },
+		{ type: "stream_event", event: { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } } },
+		{ type: "stream_event", event: { type: "message_stop" } },
+		success("turn"),
+	];
+	const turn = async (opts, written = 1_000_000) => {
+		messages = turnFrames(written);
+		const result = await registered.streamSimple(priced, context, opts).result();
+		await new Promise(setImmediate);
+		assert.equal(result.stopReason, "stop", result.errorMessage);
+	};
+	// Hold refresh timers (the 5-minute tier refreshes at 270s) so the test fires them itself.
+	const expectedDelay = warmDelayMs((priced.promptCache?.short ?? 300) * 1000);
+	const schedule = globalThis.setTimeout;
+	const unschedule = globalThis.clearTimeout;
+	const slots = [];
+	globalThis.setTimeout = (task, delay, ...args) => {
+		if (delay !== expectedDelay) return schedule(task, delay, ...args);
+		const timer = schedule(() => {}, 0x7fffffff);
+		timer.unref();
+		const slot = { fire: () => { unschedule(timer); task(...args); }, timer, cancelled: false };
+		slots.push(slot);
+		return timer;
+	};
+	globalThis.clearTimeout = (timer) => {
+		for (const slot of slots) if (slot.timer === timer) slot.cancelled = true;
+		return unschedule(timer);
+	};
+	const settle = async (done) => {
+		for (let i = 0; i < 200 && !done(); i++) await new Promise((resolve) => schedule(resolve, 5));
+		assert.ok(done(), "the bridge refresh settled");
+	};
+	const runners = [];
+	try {
+		const binding = await bind();
+		const host = await hostBinding(binding, SessionManager.create(agentDir, join(agentDir, "journal-bridge-warmer")));
+		runners.push(host.runner);
+		await turn(host.options);
+		assert.equal(slots.length, 1, "a completed turn arms one idle refresh");
+		const before = queries.length;
+		const rows = warmRows().length;
+		messages = [warmUsage, warmThinking];
+		slots[0].fire();
+		await settle(() => slots.length === 2);
+		assert.equal(queries.length, before + 1, "one refresh reached the SDK");
+		const child = queries.at(-1);
+		assert.equal(child.options.forkSession, true);
+		assert.equal(child.options.persistSession, false);
+		assert.equal(child.closed, true, "the refresh closes at the first content block");
+		assert.deepEqual(warmRows().slice(rows).map(({ cacheRead, output }) => [cacheRead, output]), [[5000, 1]]);
+		assert.equal(slots[1].cancelled, false, "a hit arms the next refresh");
+
+		await turn(host.options);
+		assert.equal(slots[1].cancelled, true, "a new turn cancels the pending refresh");
+		assert.equal(slots.length, 3, "and arms its own");
+
+		// Too small to be worth a refresh even on the Claude-plan break-even rule.
+		await turn(host.options, 1_000);
+		const small = slots.at(-1);
+		const quiet = queries.length;
+		small.fire();
+		await new Promise((resolve) => schedule(resolve, 50));
+		assert.equal(queries.length, quiet, "an unprofitable refresh is not sent");
+
+		// OMP's Cache Warming setting turned off stops the bridge too.
+		const offBinding = await bind();
+		const off = await hostBinding(offBinding, SessionManager.create(agentDir, join(agentDir, "journal-bridge-warmer-off")),
+			undefined, Settings.isolated({ "secrets.enabled": false, "providers.cacheWarming": "off" }));
+		runners.push(off.runner);
+		await turn(off.options);
+		const offSlot = slots.at(-1);
+		const offBefore = queries.length;
+		offSlot.fire();
+		await new Promise((resolve) => schedule(resolve, 50));
+		assert.equal(queries.length, offBefore, "cache warming off sends nothing");
+	} finally {
+		globalThis.setTimeout = schedule;
+		globalThis.clearTimeout = unschedule;
+		for (const runner of runners) await runner.emit({ type: "session_shutdown" });
+		accountInfo = originalAccount;
+		writeFileSync(configPath, originalConfig);
+	}
+	console.log("ok   on OMP 19.5+ the bridge sends its own idle refreshes, rearms after a hit, and honours turns, economics and Cache Warming off");
+}
 {
 	const directory = join(agentDir, "journal-lifecycle");
 	const main = await hostBinding(parent, SessionManager.create(agentDir, directory));
