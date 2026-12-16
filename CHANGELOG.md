@@ -13,7 +13,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Updated for OMP 19.4.9; development and CI now run against it. No bridge changes were needed: the bridge already drops foreign reasoning rather than replaying it as text, which OMP 19.4.9 fixed for its own Anthropic provider.
 
 ### Fixed
-- Keep saved tool rounds running when OMP sends an automatic reminder after a thinking effort change, avoiding an unnecessary cache rewrite.
+- Apply effort changes on the running Claude query in saved and unsaved sessions, including when automatic reminders accompany tool results.
+- Preserve images when a mid-turn message needs replaying and avoid resuming from discarded thinking-only replies.
+- Report hidden thinking progress to OMP, recognize nested thinking-token counts, and stop idle refreshes when another query detects disallowed Extra Usage. Thanks to [@felixtremblay](https://github.com/felixtremblay/omp-agent-sdk-bridge/commit/7946669d) for these six improvements.
 - Stop the sixth image in a conversation from evicting the first and forcing Claude Code to rebuild its session. Bridge models now use OMP's 90-image limit for custom Anthropic endpoints.
 - Restore idle prompt-cache refreshes on OMP 19.5+. OMP 19.5 limited its cache warmer to providers in its built-in catalog, so it silently stopped refreshing Claude bridge conversations. The bridge now schedules those refreshes itself on 19.5+ with OMP's timing, 30-minute idle horizon, Cache Warming setting and cost rules; on older OMP, OMP's warmer still drives them. Upstream: can1357/oh-my-pi#22788.
 - Stop Claude from apologising for a "No response requested." it never wrote. When an extension adds a hidden message after your prompt (per-turn memory recall, for example), the bridge sent only that last message as the prompt and wrote your actual message into the resumed transcript, where Claude Code closed it with a synthetic `"No response requested."` reply. All user input at the end of the history is now this turn's prompt, in order, and stays out of the transcript. AskClaude still sends only its delegated prompt.

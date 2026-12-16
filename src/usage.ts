@@ -71,7 +71,8 @@ export function applyClaudeUsage(
 		if (target.cacheWrite === 0 || splitTotal > target.cacheWrite) delete target.cttl;
 	}
 
-	const reasoning = count(report.reasoning_tokens) ?? count(report.thinking_tokens);
+	const details = report.output_tokens_details as Report | null | undefined;
+	const reasoning = count(details?.thinking_tokens) ?? count(report.reasoning_tokens) ?? count(report.thinking_tokens);
 	if (reasoning !== undefined) target.reasoning = reasoning;
 	target.totalTokens = target.input + target.output + target.cacheRead + target.cacheWrite;
 	price(model, target);

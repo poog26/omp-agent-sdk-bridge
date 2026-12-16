@@ -6,7 +6,9 @@
 import type { AssistantMessage, AssistantMessageEventStream, Context, Model } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
 import type { McpResult } from "./extract-tool-results.js";
 import type { PromptStream } from "./prompt-stream.js";
-import type { SDKRateLimitInfo } from "@anthropic-ai/claude-agent-sdk";
+import type { Query, SDKRateLimitInfo } from "@anthropic-ai/claude-agent-sdk";
+import type { ContentBlockParam } from "@anthropic-ai/sdk/resources";
+import type { Fingerprint } from "./usage-ledger.js";
 import type { ThinkingPlan } from "./effort.js";
 
 export interface PendingToolCall {
@@ -26,7 +28,8 @@ export interface RequestTraceHooks {
 
 export class QueryContext {
 	// Query-scoped (fully isolated per query)
-	activeQuery: unknown | null = null;
+	activeQuery: Query | null = null;
+	fingerprint?: Fingerprint;
 	sessionKey?: string;
 	modelPlan?: { cliModel: string; thinking: ThinkingPlan; cwd?: string; systemKey?: string; toolsKey?: string };
 	/** Rebind the active AbortSignal for the current turn of this query (persistent or in-memory). */
@@ -65,7 +68,7 @@ export class QueryContext {
 	/** Tool requests that must end locally and never wait for OMP results. */
 	terminalToolTurn = false;
 	nextHandlerIdx = 0;
-	deferredUserMessages: string[] = [];
+	deferredUserMessages: ContentBlockParam[][] = [];
 	/** Error text from a failed Claude Code result (is_error / non-success subtype). */
 	resultError: string | undefined = undefined;
 	/** Set when a request was billed to Extra Usage and the bridge stopped the query. */
@@ -107,6 +110,7 @@ export class QueryContext {
 		this.turnStarted = false;
 		this.responseStart = 0;
 		this.streamResponseId = undefined;
+		this.lastAssistantUuid = undefined;
 		this.streamedResponse = false;
 		this.streamedStop = false;
 		this.replacementPrefix = undefined;

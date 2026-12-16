@@ -54,6 +54,14 @@ export function isProtectedThinking(block: AssistantMessage["content"][number]):
 	return block.type === "redactedThinking" || (block.type === "thinking" && Boolean(block.thinkingSignature));
 }
 
+/** A completed thinking-only reply is discarded by Claude Code on resume. */
+export function isInvisibleReply(message: PiMessage): boolean {
+	return message.role === "assistant" && Array.isArray(message.content) &&
+		(message.stopReason === "stop" || message.stopReason === "length") &&
+		message.content.every((block) => block.type === "thinking" || block.type === "redactedThinking" ||
+			(block.type === "text" && !block.text.trim()));
+}
+
 /** The Anthropic model whose protected blocks can be replayed from this turn. */
 export function protectedThinkingModel(message: AssistantMessage): string | undefined {
 	if (message.stopReason === "aborted" || message.stopReason === "error" || message.elidedOutputTokens ||
@@ -130,6 +138,7 @@ export function convertPiMessages(
 				anthropicMessages.push({ role: "user", content: "[empty]" });
 			}
 		} else if (msg.role === "assistant") {
+			if (isInvisibleReply(msg)) continue;
 			const content = Array.isArray(msg.content) ? msg.content : [];
 			const blocks: ReplayBlock[] = [];
 			let keepThinking: boolean | undefined;

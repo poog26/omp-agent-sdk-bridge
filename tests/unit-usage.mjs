@@ -75,6 +75,19 @@ test("reasoning tokens are reported when Claude Code gives them", () => {
 	assert.equal(applyClaudeUsage(blank(), {}, opus, price), undefined);
 });
 
+test("nested thinking tokens are output breakdowns, not extra tokens", () => {
+	const target = blank();
+	assert.equal(applyClaudeUsage(target, { input_tokens: 4, output_tokens: 100, reasoning_tokens: 3,
+		output_tokens_details: { thinking_tokens: 68 } }, opus, price), 68);
+	assert.equal(target.reasoning, 68);
+	assert.equal(target.totalTokens, 104);
+	assert.equal(target.cost.output, 0.002);
+	applyClaudeUsage(target, { output_tokens_details: { thinking_tokens: 0 } }, opus, price);
+	assert.equal(target.reasoning, 0);
+	assert.equal(target.totalTokens, 104);
+	assert.equal(applyClaudeUsage(target, { output_tokens_details: null, reasoning_tokens: 5 }, opus, price), 5);
+});
+
 test("registered Claude models keep OMP's list prices instead of being zeroed", () => {
 	const catalog = [{
 		id: "claude-opus-5-5", name: "Opus 5.5", reasoning: true, input: ["text", "image"],

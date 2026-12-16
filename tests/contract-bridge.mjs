@@ -29,7 +29,7 @@ mock.module("@anthropic-ai/claude-agent-sdk", () => ({
 		const input = typeof prompt === "string" ? undefined : prompt[Symbol.asyncIterator]();
 		const batch = typeof messages === "function" ? messages(closed.promise, input) : messages;
 		const profile = accountInfo;
-		const call = { options, closed: false, delivered: [], input: prompt };
+		const call = { options, closed: false, delivered: [], input: prompt, settings: [] };
 		const pull = async () => {
 			if (input) call.input = (await input.next()).value?.message.content;
 		};
@@ -45,6 +45,7 @@ mock.module("@anthropic-ai/claude-agent-sdk", () => ({
 				}
 			},
 			accountInfo: async () => profile,
+			applyFlagSettings: async settings => { call.settings.push(settings); },
 			interrupt: async () => {},
 			close() { call.closed = true; closed.resolve(); },
 		};
@@ -190,24 +191,36 @@ console.log("ok   SDK block interleaving, replacement replies, and truncation pr
 	const frames = [];
 	const retries = [];
 	const retry = { type: "system", subtype: "api_retry", attempt: 1, max_retries: 10, retry_delay_ms: 1500, error_status: 529, error: "overloaded" };
-	messages = [retry, event({ type: "message_start", message: { id: "msg_trace" } }),
+	const hiddenThinking = { type: "system", subtype: "thinking_tokens", estimated_tokens: 55, estimated_tokens_delta: 2 };
+	messages = [retry, event({ type: "message_start", message: { id: "msg_trace" } }), hiddenThinking,
 		event({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } }),
 		event({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "hmm" } }),
 		event({ type: "content_block_stop", index: 0 }), event({ type: "message_delta", delta: { stop_reason: "end_turn" } }),
 		event({ type: "message_stop" }), success("traced")];
 	const result = await registered.streamSimple(model, context, {
 		sessionId: "request-trace",
-		onSseEvent: (frame) => frames.push(frame.event),
+		onSseEvent: (frame) => frames.push(frame),
 		onProviderRetry: (info) => retries.push(info),
 	}).result();
 	await new Promise(setImmediate);
 	assert.equal(result.stopReason, "stop");
-	assert.deepEqual(frames, ["message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"]);
+	assert.deepEqual(frames.map(frame => frame.event), ["message_start", "thinking_tokens", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"]);
+	assert.deepEqual(JSON.parse(frames[1].data), hiddenThinking);
+	assert.equal(result.usage.reasoning, undefined, "estimated hidden thinking is not billed usage");
 	assert.equal(retries.length, 1);
 	assert.deepEqual({ ...retries[0], at: 0 }, { at: 0, attempt: 1, maxAttempts: 11, status: 529, reason: "overloaded", delayMs: 1500 });
+	const accounted = await run([
+		event({ type: "message_start", message: { id: "msg_usage", usage: { input_tokens: 8, output_tokens: 0 } } }),
+		hiddenThinking,
+		event({ type: "message_delta", delta: { stop_reason: "end_turn" },
+			usage: { output_tokens: 60, output_tokens_details: { thinking_tokens: 58 } } }),
+		event({ type: "message_stop" }),
+		{ ...success("answer"), usage: { input_tokens: 8, output_tokens: 60, output_tokens_details: { thinking_tokens: 58 } } },
+	], context, { sessionId: "thinking-accounting" });
+	assert.deepEqual([accounted.usage.reasoning, accounted.usage.output, accounted.usage.totalTokens], [58, 60, 68]);
 	// A throwing observer is diagnostic only and must not fail the turn.
-	messages = [event({ type: "message_start", message: { id: "msg_throw" } }), success("still fine")];
-	const robust = await registered.streamSimple(model, context, { sessionId: "request-trace-throw", onSseEvent: () => { throw new Error("observer"); } }).result();
+	messages = [event({ type: "message_start", message: { id: "msg_throw" } }), hiddenThinking, retry, success("still fine")];
+	const robust = await registered.streamSimple(model, context, { sessionId: "request-trace-throw", onSseEvent: () => { throw new Error("observer"); }, onProviderRetry: () => { throw new Error("observer"); } }).result();
 	await new Promise(setImmediate);
 	assert.equal(robust.content.at(-1)?.text, "still fine");
 }
@@ -292,6 +305,52 @@ console.log("ok   compatible protected thinking survives a cold mirror rebuild; 
 	}
 }
 console.log("ok   a hidden context message after the user's prompt joins the prompt instead of splitting it into the mirror");
+
+{
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const note = { role: "developer", content: [{ type: "text", text: "developer note" }], timestamp: 3 };
+	const image = { type: "image", mimeType: "image/png", data: btoa("picture") };
+	const follow = { role: "user", content: [image, { type: "text", text: "follow-up" }], timestamp: 5 };
+	const expected = [{ type: "text", text: "test" }, ...note.content,
+		{ type: "image", source: { type: "base64", media_type: image.mimeType, data: image.data } }, follow.content[1]];
+	const history = [...answeredHistory("first question"), ...context.messages, note];
+	const runHistory = (messages, sessionId, batch = [success("answer")], extra = {}) =>
+		run(batch, { ...context, messages }, { cwd: agentDir, sessionId, ...extra });
+	await runHistory([...history, follow], "mixed-invisible-tail");
+	assert.deepEqual(queries.at(-1).input, expected);
+	const initialMirror = readFileSync(sessionPath(queries.at(-1).options.resume, agentDir), "utf8");
+	assert.match(initialMirror, /answer to first question/);
+	assert.doesNotMatch(initialMirror, /developer note|follow-up|picture/);
+
+	const id = "invisible-reply";
+	const uuid = "00000000-0000-4000-8000-00000000f1a2";
+	const thinking = await runHistory(history, id, [
+		{ type: "assistant", uuid, message: { content: [{ type: "thinking", thinking: "thought", signature: "sig" }] } },
+		success(""),
+	]);
+	const original = queries.at(-1).options.resume;
+	appendFileSync(sessionPath(original, agentDir), JSON.stringify({ type: "assistant", uuid, sessionId: original }) + "\n");
+	for (const key of ["invisible-copy", "invisible-cold", id]) {
+		await runHistory([...history, thinking, follow], key, undefined, key === "invisible-copy" ? { promptCacheKey: id } : {});
+		const call = queries.at(-1);
+		assert.equal(call.options.resumeSessionAt, undefined, "a discarded reply cannot anchor a fork");
+		assert.deepEqual(call.input, expected, key);
+		const rebuilt = readFileSync(sessionPath(call.options.resume, agentDir), "utf8");
+		assert.match(rebuilt, /answer to first question/);
+		assert.ok(!rebuilt.includes(uuid), "a rebuilt mirror must not retain the discarded reply");
+		assert.doesNotMatch(rebuilt, /developer note|thought|incompatible content/);
+	}
+	for (const block of [{ type: "redactedThinking", data: "opaque" }, { type: "text", text: "  " }]) {
+		const invisible = { ...answeredHistory("first")[1], content: [block] };
+		await runHistory([...context.messages, invisible, note, follow], `empty-${block.type}`);
+		assert.equal(queries.at(-1).options.resume, undefined);
+		assert.deepEqual(queries.at(-1).input, expected);
+	}
+	const aborted = { ...thinking, stopReason: "aborted" };
+	await runHistory([...history, aborted, follow], "aborted-thinking");
+	assert.deepEqual(queries.at(-1).input, expected.slice(2), "aborted questions are not resent as new prompts");
+}
+console.log("ok   thinking-only replies are omitted from replay and cannot split prompts or anchor forks");
 
 {
 	const ledgerPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge", "usage-ledger.jsonl");
@@ -959,8 +1018,9 @@ await startBinding(parent, askContext);
 	const opus = registry.find("claude-bridge", "claude-opus-5-5");
 	assert.ok(opus);
 	const resultMarker = "completed settings-round result";
-	const park = async (options, id, reminder) => {
+	const park = async (options, id, reminder, closeInput = false) => {
 		messages = async function* (_, input) {
+			if (closeInput) await input.return();
 			const { mcpServers } = queries.at(-1).options;
 			yield toolRequest(id);
 			if (reminder) {
@@ -997,6 +1057,19 @@ await startBinding(parent, askContext);
 	}
 
 	{
+		const options = { cwd: agentDir, sessionId: "deferred-image", reasoning: "medium" };
+		const continuation = await park(options, "toolu_deferred_image", undefined, true);
+		const image = { type: "image", mimeType: "image/png", data: "aW1hZ2U=" };
+		continuation.messages.push({ role: "user", content: [image], timestamp: 3 });
+		messages = [success("image received")];
+		const answer = await registered.streamSimple(opus, continuation, options).result();
+		assert.equal(answer.stopReason, "stop", answer.errorMessage);
+		const replay = queries.at(-1);
+		assert.equal(replay.options.effort, "medium");
+		assert.deepEqual(replay.input, [{ type: "image", source: { type: "base64", media_type: image.mimeType, data: image.data } }]);
+	}
+
+	{
 		const options = { cwd: agentDir, sessionId: "saved-effort-reminder", reasoning: "medium" };
 		const reminder = { role: "developer", attribution: "agent", content: [{ type: "text", text: "10 todo items still open." }], timestamp: 3 };
 		const continuation = await park(options, "toolu_reminder", reminder);
@@ -1015,6 +1088,7 @@ await startBinding(parent, askContext);
 		const answer = await registered.streamSimple(opus, continuation, options).result();
 		assert.equal(answer.content[0]?.text, resultMarker, answer.errorMessage);
 		assert.equal(queries.length, count, "the completed tool result must reach the original query");
+		assert.deepEqual(parked.settings, [{ effortLevel: "medium" }]);
 
 		const mirrorId = parked.options.sessionId ?? parked.options.resume;
 		const mirrorFile = sessionPath(mirrorId, options.cwd);
@@ -1038,15 +1112,15 @@ await startBinding(parent, askContext);
 		const parked = queries.at(-1);
 		const count = queries.length;
 		const answer = await registered.streamSimple(opus, continuation, { ...options, reasoning: "medium" }).result();
-		assert.match(answer.errorMessage, /persistence is off/);
-		assert.ok(parked.closed);
+		assert.equal(answer.content[0]?.text, resultMarker, answer.errorMessage);
+		assert.deepEqual(parked.settings, [{ effortLevel: "medium" }]);
 		assert.equal(queries.length, count);
 		assert.deepEqual(readdirSync(projects, { recursive: true }).sort(), beforeFiles);
 	} finally {
 		await runner.emit({ type: "session_shutdown" });
 	}
 }
-console.log("ok   saved tool rounds finish at their original effort and apply the new level on the next prompt without rebuilding");
+console.log("ok   live effort changes preserve saved and unsaved tool rounds and deferred images");
 {
 	// An in-memory session keeps its idle query for the next prompt. A hidden context
 	// message after the user's prompt is part of that prompt, not a reason to leave.
@@ -1059,13 +1133,15 @@ console.log("ok   saved tool rounds finish at their original effort and apply th
 			yield success("second answer");
 			await closed;
 		};
-		const first = await registered.streamSimple(model, context, options).result();
+		const opus = registry.find("claude-bridge", "claude-opus-5-5");
+		const first = await registered.streamSimple(opus, context, { ...options, reasoning: "high" }).result();
 		assert.equal(first.content[0]?.text, "first answer", first.errorMessage);
 		const count = queries.length;
 		const hidden = { role: "developer", content: [{ type: "text", text: "<memories>warm recall</memories>" }], attribution: "agent", timestamp: 4 };
 		const turn = { ...context, messages: [...context.messages, first, { role: "user", content: "warm follow-up", timestamp: 3 }, hidden] };
-		const second = await registered.streamSimple(model, turn, options).result();
+		const second = await registered.streamSimple(opus, turn, { ...options, reasoning: "medium" }).result();
 		assert.equal(second.content[0]?.text, "second answer", second.errorMessage);
+		assert.deepEqual(queries.at(-1).settings, [{ effortLevel: "medium" }]);
 		assert.equal(queries.length, count, "the follow-up reuses the idle query");
 		const sent = await followUpSent.promise;
 		const sentText = typeof sent === "string" ? sent : sent.map((block) => block.text).join("\n\n");
@@ -2147,6 +2223,35 @@ if (!ompWarmsBridge) {
 		assert.equal(slots[1].cancelled, true, "a new turn cancels the pending refresh");
 		assert.equal(slots.length, 3, "and arms its own");
 
+		const sideOptions = { ...host.options, parentSessionId: host.options.sessionId,
+			sessionId: `${host.options.sessionId}:side:conversation:btw:scope:0` };
+		const pending = slots.at(-1);
+		assert.match((await run([overage, success("never")], context, sideOptions)).errorMessage, /Extra Usage/);
+		assert.equal(pending.cancelled, true, "a side overage cancels the main refresh timer");
+		const blockedAt = queries.length;
+		pending.fire();
+		await new Promise((resolve) => schedule(resolve, 50));
+		assert.equal(queries.length, blockedAt, "a queued callback cannot warm after a side overage");
+		await turn(host.options);
+		assert.equal(slots.length, 3, "a subsequent foreground turn cannot rearm warming");
+		await host.runner.emit({ type: "session_switch", reason: "new" });
+		await turn(host.options);
+		assert.equal(slots.length, 4, "a new session can warm again");
+
+		const accepted = Promise.withResolvers();
+		messages = async function* (closed) {
+			yield warmUsage;
+			accepted.resolve();
+			await closed;
+		};
+		slots.at(-1).fire();
+		await accepted.promise;
+		const active = queries.at(-1);
+		assert.match((await run([overage, success("never")], context, sideOptions)).errorMessage, /Extra Usage/);
+		assert.equal(active.closed, true, "a side overage closes an active refresh");
+		await host.runner.emit({ type: "session_switch", reason: "new" });
+		await turn(host.options);
+
 		// Too small to be worth a refresh even on the Claude-plan break-even rule.
 		await turn(host.options, 1_000);
 		const small = slots.at(-1);
@@ -2218,7 +2323,9 @@ console.log("ok   OMP parent, child and sibling lifecycle events close only thei
 	const warm = await run([], context, { ...options, maxTokens: 1 });
 	assert.match(warm.errorMessage, /cannot enforce an output token cap/);
 	assert.equal(queries.length, before, "no refresh is sent for an in-memory conversation");
-	const history = { ...context, messages: [{ role: "user", content: "prior", timestamp: 1 }, ...context.messages] };
+	// Consecutive user messages form one prompt. A completed exchange requires a transcript.
+	const prior = { role: "assistant", content: [{ type: "text", text: "prior answer" }], stopReason: "stop", timestamp: 2 };
+	const history = { ...context, messages: [{ role: "user", content: "prior", timestamp: 1 }, prior, ...context.messages] };
 	assert.match((await run([success("never")], history, options)).errorMessage, /persistence is off/);
 	manager.appendMessage(history.messages[0]);
 	const delegated = binding.extensions[0].tools.get("AskClaude").definition;
