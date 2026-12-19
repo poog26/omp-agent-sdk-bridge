@@ -6,6 +6,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- An `ask-claude` skill and read-only `claude-opus`, `claude-sonnet` and `claude-haiku` task agents. Ask your model to ask Claude, and Claude reads the whole conversation through `session://` and answers read-only as an ordinary bridge turn, so it also works with Hide Secrets on, where AskClaude is unavailable. The level follows `task.perCallModel` and `task.enableEffort`. See "Asking Claude through a subagent" in the README.
+
 ### Changed
 - Updated development and CI to OMP 19.7.0 and Claude Agent SDK 0.3.350.
 - Updated for OMP 19.6.1 and Claude Agent SDK 0.3.347 (Claude Code 2.1.347); development and CI now run against them.
