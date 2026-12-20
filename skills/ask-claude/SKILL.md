@@ -39,7 +39,7 @@ Only after step 2 (the task text needs the id), call the `task` tool once:
 
   > First read the current conversation with the read tool at `session://<id>?detail=result:normal`. That view cuts each tool output in the middle (`[… N chars omitted …]`). If the answer may be in a cut part, read that turn in full with `session://<id>?detail=full&turns=N` instead of guessing.
 
-If the call is refused because of `model`, call once more with the same agent and task, without `model`, setting the level by the `effort` rule in step 1. Do not switch to another agent or model, and do not call again for any other reason.
+If the call is refused because its `model` is "not approved" (for example by `task.perCallModelAllow`), call once more with the same agent and task, without `model`, setting the level by the `effort` rule in step 1. If it is refused because no available model matches `model`, do not call again: tell the user that Claude's model is not available in this session (signed out, excluded or disabled). Do not switch to another agent or model, and do not call again for any other reason.
 
 The agents are blocking, so the result comes back in the `task` call. If it comes back as a background job instead, wait for it.
 

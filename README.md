@@ -201,7 +201,7 @@ task:
 
 To change an agent's tools or prompt, put a file with the same `name` in `~/.omp/agent/agents/`: it overrides the plugin's.
 
-The skill and the agents load from the installed plugin (`omp plugin install`). `omp -e …/src/index.ts` loads only the extension file, so they aren't there in such a run. Tested on OMP 19.8.4: `session://`, plugin `agents/` folders and `task.perCallModel` may be missing from older 19.x releases.
+The skill and the agents load from the installed plugin (`omp plugin install`). `omp -e …/src/index.ts` loads only the extension file, so they aren't there in such a run. They need OMP 19.3.0 or later, like the rest of the package. `mcp: none` needs 19.4.9: older releases ignore it, so there the agents see every MCP server. `task.maxEffortByModel` needs 19.4.3. Tested live on 19.8.4. The older releases were checked by reading their source.
 
 ## Configuration
 
