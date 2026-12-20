@@ -172,7 +172,7 @@ AskClaude does not forward OMP's Skills & Rules section or resolve `skill://` an
 
 The plugin also ships an `ask-claude` skill and three task agents, `claude-opus`, `claude-sonnet` and `claude-haiku`. They do what AskClaude does without its tool, so they work with Hide Secrets on. Ask your current model *"ask Claude to review this plan"* or *"ask Claude haiku what we missed"*, or run `/skill:ask-claude`. The model starts one of these agents through OMP's `task` tool. The agent is an ordinary `claude-bridge` provider turn, so OMP applies its own outbound filters, Hide Secrets included, and Claude works only with OMP's tools and approvals.
 
-- **Read-only.** The agents get OMP's `read`, `find`, `grep`, `glob`, `ast_grep` and `web_search`, no MCP servers (`mcp: none`) and no skills, so they can't edit files or run commands with OMP's tools. Tools that other OMP extensions register still reach every subagent, and agent frontmatter can't remove them: if one of your extensions adds a tool that writes, Claude sees it too (its prompt tells it not to use one).
+- **Read-only.** The agents get OMP's `read`, `find`, `grep`, `glob`, `ast_grep` and `web_search`, no MCP servers (`mcp: none`, OMP 19.4.9+, see below) and no skills, so they can't edit files or run commands with OMP's tools. Tools that other OMP extensions register still reach every subagent, and agent frontmatter can't remove them: if one of your extensions adds a tool that writes, Claude sees it too (its prompt tells it not to use one).
 - **The whole conversation.** Claude reads the calling session through `session://<id>` (the id comes from `$PI_SESSION_ID`), with each tool output's head and tail, and opens a turn in full when the elided middle matters. Nothing is summarized for it.
 - **Model and level.** The family comes from the request (Opus by default) or from a `^claude-bridge/…` tag. A tag stays a pointer: the skill still uses the read-only agent, not the tag's full-tool `mN` agent. How the level is set depends on your OMP settings:
 
@@ -201,7 +201,7 @@ task:
 
 To change an agent's tools or prompt, put a file with the same `name` in `~/.omp/agent/agents/`: it overrides the plugin's.
 
-The skill and the agents load from the installed plugin (`omp plugin install`). `omp -e …/src/index.ts` loads only the extension file, so they aren't there in such a run. They need OMP 19.3.0 or later, like the rest of the package. `mcp: none` needs 19.4.9: older releases ignore it, so there the agents see every MCP server. `task.maxEffortByModel` needs 19.4.3. Tested live on 19.8.4. The older releases were checked by reading their source.
+The skill and the agents load from the installed plugin (`omp plugin install`). `omp -e …/src/index.ts` loads only the extension file, so they aren't there in such a run. Judging by OMP's source, they work from 19.3.0, like the rest of the package. `mcp: none` needs 19.4.9: older releases ignore the key, so there the agents may get your MCP servers' tools. `task.maxEffortByModel` needs 19.4.3. Tested live on 19.8.4.
 
 ## Configuration
 
