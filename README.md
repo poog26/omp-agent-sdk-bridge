@@ -152,7 +152,7 @@ Compaction summaries, titles and recaps also report their usage to OMP, so they 
 
 ## AskClaude tool
 
-AskClaude is unavailable unless OMP’s **Hide Secrets** (`secrets.enabled`) is `off` — OMP 19.4.2+ defaults it to `auto`, which also blocks delegation — or when the bridge cannot determine the calling session’s policy. This applies to isolated delegation too: its tool arguments can contain values OMP restored for local use.
+AskClaude is unavailable unless OMP’s **Hide Secrets** (`secrets.enabled`) is `off` — OMP 19.4.2+ defaults it to `auto`, which also blocks delegation — or when the bridge cannot determine the calling session’s policy. This applies to isolated delegation too: its tool arguments can contain values OMP restored for local use. The refusal points the model to the [`ask-claude` skill](#asking-claude-through-a-subagent-ask-claude-skill), which works with Hide Secrets on.
 
 Available whenever the active provider is **not** claude-bridge. Ask your current model to *"ask Claude to review this plan"*, *"ask Claude where auth is handled"*, and so on.
 

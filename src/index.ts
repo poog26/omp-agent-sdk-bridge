@@ -3366,7 +3366,7 @@ export default async function (pi: ExtensionAPI) {
 				const privacy = ctx.sessionManager && askPrivacy.get(ctx.sessionManager);
 				if (!privacy || !secretsOff(privacy)) {
 					return {
-						content: [{ type: "text" as const, text: "AskClaude is unavailable unless OMP’s Hide Secrets (`secrets.enabled`) is off, or when its policy cannot be determined. Delegation does not use OMP’s outbound secret filter." }],
+						content: [{ type: "text" as const, text: "AskClaude is unavailable unless OMP’s Hide Secrets (`secrets.enabled`) is off, or when its policy cannot be determined. Delegation does not use OMP’s outbound secret filter. To ask Claude anyway, use the `ask-claude` skill if it is available (read `skill://ask-claude`): it runs Claude as a read-only task agent that reads this conversation, with its context going through that filter." }],
 						details: { error: true },
 						isError: true,
 					};

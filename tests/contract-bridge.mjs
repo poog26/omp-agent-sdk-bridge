@@ -2353,6 +2353,7 @@ console.log("ok   in-memory OMP main, side, and shared delegation do not create 
 		await startBinding(other, ctx, Settings.isolated({ "secrets.enabled": mode }));
 		const blocked = await other.extensions[0].tools.get("AskClaude").definition.execute("mode", { prompt: "x", isolated: true }, undefined, undefined, ctx);
 		assert.match(blocked.content[0].text, /Hide Secrets/, `Hide Secrets "${mode}" blocks delegation`);
+		assert.match(blocked.content[0].text, /skill:\/\/ask-claude/, "the refusal points to the ask-claude skill");
 	}
 	const secret = "fixture-argument-secret";
 	const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
@@ -2365,6 +2366,7 @@ console.log("ok   in-memory OMP main, side, and shared delegation do not create 
 	for (const isolated of [false, true]) {
 		const result = await delegated.execute("private", { ...params, isolated }, undefined, undefined, ctx);
 		assert.match(result.content[0].text, /Hide Secrets/);
+		assert.match(result.content[0].text, /skill:\/\/ask-claude/);
 		assert.equal(queries.length, before, "neither history nor a restored tool argument reaches the SDK");
 		assert.deepEqual(readdirSync(projects, { recursive: true }).sort(), beforeFiles);
 	}
