@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.9] - 2026-12-21
+
 ### Added
 - Support Claude Opus 5.6 (`claude-opus-5-6`) and Claude Sonnet 5.6 (`claude-sonnet-5-6`) at 1M context, including supplemental catalog entries so they appear in `/model` immediately before OMP's own Anthropic catalog adds them.
 
