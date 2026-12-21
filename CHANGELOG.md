@@ -18,6 +18,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Updated for OMP 19.4.9; development and CI now run against it. No bridge changes were needed: the bridge already drops foreign reasoning rather than replaying it as text, which OMP 19.4.9 fixed for its own Anthropic provider.
 
 ### Fixed
+- Avoid a 400 resume loop when the last turn in a rebuilt session held only unreplayable thinking (from another provider, another model, or a turn cut off mid-thought) by dropping that content-free tail instead of emitting a placeholder. Ported from `elidickinson/pi-claude-bridge`; thanks to [@elidickinson](https://github.com/elidickinson) and [@vnetmx](https://github.com/vnetmx).
 - Apply effort changes on the running Claude query in saved and unsaved sessions, including when automatic reminders accompany tool results.
 - Preserve images when a mid-turn message needs replaying and avoid resuming from discarded thinking-only replies.
 - Report hidden thinking progress to OMP, recognize nested thinking-token counts, and stop idle refreshes when another query detects disallowed Extra Usage. Thanks to [@felixtremblay](https://github.com/felixtremblay/omp-agent-sdk-bridge/commit/7946669d) for these six improvements.
