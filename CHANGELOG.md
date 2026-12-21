@@ -6,7 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Support Claude Opus 5.6 (`claude-opus-5-6`) and Claude Sonnet 5.6 (`claude-sonnet-5-6`) at 1M context, including supplemental catalog entries so they appear in `/model` immediately before OMP's own Anthropic catalog adds them.
+
 ### Changed
+- Updated Claude Agent SDK to 0.3.354 (Claude Code 2.1.354).
 - README: OMP's idle compaction can't see the bridge's own cache refreshes, so it may compact a cache the bridge kept warm (can1357/oh-my-pi#22788).
 - Updated development and CI to OMP 19.8.6 and Claude Agent SDK 0.3.353 (Claude Code 2.1.353).
 - Updated for OMP 19.6.1 and Claude Agent SDK 0.3.347 (Claude Code 2.1.347); development and CI now run against them.
