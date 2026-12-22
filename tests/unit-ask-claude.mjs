@@ -7,7 +7,8 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const READ_ONLY = new Set(["read", "find", "grep", "glob", "ast_grep", "web_search"]);
 
 function frontmatter(file) {
-	const text = readFileSync(file, "utf8");
+	// Windows CI checkout writes CRLF, which would hide the frontmatter.
+	const text = readFileSync(file, "utf8").replace(/\r\n/g, "\n");
 	const match = /^---\n([\s\S]*?)\n---\n/.exec(text);
 	assert.ok(match, `${file} has frontmatter`);
 	const fields = {};
