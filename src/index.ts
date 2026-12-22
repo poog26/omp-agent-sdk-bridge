@@ -22,7 +22,7 @@ import { dirname, join, resolve } from "path";
 import { fileURLToPath } from "url";
 import { createHash, randomUUID } from "crypto";
 import { PROVIDER_ID, messageContentToText, convertPiMessages, isInvisibleReply, isProtectedThinking, thinkingRewriteAt } from "./convert.js";
-import { buildVariantModels, buildModels, claudeCodeModelId, parseVariantId, type LongContextSettings, resolveModel, withSupplementalModels } from "./models.js";
+import { buildVariantModels, buildModels, parseVariantId, resolveRuntime, TWO_HUNDRED_K_CONTEXT, type ClaudeCodeRuntimeModel, type LongContextSettings, resolveModel, withSupplementalModels } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
 import { isSideConversation } from "./side-conversation.js";
@@ -33,11 +33,11 @@ import { makePromptStream, userMessage } from "./prompt-stream.js";
 import { loadConfig, type Config, type ForwardSettings } from "./config.js";
 import { composeAppend, extractOmpPromptParts, isAgentPrompt } from "./omp-prompt.js";
 import { ensurePersonaStyle, type PersonaStyle } from "./persona-style.js";
-import { authRouteNotice, ccChildEnv, checkBillingRoute, promptCacheSeconds } from "./child-env.js";
+import { authRouteNotice, ccChildEnv, checkBillingRoute, outputTokenLimit, promptCacheSeconds } from "./child-env.js";
 import { planThinking, type ThinkingModel, type ThinkingPlan } from "./effort.js";
 import { askClaudeToolPolicy, resolveAskClaudeMode, type AskClaudeMode } from "./askclaude-tools.js";
 import { jsonSchemaToZodSchema } from "./typebox-to-zod.js";
-import { applyClaudeUsage, type UsageTarget } from "./usage.js";
+import { applyClaudeUsage, emptyUsage, ReplyUsage } from "./usage.js";
 import { idleWarmWorthIt, MAX_IDLE_WARMING_AGE_MS, subscriptionWarmingAction, warmDelayMs } from "./cache-warming.js";
 import { cacheReadableAt } from "./cache-settle.js";
 import { buildUsageReport, recordUsageObservation } from "./usage-report.js";
@@ -167,19 +167,23 @@ function longContextFor(settings: ProviderSettings): LongContextSettings {
 		plan: settings.plan ?? "pro",
 		longContextExtraUsage: settings.longContextExtraUsage ?? false,
 		contextWindow: settings.contextWindow ?? "auto",
+		disableOneMContext: process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT === "1",
 		forceTwoHundredK: settings.forceTwoHundredK,
 	};
 }
 
-function cliModelFor(model: { id: string }, { models, longContext }: ProviderBinding): string {
+function runtimeForModel(model: { id: string }, { models, longContext }: ProviderBinding): ClaudeCodeRuntimeModel {
 	const { baseId } = parseVariantId(model.id);
 	const catalogWindow = models.find((m) => m.id === baseId)?.contextWindow;
-	return claudeCodeModelId(model, longContext, catalogWindow);
+	return resolveRuntime(model.id, longContext, catalogWindow);
 }
 
-function childEnv(): NodeJS.ProcessEnv {
-	const { settings: providerSettings } = bridgeSession().provider;
-	return ccChildEnv({ billing: providerSettings.billing, clientApp: CLIENT_APP, promptCacheTtl: providerSettings.promptCacheTtl });
+function childEnv(runtime: ClaudeCodeRuntimeModel | undefined, maxOutputTokens?: number): NodeJS.ProcessEnv {
+	const { settings } = bridgeSession().provider;
+	return ccChildEnv({
+		billing: settings.billing, clientApp: CLIENT_APP, promptCacheTtl: settings.promptCacheTtl,
+		disableOneMContext: runtime?.servedWindow === TWO_HUNDRED_K_CONTEXT, maxOutputTokens,
+	});
 }
 
 interface StartedQuery {
@@ -202,7 +206,11 @@ function startQuery(args: Parameters<typeof query>[0], billing = bridgeSession()
 		if (typeof input === "string") yield userMessage(input);
 		else yield* input;
 	};
-	const sdkQuery = query(billing === "inherit" ? args : { ...args, prompt: gated() });
+	// Send inline settings over stdin, not the process command line.
+	const sdkQuery = query({
+		prompt: billing === "inherit" ? input : gated(),
+		options: { ...args.options, settingsDelivery: "initialize" },
+	});
 	let account: Promise<AccountInfo | undefined> | undefined;
 	const accountInfo = () => account ??= sdkQuery.accountInfo().catch(() => undefined);
 	const ready = billing === "inherit" ? undefined : accountInfo().then((info) => {
@@ -239,10 +247,12 @@ function startQuery(args: Parameters<typeof query>[0], billing = bridgeSession()
 //   includeGitInstructions: false keeps a git-status snapshot out of the cached
 //     system block, so commits and staging don't bust the prompt cache.
 const CLAUDE_MD_EXCLUDES = ["**/CLAUDE.md", "**/AGENTS.md", "**/.claude/rules/**"];
-function claudeSettings(opts: { gitInstructions?: boolean; outputStyle?: string } = {}) {
+function claudeSettings(opts: { gitInstructions?: boolean; outputStyle?: string; maxTokens?: number } = {}) {
 	const { settings: providerSettings } = bridgeSession().provider;
 	return {
 		claudeMdExcludes: CLAUDE_MD_EXCLUDES,
+		// User settings can override inherited environment variables.
+		...(opts.maxTokens === undefined ? {} : { env: { CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(opts.maxTokens) } }),
 		autoMemoryEnabled: providerSettings.autoMemoryEnabled ?? false,
 		...(providerSettings.claudeHooks ? {} : { disableAllHooks: true }),
 		...(opts.outputStyle ? { outputStyle: opts.outputStyle } : providerSettings.claudeOutputStyle ? {} : { outputStyle: "default" }),
@@ -275,8 +285,9 @@ function personaStyleFor(personality: string | undefined, forward: ForwardSettin
 	}
 }
 
-function thinkingOptions(plan: ThinkingPlan): { effort?: ThinkingPlan["effort"]; thinking?: { type: "disabled" } } {
+function thinkingOptions(plan: ThinkingPlan): Pick<SdkOptions, "effort" | "thinking"> {
 	if (plan.disabled) return { thinking: { type: "disabled" } };
+	if (plan.display) return { effort: plan.effort, thinking: { type: "adaptive", display: plan.display } };
 	return plan.effort ? { effort: plan.effort } : {};
 }
 
@@ -336,6 +347,7 @@ type SdkOptions = NonNullable<Parameters<typeof query>[0]["options"]>;
 interface WarmRecipe {
 	sessionKey: string;
 	model: string;
+	maxTokens?: number;
 	mirror: SessionState;
 	lastMessage: Context["messages"][number];
 	requestLength: number;
@@ -547,11 +559,6 @@ function extractUserPromptBlocks(messages: Context["messages"], replay = false):
 	return hasImage ? blocks : null;
 }
 
-function emptyUsage(): Usage {
-	return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
-}
-
 function newAssistantOutput(model: Model<any>, text: string, stopReason: AssistantMessage["stopReason"], errorMessage?: string): AssistantMessage {
 	return {
 		role: "assistant",
@@ -608,6 +615,10 @@ function oneShotPrompt(messages: Context["messages"]): string | ContentBlockPara
 }
 
 function resultErrorText(message: SDKMessage): string {
+	if (message.type === "result") {
+		const outcome = mapStopReason(message.stop_reason);
+		if (outcome.stop === "error" && outcome.discard) return outcome.error;
+	}
 	const result = message as SDKMessage & { subtype?: string; errors?: unknown; error?: unknown; result?: unknown };
 	if (Array.isArray(result.errors) && result.errors.length) return result.errors.map(String).join("\n");
 	if (typeof result.error === "string") return result.error;
@@ -734,7 +745,7 @@ async function runCacheWarm(
 			prompt: "Prompt-cache refresh sent automatically by the OMP bridge. No reply is needed.",
 			options: {
 				...recipe.options,
-				env: childEnv(),
+				env: childEnv(runtimeForModel(model, owner.provider), recipe.maxTokens),
 				mcpServers: buildMcpServers(recipe.mcpTools, toolContext),
 				hooks: denyToolHooks,
 				resume: recipe.mirror.sessionId,
@@ -823,6 +834,7 @@ async function runOneShot(
 	context: Context,
 	options: SimpleStreamOptions | undefined,
 	stream: AssistantMessageEventStream,
+	maxTokens: number | undefined,
 ): Promise<void> {
 	let sdkQuery: ReturnType<typeof query> | undefined;
 	let wasAborted = false;
@@ -835,28 +847,38 @@ async function runOneShot(
 	const owner = bridgeSession();
 	const { settings: providerSettings } = owner.provider;
 	owner.stopQueries.add(onAbort);
+	const usage = new ReplyUsage();
+	const startedAt = Date.now();
+	let resultUsage: Record<string, unknown> | undefined;
+	const finishUsage = (output: AssistantMessage) => {
+		if (usage.total) output.usage = usage.total;
+		else if (resultUsage) updateUsage(output, resultUsage, model);
+		else return;
+		const { input, output: generated, cacheRead, cacheWrite } = output.usage;
+		recordCall({ ts: startedAt, kind: "one-shot", model: model.id, input, output: generated, cacheRead, cacheWrite });
+	};
 
 	try {
 		const prompt = oneShotPrompt(context.messages);
 		if (typeof prompt === "string" && !prompt.trim()) throw new Error("claude-bridge: one-shot call has an empty prompt");
 		const cwd = (options as { cwd?: string } | undefined)?.cwd ?? process.cwd();
-		const cliModel = cliModelFor(model, owner.provider);
-		const thinking = planThinking(model as any, options ?? {});
+		const runtime = runtimeForModel(model, owner.provider);
+		const cliModel = runtime.cliModelId;
+		const thinking = planThinking(model, options ?? {});
 		const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
-		const extraArgs: Record<string, string | null> = {};
-		if (thinking.display) extraArgs["thinking-display"] = thinking.display;
 		debug(`one-shot: spawn model=${cliModel} registered=${model.id} msgs=${context.messages.length} effort=${thinking.effort ?? (thinking.disabled ? "off" : "default")} promptLength=${prompt.length}`);
 
 		const started = startQuery({
 			prompt: typeof prompt === "string" ? prompt : (async function* () { yield userMessage(prompt); })(),
 			options: {
 				cwd,
-				env: childEnv(),
+				env: childEnv(runtime, maxTokens),
 				tools: [],
+				includePartialMessages: true,
 				verbatimPrompts: true,
 				strictMcpConfig: true,
 				settingSources: [] as SettingSource[],
-				settings: claudeSettings(),
+				settings: claudeSettings({ maxTokens }),
 				skills: [],
 				persistSession: false,
 				// OMP's own system prompt for this call (e.g. the summarizer's), not the preset.
@@ -864,7 +886,6 @@ async function runOneShot(
 				model: cliModel,
 				maxTurns: 1,
 				...thinkingOptions(thinking),
-				...(Object.keys(extraArgs).length ? { extraArgs } : {}),
 				...(claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {}),
 				...makeCliDebugOptions("one-shot"),
 			},
@@ -882,32 +903,46 @@ async function runOneShot(
 		let finished = false;
 		let stopReason: "stop" | "length" = "stop";
 		let assistantStop: string | undefined;
+		let continued = false;
+		let exhausted = false;
 		let errorText: string | undefined;
-		// The call's usage: priced onto the result so OMP's stats count compaction and titles too.
-		let resultUsage: Record<string, unknown> | undefined;
-		const startedAt = Date.now();
 
 		for await (const message of sdkQuery) {
 			if (wasAborted) break;
-			if (message.type === "assistant" && !message.parent_tool_use_id) {
+			if (message.type === "stream_event" && !message.parent_tool_use_id) {
+				usage.observe(message, model, calculateCost);
+				if (message.event.type === "message_delta" && message.event.delta.stop_reason === "max_tokens") continued = true;
+			} else if (message.type === "assistant" && !message.parent_tool_use_id) {
+				if (message.error === "max_output_tokens") {
+					exhausted = true;
+					continue;
+				}
+				usage.observe(message, model, calculateCost);
 				assistantStop = message.message.stop_reason ?? assistantStop;
-				for (const block of (message as any).message?.content ?? []) {
-					if (block.type === "text" && typeof block.text === "string") assistantText += block.text;
+				for (const block of message.message.content) {
+					if (block.type === "text") assistantText += block.text;
 				}
 			} else if (message.type === "result") {
 				logServedContextWindow("one-shot", message, model);
-				if (isErrorResult(message)) errorText = resultErrorText(message);
-				else {
-					const stop = mapStopReason(message.stop_reason ?? assistantStop);
-					if (stop === "error" || stop === "toolUse") errorText = "Claude Code ended the one-shot request without an answer";
-					else {
-						finished = true;
-						stopReason = stop;
-						finalText = message.subtype === "success" ? message.result || assistantText : assistantText;
-					}
-				}
 				resultUsage = message.usage as unknown as Record<string, unknown>;
-				if (resultUsage) recordCall({ ts: startedAt, kind: "one-shot", model: model.id, ...tokensFromReport(resultUsage) });
+				if (exhausted && message.subtype === "success" && message.is_error) {
+					finished = true;
+					stopReason = "length";
+					break;
+				}
+				if (isErrorResult(message)) {
+					errorText = resultErrorText(message);
+					break;
+				}
+				const outcome = mapStopReason(message.stop_reason ?? assistantStop);
+				if (outcome.stop === "error") errorText = outcome.error;
+				else if (outcome.stop === "toolUse") errorText = "Claude Code ended the one-shot request without an answer";
+				else {
+					finished = true;
+					stopReason = outcome.stop;
+					// After an automatic continuation, result contains only the last fragment.
+					if (!continued && message.subtype === "success") finalText = message.result;
+				}
 			} else if (message.type === "rate_limit_event") {
 				const info = message.rate_limit_info;
 				limit = started.reportLimit(info, limit);
@@ -919,32 +954,29 @@ async function runOneShot(
 			}
 		}
 
-		if (wasAborted) {
-			stream.push({ type: "error", reason: "aborted", error: newAssistantOutput(model, "", "aborted", "Operation aborted") });
-			stream.end();
-			return;
-		}
+		const output = newAssistantOutput(model, "", stopReason);
+		finishUsage(output);
 		const text = finalText || assistantText;
-		if (errorText || !finished || (!text.trim() && stopReason !== "length")) {
-			const msg = explainRateLimitFailure(errorText ?? (!finished ? INCOMPLETE_STREAM : "Claude Code returned empty text"), limit);
-			debug("one-shot: error result");
-			const failed = newAssistantOutput(model, !finished && !errorText ? assistantText : "", "error", msg);
-			if (resultUsage) updateUsage(failed, resultUsage, model);
-			stream.push({ type: "error", reason: "error", error: failed });
+		if (wasAborted || errorText || !finished || (!text.trim() && stopReason !== "length")) {
+			output.stopReason = wasAborted ? "aborted" : "error";
+			output.errorMessage = wasAborted ? "Operation aborted" :
+				explainRateLimitFailure(errorText ?? (!finished ? INCOMPLETE_STREAM : "Claude Code returned empty text"), limit);
+			if (!wasAborted && !finished && !errorText && assistantText) output.content.push({ type: "text", text: assistantText });
+			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
 			return;
 		}
 		debug(`one-shot: done textLen=${text.length}`);
-		const done = newAssistantOutput(model, "", stopReason);
-		if (resultUsage) updateUsage(done, resultUsage, model);
-		stream.push({ type: "start", partial: done });
-		emitTextBlock(stream, done, text);
-		stream.push({ type: "done", reason: stopReason, message: done });
+		stream.push({ type: "start", partial: output });
+		emitTextBlock(stream, output, text);
+		stream.push({ type: "done", reason: stopReason, message: output });
 		stream.end();
 	} catch (err) {
 		const reason = wasAborted || options?.signal?.aborted ? "aborted" : "error";
 		const msg = reason === "aborted" ? "Operation aborted" : explainRateLimitFailure(errorMessage(err), limit);
-		stream.push({ type: "error", reason, error: newAssistantOutput(model, "", reason, msg) });
+		const failed = newAssistantOutput(model, "", reason, msg);
+		finishUsage(failed);
+		stream.push({ type: "error", reason, error: failed });
 		stream.end();
 	} finally {
 		owner.stopQueries.delete(onAbort);
@@ -1454,7 +1486,13 @@ function buildMcpServers(tools: Tool[], queryCtx: QueryContext): Record<string, 
 // Prices with OMP's own calculator (the one every other model's footer uses), so the
 // catalog's long-context tiers and cache-write TTLs apply here too.
 function updateUsage(output: AssistantMessage, usage: Record<string, unknown>, model: Model<any>): void {
-	const reasoning = applyClaudeUsage(output.usage as UsageTarget, usage, model, calculateCost);
+	applyClaudeUsage(output.usage, usage, model, calculateCost);
+	logUsage(output, model);
+}
+
+function logUsage(output: AssistantMessage, model: Model<any>): void {
+	if (!DEBUG) return;
+	const reasoning = output.usage.reasoningTokens;
 	const promptTokens = output.usage.input + output.usage.cacheRead + output.usage.cacheWrite;
 	const cachePct = promptTokens > 0 ? Math.round(output.usage.cacheRead / promptTokens * 100) : 0;
 	const reasoningText = reasoning != null ? ` reasoning=${reasoning}` : "";
@@ -1477,15 +1515,26 @@ function logServedContextWindow(label: string, message: SDKMessage, model: Model
 
 // --- Provider helpers: misc ---
 
-type BridgeStop = "stop" | "length" | "toolUse" | "error";
+type Outcome = { stop: "stop" | "length" | "toolUse" } | { stop: "error"; error: string; discard: boolean };
 
-function mapStopReason(reason: string | undefined): BridgeStop {
+function mapStopReason(reason: string | null | undefined): Outcome {
 	switch (reason) {
-		case "tool_use": return "toolUse";
+		case "tool_use": return { stop: "toolUse" };
 		case "max_tokens":
-		case "model_context_window_exceeded": return "length";
-		case "refusal": return "error";
-		default: return "stop";
+		case "model_context_window_exceeded": return { stop: "length" };
+		case "schema_enforcement_failed":
+			return { stop: "error", error: "Claude Code could not satisfy the output or tool schema; the response was discarded.", discard: true };
+		case "refusal": return { stop: "error", error: "Claude Code refused the request", discard: false };
+		default: return { stop: "stop" };
+	}
+}
+
+function setTurnStop(c: QueryContext, reason: string): void {
+	const outcome = mapStopReason(reason);
+	c.turnOutput!.stopReason = outcome.stop;
+	if (outcome.stop === "error") {
+		c.discardResponse = outcome.discard;
+		c.resultError = outcome.error;
 	}
 }
 
@@ -1524,7 +1573,7 @@ function finalToolArguments(json: string | undefined, input: unknown): Record<st
 }
 
 function rejectCaptureTool(c: QueryContext): void {
-	c.terminalToolTurn = true;
+	c.terminalTurn = true;
 	c.resultError = CAPTURE_TOOL_ERROR;
 }
 
@@ -1533,7 +1582,7 @@ function finishToolBatch(c: QueryContext): void {
 	if (c.toolsDisabled || output.stopReason === "length" || c.resultError || c.turnBlocks.some((block) =>
 		block.type === "toolCall" && block.index !== undefined)) {
 		output.content = output.content.filter((block) => block.type !== "toolCall");
-		c.terminalToolTurn = true;
+		c.terminalTurn = true;
 		if (c.toolsDisabled) c.resultError = SIDE_TOOL_ERROR;
 		else if (output.stopReason !== "length") c.resultError ??= "Claude Code returned incomplete or invalid tool arguments";
 		return;
@@ -1641,7 +1690,7 @@ function processStreamEvent(
 	model: Model<any>,
 	c: QueryContext,
 ): void {
-	if (!c.currentPiStream || !c.turnOutput) return;
+	if (!c.currentPiStream || !c.turnOutput || message.type !== "stream_event") return;
 	const event = (message as SDKMessage & { event: any }).event;
 
 	if (event?.type === "message_start") {
@@ -1659,11 +1708,8 @@ function processStreamEvent(
 		c.turnSawToolCall = false;
 		c.turnToolCallIds = [];
 		c.nextHandlerIdx = 0;
-		if (event.message?.usage) {
-			delete (c.turnOutput.usage as UsageTarget).cttl;
-			delete (c.turnOutput.usage as UsageTarget).reasoning;
-			updateUsage(c.turnOutput, event.message.usage, model);
-		}
+		const usage = c.replyUsage.observe(message, model, calculateCost);
+		if (usage) c.turnOutput.usage = usage;
 		return;
 	}
 
@@ -1757,10 +1803,13 @@ function processStreamEvent(
 	if (event?.type === "message_delta") {
 		if (event.delta?.stop_reason) {
 			c.streamedStop = true;
-			c.turnOutput.stopReason = mapStopReason(event.delta.stop_reason);
-			if (c.turnOutput.stopReason === "error") c.resultError = "Claude Code refused the request";
+			setTurnStop(c, event.delta.stop_reason);
 		}
-		if (event.usage) updateUsage(c.turnOutput, event.usage, model);
+		const usage = c.replyUsage.observe(message, model, calculateCost);
+		if (usage) {
+			c.turnOutput.usage = usage;
+			logUsage(c.turnOutput, model);
+		}
 		return;
 	}
 
@@ -1785,6 +1834,14 @@ function processAssistantMessage(message: Extract<SDKMessage, { type: "assistant
 	}
 	const stream = c.currentPiStream!;
 	const output = c.turnOutput!;
+	if (c.streamedStop && assistantMsg.id && assistantMsg.id !== c.streamResponseId) {
+		// A non-streamed continuation follows a completed response, not a cut-off stream to replace.
+		c.responseStart = c.turnBlocks.length;
+		c.streamedResponse = false;
+		c.streamedStop = false;
+		c.replacementPrefix = undefined;
+	}
+	if (assistantMsg.stop_reason != null) setTurnStop(c, assistantMsg.stop_reason);
 	if (c.streamedResponse) {
 		// The SDK emits each complete block before that block's stop event.
 		if (!assistantMsg.id || assistantMsg.id === c.streamResponseId) {
@@ -1808,10 +1865,6 @@ function processAssistantMessage(message: Extract<SDKMessage, { type: "assistant
 		output.content = output.content.filter((block, index) =>
 			block.type !== "toolCall" && (index < c.responseStart || !isProtectedThinking(block)));
 		clearOpenBlockIndices(c);
-	}
-	if (assistantMsg.stop_reason != null) {
-		output.stopReason = mapStopReason(assistantMsg.stop_reason);
-		if (output.stopReason === "error") c.resultError = "Claude Code refused the request";
 	}
 	c.turnToolCallIds = [];
 	c.nextHandlerIdx = 0;
@@ -1865,7 +1918,8 @@ function processAssistantMessage(message: Extract<SDKMessage, { type: "assistant
 			debug("processAssistantMessage: unhandled block type", block.type);
 		}
 	}
-	if (assistantMsg.usage) updateUsage(output, assistantMsg.usage as unknown as Record<string, unknown>, model);
+	const usage = c.replyUsage.observe(message, model, calculateCost);
+	if (usage) output.usage = usage;
 
 	if (c.turnSawToolCall) finishToolBatch(c);
 }
@@ -1888,6 +1942,7 @@ async function consumeQuery(
 	const { settings: providerSettings } = bridgeSession().provider;
 	let capturedSessionId: string | undefined;
 	let completed = false;
+	let exhausted = false;
 	const memory = queryCtx.memory;
 
 	for await (const message of sdkQuery) {
@@ -1920,6 +1975,11 @@ async function consumeQuery(
 			}
 			continue;
 		}
+		// Claude Code emits a synthetic API-error message after exhausting automatic continuations.
+		if (message.type === "assistant" && !message.parent_tool_use_id && message.error === "max_output_tokens") {
+			exhausted = true;
+			continue;
+		}
 		// Claude Code took in a steer: it no longer blocks closing the input.
 		if (message.type === "user" && "isReplay" in message && message.isReplay && message.uuid) {
 			if (queryCtx.pendingSteerUuids.delete(message.uuid)) completed = false;
@@ -1930,17 +1990,24 @@ async function consumeQuery(
 			const usage = meter.result(message.usage);
 			if (usage) {
 				recordCall({ ts: Date.now(), kind: usage.kind, model: model.id, ...usage.tokens });
-				if (usage.kind === "turn-summary" && queryCtx.currentPiStream && queryCtx.turnOutput) {
+				if (usage.kind === "turn-summary" && queryCtx.currentPiStream && queryCtx.turnOutput && !queryCtx.replyUsage.total) {
 					updateUsage(queryCtx.turnOutput, message.usage as unknown as Record<string, unknown>, model);
 				}
 			}
+			if (exhausted && message.subtype === "success" && message.is_error && queryCtx.turnOutput) {
+				queryCtx.turnOutput.stopReason = "length";
+				queryCtx.turnOutput.content = queryCtx.turnOutput.content.filter(block => block.type !== "toolCall");
+				queryCtx.terminalTurn = true;
+				break;
+			}
+			if (message.stop_reason != null && queryCtx.currentPiStream && queryCtx.turnOutput) setTurnStop(queryCtx, message.stop_reason);
 			// A result ends a turn, not necessarily the query: a queued steer or a
 			// later prompt in a nonpersistent conversation still needs open input.
 			const moreInput = queryCtx.pendingSteerUuids.size > 0 ||
 				(message.subtype === "success" && (message.queued_turn_count ?? 0) > 0);
 			if (isErrorResult(message) || (!moreInput && !memory)) queryCtx.promptStream?.end();
 			if (isErrorResult(message)) {
-				queryCtx.resultError = resultErrorText(message);
+				if (!queryCtx.discardResponse) queryCtx.resultError = resultErrorText(message);
 				debug(`consumeQuery: error result (${message.subtype})`);
 				break;
 			}
@@ -1961,9 +2028,8 @@ async function consumeQuery(
 				processAssistantMessage(message, model, customToolNameToPi, queryCtx);
 				break;
 			case "result":
-				if (message.stop_reason != null) queryCtx.turnOutput.stopReason = mapStopReason(message.stop_reason);
+				if (queryCtx.resultError) throw new Error(queryCtx.resultError);
 				const reason = queryCtx.turnOutput.stopReason;
-				if (reason === "error") throw new Error("Claude Code refused the request");
 				if (reason === "length") {
 					queryCtx.turnOutput.content = queryCtx.turnOutput.content.filter((block) => block.type !== "toolCall");
 				} else if (reason === "toolUse" || queryCtx.turnSawToolCall) {
@@ -2004,13 +2070,13 @@ async function consumeQuery(
 				debug("consumeQuery: unhandled SDK message type", message.type);
 				break;
 		}
-		if (queryCtx.terminalToolTurn) {
+		if (queryCtx.terminalTurn) {
 			sdkQuery.close();
 			break;
 		}
 	}
 	if ((!completed || (memory && !memory.idle && queryCtx.currentPiStream)) && !wasAborted() &&
-		!queryCtx.extraUsageBlocked && !queryCtx.terminalToolTurn && !queryCtx.resultError) {
+		!queryCtx.extraUsageBlocked && !queryCtx.terminalTurn && !queryCtx.resultError) {
 		queryCtx.resultError = INCOMPLETE_STREAM;
 	}
 	if (memory) memory.idle = false;
@@ -2152,7 +2218,7 @@ function streamClaudeAgentSdk(registration: BridgeSession, model: Model<any>, co
 		options.signal?.throwIfAborted();
 		// The SDK owns the wire payload. Until this hook identifies the owner,
 		// report only the OMP request, not another binding's effective CLI model.
-		const payload = owner ? { model: cliModelFor(model, owner.provider) } : { requestedModel: model.id };
+		const payload = owner ? { model: runtimeForModel(model, owner.provider).cliModelId } : { requestedModel: model.id };
 		await options.onPayload!(payload, model, options.signal);
 		options.signal?.throwIfAborted();
 		if (owner?.epoch !== dispatchEpoch) throw new Error("Session ended before dispatch");
@@ -2195,7 +2261,8 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const persistent = ctx?.sessionManager
 		? Boolean(ctx.sessionManager.getSessionFile())
 		: owner.isDetached && !options?.providerSessionState && !options?.onPayload;
-	if (options?.maxTokens !== undefined || options?.prewarm) {
+	// Older OMP warmers signal replay with maxTokens: 1 alone. Never run a stale replay as a normal prompt.
+	if (options?.cacheReplay || options?.maxTokens === 1 || options?.prewarm) {
 		const recipe = persistent && !sideRequest && !options.prewarm && options.maxTokens === 1
 			? readyWarmRecipe(owner, model) : undefined;
 		if (recipe?.sessionKey === sessionKey && recipe.lastMessage === lastMsg && recipe.requestLength === context.messages.length &&
@@ -2212,8 +2279,9 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 			void runCacheWarm(model, recipe, options.signal, stream);
 			return stream;
 		}
-		throw new Error("claude-bridge: Claude Agent SDK cannot enforce an output token cap (maxTokens); no request was sent.");
+		throw new Error("claude-bridge: one-token requests are reserved for cache refresh. No matching saved conversation; no request was sent.");
 	}
+	const maxTokens = outputTokenLimit(options?.maxTokens);
 	// Utility calls own their system prompt. In-memory side turns can supply their
 	// snapshot as labelled input because they never need to execute tools.
 	const requestPrompt = context.systemPrompt;
@@ -2225,7 +2293,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	if (sideRequest ? !persistent : !isAgent) {
 		if (unsupportedChoice) throw new Error("claude-bridge: the Agent SDK cannot enforce a required or named tool choice.");
 		if (dispatch) await dispatch();
-		void runOneShot(model, context, options, stream);
+		void runOneShot(model, context, options, stream, maxTokens);
 		return stream;
 	}
 	const slot = sessionSlot(sessionKey);
@@ -2253,8 +2321,9 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	if (unsupportedChoice) {
 		throw new Error("claude-bridge: the Agent SDK cannot enforce a required or named tool choice.");
 	}
-	// Model, thinking mode, cwd, system prompt, and tools must match to keep a parked query.
-	const cliModel = cliModelFor(model, owner.provider);
+	// Effort can change on the live child. Changes to the rest of the plan require a replacement.
+	const runtime = runtimeForModel(model, owner.provider);
+	const cliModel = runtime.cliModelId;
 	const thinking = planThinking(model, options ?? {});
 	const cwd = options?.cwd ?? process.cwd();
 	const promptParts = hasProjectPrompt ? extractOmpPromptParts(requestPrompt) : { customText: systemPromptText(requestPrompt) };
@@ -2266,9 +2335,12 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const planFingerprint = callFingerprint(
 		[projectedAppend, usesOutputStyle ? promptParts.personality : undefined],
 		mcpTools,
-		[thinkingOptions(thinking), thinking.display],
+		thinkingOptions(thinking),
 	);
 	const runningPlan = resultCtx?.modelPlan;
+	if (runningPlan && !persistent && runningPlan.maxTokens !== maxTokens) {
+		throw new Error("claude-bridge: cannot change maxTokens in an unsaved tool round. Retry with the original limit.");
+	}
 	const steer = resultCtx ? toolRoundSteer(context.messages, resultStopIdx + 1) : null;
 	// OMP can rewrite the already-dispatched prefix, including a tool call,
 	// without changing its length or emitting a compaction stamp.
@@ -2278,6 +2350,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		!historyMatches(resultCtx.history, history, resultCtx.history.length) ||
 		resultCtx.toolAssistant !== history[resultCtx.history.length] ||
 		runningPlan?.cliModel !== cliModel ||
+		runningPlan.maxTokens !== maxTokens ||
 		runningPlan.thinking.disabled !== thinking.disabled ||
 		runningPlan.thinking.display !== thinking.display ||
 		(runningPlan.cwd !== undefined && runningPlan.cwd !== cwd) ||
@@ -2356,12 +2429,16 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 			model.id, cwd, choice === "none", thinking.disabled, thinking.display, promptParts, context.tools, providerSettings,
 		])).digest("hex") : undefined;
 	if (memoryKey) {
+		const start = trailingPromptStart(context.messages);
 		for (const active of activeQueryContexts) {
 			const memory = active.memory;
 			if (active.sessionKey !== sessionKey || !memory?.idle || active.aborted) continue;
+			if (start > 0 && active.modelPlan?.maxTokens !== maxTokens) {
+				throw new Error("claude-bridge: cannot change maxTokens in an unsaved conversation. Retry with the original limit.");
+			}
 			if (memory.requestKey === memoryKey && lastMsgRole === "user" &&
 				historyRewriteAt <= active.historyRewriteAt && history.length > active.history.length + 1 &&
-				trailingPromptStart(context.messages) === active.history.length + 1 &&
+				start === active.history.length + 1 &&
 				historyMatches(active.history, history, active.history.length) &&
 				memory.finalAssistant === history[active.history.length]) {
 				const content = extractUserPromptBlocks(context.messages) ?? extractUserPrompt(context.messages);
@@ -2394,7 +2471,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const queryCtx = new QueryContext();
 	queryCtx.sessionKey = sessionKey;
 	queryCtx.autoLearnCapture = autoLearnCapture;
-	queryCtx.modelPlan = { cliModel, thinking, cwd, systemKey: planFingerprint.system, toolsKey: planFingerprint.tools };
+	queryCtx.modelPlan = { cliModel, thinking, maxTokens, cwd, systemKey: planFingerprint.system, toolsKey: planFingerprint.tools };
 	if (replacement) {
 		const mirror = slot.s;
 		if (mirror) slot.s = { ...mirror, needsRebuild: true, forceRotate: true, completed: false };
@@ -2426,7 +2503,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	let syncResult: SyncResult;
 	let env: NodeJS.ProcessEnv;
 	try {
-		env = childEnv();
+		env = childEnv(runtime, maxTokens);
 		if (persistent) {
 			syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, sessionKey, replacement !== undefined, history, forkSource);
 		} else {
@@ -2488,8 +2565,6 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	// is how the bridge knows a steer was consumed and the input may be closed.
 	const extraArgs: Record<string, string | null> = { model: cliModel, "replay-user-messages": null };
 	if (strictMcpConfigEnabled) extraArgs["strict-mcp-config"] = null;
-	// Opus 4.7+ default thinking.display to "omitted" (empty thinking text in the stream).
-	if (thinking.display) extraArgs["thinking-display"] = thinking.display;
 
 	const queryOptions: NonNullable<Parameters<typeof query>[0]["options"]> = {
 		cwd,
@@ -2509,7 +2584,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		// and apiKeyHelper, and non-interactive Claude Code trusts the workspace, so they
 		// would run with no prompt. ~/.claude/settings.json keeps env/apiKeyHelper.
 		settingSources: ["user"] as SettingSource[],
-		settings: claudeSettings({ outputStyle: personaStyle?.outputStyle }),
+		settings: claudeSettings({ outputStyle: personaStyle?.outputStyle, maxTokens }),
 		...(personaStyle ? { plugins: [{ type: "local" as const, path: personaStyle.pluginPath, skipMcpDiscovery: true }] } : {}),
 		systemPrompt: {
 			type: "preset", preset: "claude_code",
@@ -2534,7 +2609,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	queryCtx.fingerprint = callFingerprint(
 		[systemPromptAppend, personaStyle ? promptParts.personality : undefined],
 		mcpTools,
-		[thinkingOptions(thinking), thinking.display],
+		thinkingOptions(thinking),
 	);
 	const newTurnMeter = (sync: SyncPath) => new QueryMeter((index, startedAt, tokens, aborted) => {
 		const heldMs = queryCtx.heldMs;
@@ -2688,7 +2763,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 				// trustworthy continuation, so the next turn rebuilds from OMP's history.
 				if (slot.s?.sessionId === queryCtx.mirrorSessionId) slot.s = {
 					...slot.s, completed: false, needsRebuild: true,
-					forceRotate: queryCtx.extraUsageBlocked || queryCtx.resultError === INCOMPLETE_STREAM || queryCtx.terminalToolTurn,
+					forceRotate: queryCtx.extraUsageBlocked || queryCtx.resultError === INCOMPLETE_STREAM || queryCtx.terminalTurn,
 				};
 				queryCtx.deferredUserMessages = [];
 				teardown();
@@ -2696,7 +2771,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 				return;
 			}
 
-			if (queryCtx.terminalToolTurn) {
+			if (queryCtx.terminalTurn) {
 				if (slot.s?.sessionId === queryCtx.mirrorSessionId) slot.s = { ...slot.s, needsRebuild: true, forceRotate: true, completed: false };
 				teardown();
 				finalizeCurrentStream(queryCtx, "length");
@@ -2727,7 +2802,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 						queryCtx.turnSawToolCall = false;
 						queryCtx.turnToolCallIds = [];
 						queryCtx.nextHandlerIdx = 0;
-						queryCtx.terminalToolTurn = false;
+						queryCtx.terminalTurn = false;
 						queryCtx.turnOutput.stopReason = "stop";
 					} else {
 						queryCtx.resetTurnState(model);
@@ -2764,7 +2839,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 						if (queryCtx.extraUsageBlocked || queryCtx.resultError) {
 							throw new Error(queryCtx.resultError ?? EXTRA_USAGE_STOP_MESSAGE);
 						}
-						if (queryCtx.terminalToolTurn) {
+						if (queryCtx.terminalTurn) {
 							if (slot.s?.sessionId === queryCtx.mirrorSessionId) slot.s = { ...slot.s, needsRebuild: true, forceRotate: true, completed: false };
 							teardown();
 							finalizeCurrentStream(queryCtx, "length");
@@ -2817,10 +2892,10 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 				// Do not retain the child environment or live MCP handlers in a recipe.
 				const { env: _env, resume: _resume, sessionId: _id, mcpServers: _mcp, stderr: _stderr,
 					debug: _debug, debugFile: _file, extraArgs: { "replay-user-messages": _replay, ...warmArgs } = {}, ...base } = queryOptions;
-				const recipe: WarmRecipe = { sessionKey, model: model.id, mirror, lastMessage: lastRequestMessage,
+				const recipe: WarmRecipe = { sessionKey, model: model.id, maxTokens, mirror, lastMessage: lastRequestMessage,
 					requestLength: queryCtx.history.length, mcpTools: noTools ? [] : mcpTools,
 					personality: personaStyle ? promptParts.personality : undefined,
-					options: { ...base, effort: queryCtx.modelPlan!.thinking.effort, extraArgs: warmArgs }, onSubscription };
+					options: { ...base, ...thinkingOptions(queryCtx.modelPlan!.thinking), extraArgs: warmArgs }, onSubscription };
 				owner.warmRecipe = recipe;
 				scheduleBridgeWarm(owner, model, recipe);
 			}
@@ -2871,7 +2946,10 @@ function failTurn(queryCtx: QueryContext, sessionKey: string, msg: string): void
 		// limit would end the turn instead of waiting for the reset. Drop the
 		// refusal's own text so the failed turn has no content, like Codex's; real
 		// partial work that is not part of the message stays in the transcript.
-		if (planLimit || queryCtx.turnSawToolCall) {
+		if (queryCtx.discardResponse) {
+			// Only the failed response is invalid. A queued steer may follow a complete reply.
+			queryCtx.turnOutput.content.splice(queryCtx.responseStart);
+		} else if (planLimit || queryCtx.turnSawToolCall) {
 			queryCtx.turnOutput.content = queryCtx.turnOutput.content.filter(
 				(block) => block.type !== "toolCall" && !(planLimit && block.type === "text" && msg.includes(block.text.trim())),
 			);
@@ -2920,7 +2998,8 @@ async function promptAndWait(
 	const requestedModel = options.model ?? "opus";
 	const model = resolveModel(owner.provider.models, requestedModel);
 	const modelId = model?.id ?? requestedModel;
-	const cliModel = model ? cliModelFor(model, owner.provider) : modelId;
+	const runtime = model ? runtimeForModel(model, owner.provider) : undefined;
+	const cliModel = runtime?.cliModelId ?? modelId;
 
 	// Shared mode: give Claude OMP's current history. Synced into a mirror of its own
 	// (never the provider's: AskClaude only runs when another provider is active, so
@@ -2945,7 +3024,6 @@ async function promptAndWait(
 	const thinking = planThinking(model ?? {}, { reasoning: options.thinking });
 	const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
 	const extraArgs: Record<string, string | null> = { "strict-mcp-config": null, model: cliModel };
-	if (thinking.display) extraArgs["thinking-display"] = thinking.display;
 
 	debug("askClaude:",
 		`mode=${mode} model=${modelId} cliModel=${cliModel} effort=${thinking.effort ?? (thinking.disabled ? "off" : "default")}`,
@@ -2956,7 +3034,7 @@ async function promptAndWait(
 		prompt,
 		options: {
 			cwd,
-			env: childEnv(),
+			env: childEnv(runtime),
 			tools: policy.tools,
 			verbatimPrompts: true,
 			permissionMode: policy.permissionMode,
@@ -2986,7 +3064,9 @@ async function promptAndWait(
 
 	let responseText = "";
 	let assistantText = "";
-	let finalReason: BridgeStop = "stop";
+	let finalReason: string | undefined;
+	let continued = false;
+	let exhausted = false;
 	let sdkMessageCount = 0;
 	let textDeltaCount = 0;
 	let resultSubtype: string | undefined;
@@ -3014,7 +3094,12 @@ async function promptAndWait(
 							responseText += event.delta.text;
 							textDeltaCount++;
 						} else if (event?.type === "message_delta" && event.delta?.stop_reason) {
-							finalReason = mapStopReason(event.delta.stop_reason);
+							finalReason = event.delta.stop_reason;
+							if (finalReason === "max_tokens") continued = true;
+							if (finalReason === "tool_use") {
+								continued = false;
+								assistantText = responseText = "";
+							}
 						}
 					}
 					if (event?.type === "content_block_start" && event.content_block?.type === "tool_use") {
@@ -3023,8 +3108,12 @@ async function promptAndWait(
 					break;
 				}
 				case "assistant": {
+					if (!message.parent_tool_use_id && message.error === "max_output_tokens") {
+						exhausted = true;
+						break;
+					}
 					if (!message.parent_tool_use_id && message.message?.stop_reason != null) {
-						finalReason = mapStopReason(message.message.stop_reason);
+						finalReason = message.message.stop_reason;
 					}
 					for (const block of message.message?.content ?? []) {
 						if (block.type === "text" && !message.parent_tool_use_id) assistantText += block.text;
@@ -3050,10 +3139,11 @@ async function promptAndWait(
 						debug(`askClaude: result usage: in=${r.usage.input_tokens} out=${r.usage.output_tokens} cacheRead=${r.usage.cache_read_input_tokens ?? 0} cacheWrite=${r.usage.cache_creation_input_tokens ?? 0} turns=${r.num_turns ?? "?"}`);
 						recordCall({ ts: Date.now(), kind: "askclaude", model: cliModel, ...tokensFromReport(r.usage) });
 					}
+					if (exhausted && message.subtype === "success" && message.is_error) throw new Error("AskClaude reply was truncated");
 					if (isErrorResult(message)) failure ??= resultErrorText(message);
 					else if (message.subtype === "success") {
-						if (message.stop_reason != null) finalReason = mapStopReason(message.stop_reason);
-						responseText = message.result || assistantText || responseText;
+						if (message.stop_reason != null) finalReason = message.stop_reason;
+						responseText = (!continued && message.result) || assistantText || responseText;
 					}
 					break;
 				}
@@ -3064,8 +3154,9 @@ async function promptAndWait(
 		if (signal?.aborted || epoch !== owner.epoch) throw new Error("AskClaude cancelled");
 		if (failure) throw new Error(failure);
 		if (resultSubtype !== "success") throw new Error(INCOMPLETE_STREAM);
-		if (finalReason === "length") throw new Error("AskClaude reply was truncated");
-		if (finalReason === "error") throw new Error("Claude Code refused the AskClaude request");
+		const outcome = mapStopReason(finalReason);
+		if (outcome.stop === "length") throw new Error("AskClaude reply was truncated");
+		if (outcome.stop === "error") throw new Error(outcome.error);
 		return responseText;
 	} catch (error) {
 		if (signal?.aborted || epoch !== owner.epoch) throw new Error("AskClaude cancelled");

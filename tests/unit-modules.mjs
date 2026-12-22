@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { authRouteNotice, ccChildEnv } from "../src/child-env.ts";
+import { authRouteNotice, ccChildEnv, outputTokenLimit } from "../src/child-env.ts";
 import { effortFor, planThinking } from "../src/effort.ts";
 import { askClaudeToolPolicy, resolveAskClaudeMode, READ_ONLY_TOOLS } from "../src/askclaude-tools.ts";
 import { composeAppend, extractOmpPromptParts, isAgentPrompt } from "../src/omp-prompt.ts";
@@ -80,16 +80,27 @@ test("tool input streams as Claude writes it unless the user opted out", () => {
 // checked against code.claude.com/docs/en/env-vars or the Agent SDK's own docs.
 const DOCUMENTED_CHILD_ENV = new Set([
 	"ENABLE_CLAUDEAI_MCP_SERVERS", "DISABLE_AUTO_COMPACT", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
-	"CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS", "CLAUDE_AGENT_SDK_CLIENT_APP",
+	"CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS", "CLAUDE_AGENT_SDK_CLIENT_APP", "CLAUDE_CODE_DISABLE_1M_CONTEXT",
+	"CLAUDE_CODE_MAX_OUTPUT_TOKENS",
 	"CLAUDE_CODE_PROMPT_CACHE_TTL", "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL", "CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING",
 ]);
 
 test("the bridge sets only Claude Code variables that Anthropic documents", () => {
 	for (const billing of ["inherit", "subscription", "apiKey"]) {
-		const env = ccChildEnv({ billing, clientApp: "omp-agent-sdk-bridge/1.0.0" }, billing === "apiKey" ? { ANTHROPIC_API_KEY: "sk" } : {});
+		const env = ccChildEnv({ billing, clientApp: "omp-agent-sdk-bridge/1.0.0", disableOneMContext: true, maxOutputTokens: 256 }, billing === "apiKey" ? { ANTHROPIC_API_KEY: "sk" } : {});
 		const added = Object.keys(env).filter((k) => k !== "ANTHROPIC_API_KEY");
 		assert.deepEqual(added.filter((k) => !DOCUMENTED_CHILD_ENV.has(k)), [], billing);
 	}
+});
+
+test("an OMP response limit never raises a smaller inherited output limit", () => {
+	const parent = { CLAUDE_CODE_MAX_OUTPUT_TOKENS: "128" };
+	assert.equal(outputTokenLimit(1024, parent), 128);
+	assert.equal(outputTokenLimit(64, parent), 64);
+	assert.equal(outputTokenLimit(64, { CLAUDE_CODE_MAX_OUTPUT_TOKENS: "invalid" }), 64);
+	assert.equal(ccChildEnv({ maxOutputTokens: outputTokenLimit(64, parent) }, parent).CLAUDE_CODE_MAX_OUTPUT_TOKENS, "64");
+	assert.equal(ccChildEnv({}, parent).CLAUDE_CODE_MAX_OUTPUT_TOKENS, "128");
+	for (const limit of [0, -2, 1.5, NaN, Infinity]) assert.throws(() => outputTokenLimit(limit, parent), /positive integer/);
 });
 
 test("building the child env never mutates the parent env", () => {
