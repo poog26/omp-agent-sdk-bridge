@@ -116,8 +116,18 @@ export function convertPiMessages(
 	let afterAssistant = 0;
 	let toolResults: ToolResultBlock[] | undefined;
 	const replayModel = modelId?.replace(/\[1m\]$/, "");
+	// The last assistant message that can land as a content-free tail and make
+	// every resume request 400. Invisible completed thinking-only replies are
+	// skipped below, so they never land at the tail.
+	let lastAssistantIdx = -1;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const m = messages[i];
+		if (m.role !== "assistant" || isInvisibleReply(m)) continue;
+		lastAssistantIdx = i;
+		break;
+	}
 
-	for (const msg of messages) {
+	for (const [msgIndex, msg] of messages.entries()) {
 		const marker = thinkingRewriteAt(msg);
 		if (marker !== undefined) rewriteAt = Math.max(rewriteAt, marker);
 		// OMP 18 "developer" messages (auto-continue, injected notes) have no Claude Code
@@ -156,7 +166,14 @@ export function convertPiMessages(
 					blocks.push({ type: "tool_use", id: replayId(block.id), name: toolName, input: block.arguments ?? {} });
 				}
 			}
-			if (!blocks.length) blocks.push({ type: "text", text: "[incompatible content omitted]" });
+			// Filtering can leave nothing at the tail when the last turn held only
+			// thinking we cannot replay (foreign provider, unsigned mid-thought abort,
+			// or incompatible model), which Anthropic rejects in a 400 loop. Drop that
+			// tail instead of emitting a placeholder; earlier turns keep their slot.
+			if (!blocks.length) {
+				if (msgIndex === lastAssistantIdx && content.some((block) => block.type === "thinking" || block.type === "redactedThinking")) continue;
+				blocks.push({ type: "text", text: "[incompatible content omitted]" });
+			}
 			// cc-session-io's types omit redacted_thinking, but import and JSONL
 			// serialization pass all assistant blocks through unchanged.
 			anthropicMessages.push({ role: "assistant", content: blocks as SessionMessage["content"] });

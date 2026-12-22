@@ -71,19 +71,19 @@ omp plugin install ./omp-agent-sdk-bridge
 Then:
 
 1. Log in to Claude Code once: run `claude` in a terminal and type `/login`. The bridge uses Claude Code's login, not OMP's `/login`.
-2. In OMP, pick a `claude-bridge/…` model with `/model`, e.g. `claude-bridge/claude-opus-5-5`.
+2. In OMP, pick a `claude-bridge/…` model with `/model`, e.g. `claude-bridge/claude-opus-5-6`.
 
-To try it without installing: `omp -e /path/to/omp-agent-sdk-bridge/src/index.ts --model claude-bridge/claude-sonnet-5-5`.
+To try it without installing: `omp -e /path/to/omp-agent-sdk-bridge/src/index.ts --model claude-bridge/claude-sonnet-5-6`.
 
 ## Models and context windows
 
-The picker follows OMP's Anthropic catalog. OMP refreshes that catalog daily, and the bridge builds the picker from the refreshed list when OMP loads it, so a new Claude model appears the next time OMP starts after the refresh that found it, without waiting for an OMP or bridge release. Dated snapshot ids are hidden, and so is Mythos (not served to claude.ai plans; set `provider.excludeModels: []` to show it).
+The picker follows OMP's Anthropic catalog (with supplemental entries for newly released models the pinned SDK already serves before OMP's catalog adds them). OMP refreshes that catalog daily, and the bridge builds the picker from the refreshed list when OMP loads it, so a new Claude model appears the next time OMP starts after the refresh that found it, without waiting for an OMP or bridge release. Dated snapshot ids are hidden, and so is Mythos (not served to claude.ai plans; set `provider.excludeModels: []` to show it).
 
 Newer models have 1M included on every plan, so they get **one entry**, at 1M and under the model's plain name. A separate 200K entry would only compact earlier, and OMP's own compaction threshold (`compaction.thresholdTokens`) already does that for any model. A second entry appears only where the window is a real plan difference; there the plain id is the default, the other gets a `-1m` / `-200k` suffix, and both are labelled with their window, e.g. *Claude Opus 4.6 (200K)* and *Claude Opus 4.6 (1M)*:
 
 | Model | Picker entries |
 | --- | --- |
-| Fable 5 / 5.1 / 5.2, Opus 5.5 / 5 / 4.8, Sonnet 5.5 / 5, Haiku 5.5 | one, 1M (included on every plan) |
+| Fable 5 / 5.1 / 5.2, Opus 5.6 / 5.5 / 5 / 4.8, Sonnet 5.6 / 5.5 / 5, Haiku 5.5 | one, 1M (included on every plan) |
 | Opus 4.7 | one, 1M (Claude Code serves no 200K runtime for it) |
 | Opus 4.6 | 200K + `-1m`; 1M is the default on Max (`plan: "max"`) or with `longContextExtraUsage` |
 | Sonnet 4.6 | 200K + `-1m`; 1M is the default with `longContextExtraUsage` |

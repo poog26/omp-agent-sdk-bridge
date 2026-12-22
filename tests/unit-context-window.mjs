@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
-	buildModels, buildVariantModels, claudeCodeModelId, effectiveWindow, parseVariantId, resolveModel,
+	buildModels, buildVariantModels, claudeCodeModelId, effectiveWindow, parseVariantId, resolveModel, withSupplementalModels,
 } from "../src/models.ts";
 
 // Shaped like OMP 18's Anthropic catalog entries (see getModels("anthropic")).
@@ -152,4 +152,23 @@ test("resolveModel also accepts already-registered picker variants", () => {
 	const model = resolveModel(variants, "claude-opus-4-6-1m");
 	assert.equal(model, variants.find((m) => m.id === "claude-opus-4-6-1m"));
 	assert.equal(claudeCodeModelId(model, settings()), "claude-opus-4-6[1m]");
+});
+
+test("withSupplementalModels adds Opus 5.6 and Sonnet 5.6 when absent and yields to OMP's catalog when present", () => {
+	const merged = buildModels(withSupplementalModels(CATALOG));
+	assert.equal(resolveModel(merged, "opus").id, "claude-opus-5-6");
+	assert.equal(resolveModel(merged, "sonnet").id, "claude-sonnet-5-6");
+	const variants = Object.fromEntries(buildVariantModels(merged, settings()).map((m) => [m.id, m]));
+	assert.equal(variants["claude-opus-5-6"].contextWindow, ONE_M);
+	assert.equal(variants["claude-opus-5-6"].name, "Claude Opus 5.6");
+	assert.equal(variants["claude-sonnet-5-6"].contextWindow, ONE_M);
+	assert.equal(variants["claude-sonnet-5-6"].name, "Claude Sonnet 5.6");
+	assert.equal(claudeCodeModelId({ id: "claude-opus-5-6" }, settings()), "claude-opus-5-6[1m]");
+	assert.equal(claudeCodeModelId({ id: "claude-sonnet-5-6" }, settings()), "claude-sonnet-5-6[1m]");
+
+	// When OMP's catalog already provides an entry, keep OMP's version.
+	const ompEntry = { id: "claude-opus-5-6", name: "Claude Opus 5.6 (OMP)", contextWindow: 1_000_000, maxTokens: 128_000, cost: { input: 9, output: 9, cacheRead: 1, cacheWrite: 1 } };
+	const withOmp = buildModels(withSupplementalModels([...CATALOG, ompEntry]));
+	assert.equal(withOmp.filter((m) => m.id === "claude-opus-5-6").length, 1);
+	assert.equal(withOmp.find((m) => m.id === "claude-opus-5-6").cost.input, 9);
 });

@@ -22,7 +22,7 @@ import { dirname, join, resolve } from "path";
 import { fileURLToPath } from "url";
 import { createHash, randomUUID } from "crypto";
 import { PROVIDER_ID, messageContentToText, convertPiMessages, isInvisibleReply, isProtectedThinking, thinkingRewriteAt } from "./convert.js";
-import { buildVariantModels, buildModels, claudeCodeModelId, parseVariantId, type LongContextSettings, resolveModel } from "./models.js";
+import { buildVariantModels, buildModels, claudeCodeModelId, parseVariantId, type LongContextSettings, resolveModel, withSupplementalModels } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
 import { isSideConversation } from "./side-conversation.js";
@@ -3118,7 +3118,7 @@ export default async function (pi: ExtensionAPI) {
 	debug(`load: ${CLIENT_APP} module=${moduleInstanceId}`);
 	const providerSettings: ProviderSettings = config.provider ?? {};
 	const longContext = longContextFor(providerSettings);
-	const models = buildModels(await liveAnthropicCatalog(), providerSettings.excludeModels);
+	const models = buildModels(withSupplementalModels(await liveAnthropicCatalog()), providerSettings.excludeModels);
 	// Display the actual cache lifetime Claude Code is told to use on either tier.
 	const cacheSeconds = promptCacheSeconds(providerSettings.promptCacheTtl);
 	const registeredModels = buildVariantModels(models, longContext)

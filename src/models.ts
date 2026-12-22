@@ -45,9 +45,11 @@ const MEASURED_ONE_M = new Set([
 	"claude-fable-5-2",
 	"claude-fable-5",
 	"claude-fable-5-1",
+	"claude-opus-5-6",
 	"claude-opus-5-5",
 	"claude-opus-5",
 	"claude-opus-4-8",
+	"claude-sonnet-5-6",
 	"claude-sonnet-5-5",
 	"claude-sonnet-5",
 	"claude-haiku-5-5",
@@ -129,6 +131,52 @@ function compareModels(a: string, b: string): number {
 
 /** Models hidden unless the user opts in: not generally served to claude.ai plans. */
 export const DEFAULT_EXCLUDED_MODELS = ["mythos"];
+
+/**
+ * Models already served by the pinned Claude Agent SDK that older OMP catalogs
+ * may not list yet. Merged only when OMP's Anthropic catalog omits the id, so
+ * OMP's own entry takes over automatically once its catalog updates.
+ */
+export const SUPPLEMENTAL_MODELS = [
+	{
+		id: "claude-opus-5-6",
+		name: "Claude Opus 5.6",
+		reasoning: true,
+		input: ["text", "image"] as ("text" | "image")[],
+		contextWindow: ONE_M_CONTEXT,
+		maxTokens: 128_000,
+		thinking: {
+			mode: "anthropic-adaptive",
+			efforts: ["low", "medium", "high", "xhigh", "max"],
+			supportsDisplay: true,
+			prefixBinding: true,
+		},
+		cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
+	},
+	{
+		id: "claude-sonnet-5-6",
+		name: "Claude Sonnet 5.6",
+		reasoning: true,
+		input: ["text", "image"] as ("text" | "image")[],
+		contextWindow: ONE_M_CONTEXT,
+		maxTokens: 128_000,
+		thinking: {
+			mode: "anthropic-adaptive",
+			efforts: ["low", "medium", "high", "xhigh", "max"],
+			supportsDisplay: true,
+			prefixBinding: true,
+		},
+		cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
+	},
+];
+
+export function withSupplementalModels<T extends { id: string }>(
+	catalog: T[],
+): Array<T | (typeof SUPPLEMENTAL_MODELS)[number]> {
+	const existing = new Set(catalog.map((m) => m.id));
+	const missing = SUPPLEMENTAL_MODELS.filter((m) => !existing.has(m.id));
+	return missing.length ? [...catalog, ...missing] : catalog;
+}
 
 export function buildModels<T extends { id: string; [key: string]: any }>(
 	catalog: T[],

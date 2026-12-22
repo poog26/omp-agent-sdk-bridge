@@ -1,6 +1,6 @@
 {
 	"name": "omp-agent-sdk-bridge",
-	"version": "0.11.8",
+	"version": "0.11.9",
 	"private": false,
 	"description": "Oh My Pi extension that runs Claude Code (via the official Claude Agent SDK) as an OMP model provider, forwarding OMP's persona, skills and context, with switchable 1M / 200K windows and an AskClaude delegation tool.",
 	"keywords": [
@@ -47,7 +47,7 @@
 	},
 	"type": "module",
 	"dependencies": {
-		"@anthropic-ai/claude-agent-sdk": "0.3.353",
+		"@anthropic-ai/claude-agent-sdk": "0.3.354",
 		"cc-session-io": "^0.4.0",
 		"change-case": "^5.4.4",
 		"zod": "^4.6.7"
