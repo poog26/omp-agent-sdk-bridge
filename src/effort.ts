@@ -12,7 +12,7 @@ const OMP_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"];
 
 export interface ThinkingModel {
 	reasoning?: boolean;
-	thinking?: { mode?: string; efforts?: readonly string[] };
+	thinking?: { mode?: string; efforts?: readonly string[]; requiresEffort?: boolean };
 	thinkingLevelMap?: Record<string, string | null | undefined>;
 }
 
@@ -57,9 +57,11 @@ export function effortFor(model: ThinkingModel, reasoning: string | undefined): 
 }
 
 export function planThinking(model: ThinkingModel, req: ThinkingRequest): ThinkingPlan {
-	if (req.disableReasoning || req.forceReasoningOff || req.reasoning === "off") return { disabled: true };
-	const effort = effortFor(model, req.reasoning);
+	const off = req.disableReasoning || req.forceReasoningOff || req.reasoning === "off";
+	if (off && !model.thinking?.requiresEffort) return { disabled: true };
+	const effort = effortFor(model, off ? "low" : req.reasoning);
 	if (!effort) return {};
-	// Opus 4.7+ default thinking.display to "omitted"; ask for summaries unless OMP hides them anyway.
-	return { effort, display: req.hideThinkingSummary ? "omitted" : "summarized" };
+	// Opus 4.5 accepts effort but not adaptive thinking.
+	if (model.thinking?.mode !== "anthropic-adaptive") return { effort };
+	return { effort, display: off || req.hideThinkingSummary ? "omitted" : "summarized" };
 }

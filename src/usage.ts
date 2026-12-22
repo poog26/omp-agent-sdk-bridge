@@ -3,6 +3,9 @@
 // model. The cost is an API-equivalent estimate: a subscription doesn't bill per token,
 // but it's the figure the same usage would cost on the API.
 
+import type { SDKAssistantMessage, SDKPartialAssistantMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { Usage } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
+
 export interface TokenPrice {
 	input: number;
 	output: number;
@@ -13,17 +16,11 @@ export interface TokenPrice {
 }
 
 /** Anything priced per million tokens: a registered model's `cost`, OMP's calculateCost. */
-export type PriceFn = (model: { cost: TokenPrice }, usage: UsageTarget) => unknown;
+export type PriceFn = (model: { cost: TokenPrice }, usage: Usage) => unknown;
 
-export interface UsageTarget {
-	input: number;
-	output: number;
-	cacheRead: number;
-	cacheWrite: number;
-	totalTokens: number;
-	cost: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
-	cttl?: { ephemeral5m?: number; ephemeral1h?: number };
-	reasoning?: number;
+export function emptyUsage(): Usage {
+	return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 }
 
 type Report = Record<string, unknown>;
@@ -38,7 +35,7 @@ function count(value: unknown): number | undefined {
  * Returns the reasoning-token count when Claude Code reports one.
  */
 export function applyClaudeUsage(
-	target: UsageTarget,
+	target: Usage,
 	report: Report,
 	model: { cost: TokenPrice },
 	price: PriceFn,
@@ -73,8 +70,67 @@ export function applyClaudeUsage(
 
 	const details = report.output_tokens_details as Report | null | undefined;
 	const reasoning = count(details?.thinking_tokens) ?? count(report.reasoning_tokens) ?? count(report.thinking_tokens);
-	if (reasoning !== undefined) target.reasoning = reasoning;
+	if (reasoning !== undefined) target.reasoningTokens = reasoning;
 	target.totalTokens = target.input + target.output + target.cacheRead + target.cacheWrite;
 	price(model, target);
 	return reasoning;
+}
+
+/** Sum separately priced responses without counting earlier prompts toward compaction. */
+function combinedUsage(prior: Usage, latest: Usage): Usage {
+	const total = { ...latest, cost: { ...latest.cost }, contextTokens: latest.totalTokens };
+	for (const key of ["input", "output", "cacheRead", "cacheWrite"] as const) {
+		total[key] += prior[key];
+		total.cost[key] += prior.cost[key];
+	}
+	total.totalTokens += prior.totalTokens;
+	total.cost.total += prior.cost.total;
+	if (prior.reasoningTokens !== undefined) total.reasoningTokens = (latest.reasoningTokens ?? 0) + prior.reasoningTokens;
+	if (prior.cttl) {
+		total.cttl = {
+			ephemeral5m: (latest.cttl?.ephemeral5m ?? 0) + (prior.cttl.ephemeral5m ?? 0),
+			ephemeral1h: (latest.cttl?.ephemeral1h ?? 0) + (prior.cttl.ephemeral1h ?? 0),
+		};
+	}
+	return total;
+}
+
+/** One OMP reply. Each Claude response reports cumulative snapshots of its own usage. */
+export class ReplyUsage {
+	private prior?: Usage;
+	private current?: Usage;
+	private id?: string;
+	private state?: "streaming" | "stopped" | "unstreamed";
+	total?: Usage;
+
+	observe(message: SDKPartialAssistantMessage | SDKAssistantMessage, model: { cost: TokenPrice }, price: PriceFn): Usage | undefined {
+		let report: unknown;
+		if (message.type === "assistant") {
+			const { id, usage } = message.message;
+			// A streamed block's assistant snapshot precedes the final message_delta.
+			if (!usage || message.error || (this.state !== "unstreamed" && this.state && (!id || id === this.id))) return;
+			if (id !== this.id) this.begin(id);
+			this.state = "unstreamed";
+			report = usage;
+		} else if (message.event.type === "message_start") {
+			this.begin(message.event.message?.id);
+			this.state = "streaming";
+			report = message.event.message?.usage;
+		} else if (message.event.type === "message_delta") {
+			if (message.event.delta?.stop_reason) this.state = "stopped";
+			report = message.event.usage;
+		}
+		if (!report) return;
+		const current = this.current ??= emptyUsage();
+		applyClaudeUsage(current, report as Report, model, price);
+		this.total = this.prior ? combinedUsage(this.prior, current) : current;
+		return this.total;
+	}
+
+	private begin(id: string | undefined): void {
+		// A second start before a stop replaces an interrupted attempt.
+		if (this.state === "stopped" || this.state === "unstreamed") this.prior = this.total;
+		this.current = undefined;
+		this.id = id;
+	}
 }
