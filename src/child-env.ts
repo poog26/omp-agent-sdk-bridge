@@ -119,7 +119,7 @@ function findEnvKey(env: NodeJS.ProcessEnv, name: string): string | undefined {
 	return found;
 }
 
-function getEnvValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
+export function getEnvValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
 	if (process.platform !== "win32") return env[name];
 	const upper = name.toUpperCase();
 	let bestKey: string | undefined;

@@ -6,7 +6,7 @@ import { effortFor, planThinking } from "../src/effort.ts";
 import { askClaudeToolPolicy, resolveAskClaudeMode, READ_ONLY_TOOLS } from "../src/askclaude-tools.ts";
 import { composeAppend, extractOmpPromptParts, isAgentPrompt } from "../src/omp-prompt.ts";
 import { convertPiMessages } from "../src/convert.ts";
-import { formatToolAction, shortPath } from "../src/askclaude-ui.ts";
+import { buildActionSummary, formatToolAction, shortPath } from "../src/askclaude-ui.ts";
 
 // --- child env ---
 
@@ -222,6 +222,13 @@ test("shortPath shortens Windows and POSIX paths", () => {
 	assert.equal(shortPath("C:\\proj\\src\\a.ts", "C:\\proj"), "src/a.ts");
 	assert.equal(shortPath("/home/me/proj/src/a.ts", "/home/me/proj"), "src/a.ts");
 	assert.equal(shortPath("D:\\x\\y\\z\\w.ts", "C:\\proj"), "z/w.ts");
+});
+
+test("action labels shorten paths against the given working directory", () => {
+	const call = (name) => ({ name, status: "complete", rawInput: { file_path: "/home/me/proj/src/deep/a.ts" } });
+	assert.equal(formatToolAction(call("Read"), "/home/me/proj"), "Read(src/deep/a.ts)");
+	assert.equal(buildActionSummary(new Map([["1", call("Read")], ["2", call("Edit")]]), "/home/me/proj"),
+		"Read(src/deep/a.ts); Edit(src/deep/a.ts)");
 });
 
 // --- OMP persona as Claude Code output style ---

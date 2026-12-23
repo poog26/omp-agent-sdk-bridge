@@ -33,7 +33,7 @@ import { makePromptStream, userMessage } from "./prompt-stream.js";
 import { loadConfig, type Config, type ForwardSettings } from "./config.js";
 import { composeAppend, extractOmpPromptParts, isAgentPrompt } from "./omp-prompt.js";
 import { ensurePersonaStyle, type PersonaStyle } from "./persona-style.js";
-import { authRouteNotice, ccChildEnv, checkBillingRoute, outputTokenLimit, promptCacheSeconds } from "./child-env.js";
+import { authRouteNotice, ccChildEnv, checkBillingRoute, getEnvValue, outputTokenLimit, promptCacheSeconds } from "./child-env.js";
 import { planThinking, type ThinkingModel, type ThinkingPlan } from "./effort.js";
 import { askClaudeToolPolicy, resolveAskClaudeMode, type AskClaudeMode } from "./askclaude-tools.js";
 import { jsonSchemaToZodSchema } from "./typebox-to-zod.js";
@@ -42,7 +42,7 @@ import { idleWarmWorthIt, MAX_IDLE_WARMING_AGE_MS, subscriptionWarmingAction, wa
 import { cacheReadableAt } from "./cache-settle.js";
 import { buildUsageReport, recordUsageObservation } from "./usage-report.js";
 import { buildActionSummary, type ToolCallState } from "./askclaude-ui.js";
-import { explainRateLimitFailure, isExtraUsage, isPlanLimitMessage, newRateLimitTracker, nextRateLimitStop, rateLimitNotice } from "./rate-limit.js";
+import { explainRateLimitFailure, isExtraUsage, isPlanLimitMessage, isPlanLimitRefusal, newRateLimitTracker, nextRateLimitStop, rateLimitNotice } from "./rate-limit.js";
 import { QueryMeter, detectMiss, formatReport, formatTokens, promptTokens, summarizeLedger, tokensFromReport, type Fingerprint, type LedgerEntry, type PrevCall, type SyncPath } from "./usage-ledger.js";
 import { appendLedger, readLedger, readUsageState, updateUsageState } from "./usage-storage.js";
 
@@ -1242,13 +1242,14 @@ function syncSharedSession(
 	const preserveId = previousSessionId !== undefined && !slot.s?.forceRotate && !replaceActiveQuery;
 	// A cold owner never adopts an ID another process might still be writing.
 	const targetId = preserveId ? previousSessionId : undefined;
+	const configDir = getEnvValue(process.env, "CLAUDE_CONFIG_DIR");
 	if (targetId) {
 		// Wipe prior jsonl + companion dir (no-op if nothing to wipe).
-		deleteSession(targetId, cwd, process.env.CLAUDE_CONFIG_DIR);
+		deleteSession(targetId, cwd, configDir);
 	}
 	const session = createSession({
 		projectPath: cwd,
-		claudeDir: process.env.CLAUDE_CONFIG_DIR,
+		claudeDir: configDir,
 		...(targetId ? { sessionId: targetId } : {}),
 		...(modelId ? { model: modelId } : {}),
 	});
@@ -1316,16 +1317,19 @@ function extendCleanSession(
 /** Delete a bridge-owned mirror after its SDK consumer has settled. */
 function removeMirror(sessionId: string, cwd: string): void {
 	const { sessions } = bridgeSession();
-	const configDir = process.env.CLAUDE_CONFIG_DIR;
-	try {
-		deleteSession(sessionId, cwd, configDir);
-	} catch {
-		// Windows can keep the file busy briefly after the SDK closes the process.
-		setTimeout(() => {
-			if ([...sessions.values()].some((state) => state.sessionId === sessionId)) return;
-			try { deleteSession(sessionId, cwd, configDir); } catch { debug(`could not remove temporary mirror ${sessionId.slice(0, 8)}`); }
-		}, 100).unref();
-	}
+	const configDir = getEnvValue(process.env, "CLAUDE_CONFIG_DIR");
+	// Windows can keep the file busy briefly after the SDK closes the process.
+	const delays = [100, 300, 1000];
+	const attempt = (retry: number): void => {
+		if (retry > 0 && [...sessions.values()].some((state) => state.sessionId === sessionId)) return;
+		try {
+			deleteSession(sessionId, cwd, configDir);
+		} catch {
+			if (retry < delays.length) setTimeout(() => attempt(retry + 1), delays[retry]).unref();
+			else debug(`could not remove temporary mirror ${sessionId.slice(0, 8)}`);
+		}
+	};
+	attempt(0);
 }
 
 /**
@@ -2149,7 +2153,16 @@ async function deliverToolResults(c: QueryContext, results: McpResult[], steer: 
 	if (hold > 0) {
 		const heldQuery = c.activeQuery;
 		debug(`provider: holding ${results.length} tool result(s) ${hold}ms until the cache write is readable`);
-		await new Promise<void>((resolve) => { setTimeout(resolve, hold); });
+		await new Promise<void>((resolve) => {
+			const finish = () => {
+				clearTimeout(timer);
+				if (c.cancelCacheHold === finish) c.cancelCacheHold = undefined;
+				resolve();
+			};
+			const timer = setTimeout(finish, hold);
+			c.cancelCacheHold = finish;
+			if (c.aborted || c.extraUsageBlocked) finish();
+		});
 		if (c.aborted || c.extraUsageBlocked || c.activeQuery !== heldQuery) {
 			debug("provider: query ended while tool results were held; dropping them");
 			return;
@@ -2649,6 +2662,10 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 			try {
 				checkBillingRoute("subscription", env, info);
 				onSubscription = true;
+				// A fast turn can build its warm recipe before accountInfo() resolves.
+				if (owner.warmRecipe?.sessionKey === sessionKey && warmRevision === owner.warmRevision) {
+					owner.warmRecipe.onSubscription = true;
+				}
 			} catch { /* unknown or non-subscription route: use OMP's rule */ }
 		});
 	}
@@ -2667,6 +2684,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const teardown = () => {
 		if (tornDown) return;
 		tornDown = true;
+		queryCtx.cancelCacheHold?.();
 		owner.stopQueries.delete(onAbort);
 		activeQueryContexts.delete(queryCtx);
 		setSignal(undefined);
@@ -2696,6 +2714,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const onAbort = () => {
 		wasAborted = true;
 		abortCtx.aborted = true;
+		abortCtx.cancelCacheHold?.();
 		promptStream.fail(new Error("Operation aborted"));
 		abortCtx.pendingSteerUuids.clear();
 		// Do not replay steers after cancellation.
@@ -2951,7 +2970,7 @@ function failTurn(queryCtx: QueryContext, sessionKey: string, msg: string): void
 			queryCtx.turnOutput.content.splice(queryCtx.responseStart);
 		} else if (planLimit || queryCtx.turnSawToolCall) {
 			queryCtx.turnOutput.content = queryCtx.turnOutput.content.filter(
-				(block) => block.type !== "toolCall" && !(planLimit && block.type === "text" && msg.includes(block.text.trim())),
+				(block) => block.type !== "toolCall" && !(planLimit && block.type === "text" && isPlanLimitRefusal(block.text, msg)),
 			);
 		}
 		queryCtx.turnOutput.stopReason = "error";
@@ -3510,7 +3529,7 @@ export default async function (pi: ExtensionAPI) {
 
 				const progressInterval = setInterval(() => {
 					const elapsed = ((Date.now() - start) / 1000).toFixed(0);
-					const summary = buildActionSummary(toolCalls);
+					const summary = buildActionSummary(toolCalls, cwd);
 					const status = summary ? `${elapsed}s — ${summary}` : `${elapsed}s — working...`;
 					onUpdate?.({
 						content: [{ type: "text", text: status }],
@@ -3533,7 +3552,7 @@ export default async function (pi: ExtensionAPI) {
 					if (signal?.aborted) throw new Error("AskClaude cancelled");
 					onUpdate?.({ content: [{ type: "text", text: "" }], details: {} });
 					const executionTime = Date.now() - start;
-					const actions = buildActionSummary(toolCalls);
+					const actions = buildActionSummary(toolCalls, cwd);
 
 					const text = actions
 						? `${responseText}\n\n[Claude actions: ${actions}]`

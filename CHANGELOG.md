@@ -22,6 +22,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Discard replies and tool calls when Claude reports `schema_enforcement_failed`, keeping any earlier steered replies and billed usage.
 - Report reasoning tokens onto OMP's `usage.reasoningTokens` field instead of `usage.reasoning`.
 - Thanks to [@felixtremblay](https://github.com/felixtremblay/omp-agent-sdk-bridge/commit/de815ed) for these fixes.
+- Keep usage ledger rows that could not be written and retry them with the next append, in order and without repeating rows already written (newest 500 per ledger).
+- Cancel the wait for a large prompt-cache write as soon as the turn is aborted or its query ends.
+- When a turn fails on a plan limit, drop only Claude Code's refusal text; short replies and replies that mention a session or plan limit stay in the transcript.
+- Retry deleting a temporary session mirror after 100 ms, 300 ms and 1 s when Windows still holds the file, instead of once.
+- Apply the Claude-plan cache-refresh rule when the login is confirmed only after a fast turn has finished.
+- Shorten AskClaude action paths against the session's working directory instead of the process's.
 
 ## [0.11.9] - 2026-12-21
 

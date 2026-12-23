@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { mock } from "bun:test";
+import * as fs from "node:fs";
+import { mock, spyOn } from "bun:test";
 import { createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -953,6 +954,19 @@ assert.equal(afterBlock.errorMessage, undefined);
 assert.equal(afterBlock.content.map((block) => block.text ?? "").join(""), "PLAN AVAILABLE AGAIN");
 console.log("ok   fresh queries recover from previous limit, upstream and Extra Usage errors");
 
+// Only the streamed refusal is dropped from a plan-limited turn. Real replies stay,
+// even when they are a fragment of the error text or mention a limit themselves.
+{
+	const refusal = "You've hit your session limit \u00b7 resets 11:30pm (Europe/Budapest)";
+	const kept = ["hit", "The session limit in auth.ts is 30 minutes."];
+	const blocks = [...kept, refusal].map((text) => ({ type: "text", text }));
+	const failed = await run([{ type: "assistant", message: { content: blocks } },
+		{ type: "result", subtype: "error_during_execution", is_error: true, errors: [refusal] }]);
+	assert.equal(failed.stopReason, "error");
+	assert.deepEqual(failed.content.map((block) => block.text), kept);
+}
+console.log("ok   a plan-limit failure drops the refusal text and keeps real replies");
+
 // OMP compacts between a tool call and its result. Claude must see the new
 // context, not keep growing the SDK query that issued the tool call.
 {
@@ -1082,6 +1096,7 @@ async function hostBinding(binding, manager, identity, settings = askSettings) {
 	await runner.emit({ type: "session_start" });
 	return {
 		runner,
+		binding,
 		options: {
 			cwd: manager.getCwd(),
 			sessionId: manager.getSessionId(),
@@ -1444,6 +1459,13 @@ console.log("ok   AskClaude does not spawn when cancelled, closes blocked work, 
 	assert.equal(result.content[0].text, "review complete\n\n[Claude actions: Review fixture notes]");
 }
 console.log("ok   malformed checklist entries don't interrupt AskClaude progress or its answer");
+{
+	const file_path = join(askContext.cwd, "src", "nested", "deep", "a.ts");
+	messages = [{ type: "assistant", message: { content: [{ type: "tool_use", id: "toolu_path", name: "Read", input: { file_path } }] } }, success("read it")];
+	const result = await ask.execute("paths", { prompt: "Read the fixture", isolated: true }, undefined, undefined, askContext);
+	assert.equal(result.content[0].text, "read it\n\n[Claude actions: Read(src/nested/deep/a.ts)]");
+}
+console.log("ok   AskClaude shortens action paths against the session's directory, not the process's");
 {
 	const { wrapRegisteredTool } = await import("@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper");
 	const manager = SessionManager.inMemory(agentDir);
@@ -1887,6 +1909,38 @@ console.log("ok   shared mirrors contain only real results as OMP journals an un
 }
 console.log("ok   tool results wait for a large cache write to be readable; an ended query receives nothing");
 
+// Aborting the turn ends the hold at once instead of leaving it on its 5s timer.
+{
+	const opts = { sessionId: "abort-during-cache-hold", cwd: agentDir };
+	messages = async function* (closed) {
+		for (const event of [
+			{ type: "message_start", message: { id: "msg_hold", usage: {
+				input_tokens: 2, cache_read_input_tokens: 0, cache_creation_input_tokens: 100_000, output_tokens: 1 } } },
+			{ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_hold", name: "mcp__custom-tools__read", input: {} } },
+			{ type: "content_block_stop", index: 0 },
+			{ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 10 } },
+			{ type: "message_stop" },
+		]) yield { type: "stream_event", event };
+		await closed;
+	};
+	const call = await registered.streamSimple(model, context, opts).result();
+	assert.equal(call.stopReason, "toolUse", call.errorMessage);
+	const logged = readFileSync(debugPath, "utf8").length;
+	const log = () => readFileSync(debugPath, "utf8").slice(logged);
+	const until = async (pattern, ms) => {
+		for (const end = Date.now() + ms; !pattern.test(log()) && Date.now() < end;) await Bun.sleep(5);
+		return pattern.test(log());
+	};
+	const controller = new AbortController();
+	const turn = registered.streamSimple(model, { ...context, messages: [...context.messages, call, toolResult("toolu_hold", "body")] },
+		{ ...opts, signal: controller.signal }).result();
+	assert.ok(await until(/holding 1 tool result/, 2000), "the tool result is held");
+	controller.abort();
+	assert.equal((await turn).stopReason, "aborted");
+	assert.ok(await until(/query ended while tool results were held/, 1000), "the abort releases the hold without waiting for its timer");
+}
+console.log("ok   an abort cancels a cache hold immediately");
+
 // A /btw side conversation resumes its own mirror on follow-ups, keeping what Claude
 // Code wrote there, until the main conversation it carries changes. One-off side
 // requests still drop their mirror.
@@ -1984,6 +2038,36 @@ console.log("ok   Auto-Learn captures fork the main mirror when their history ma
 	assert.equal(existsSync(sideFile), false, "continued side mirrors are removed");
 }
 console.log("ok   session switches drop side mirrors and retain ordinary mirrors");
+
+// Windows can keep a mirror busy for longer than one short retry.
+{
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const remove = fs.rmSync;
+	let file;
+	let refused = 0;
+	const spy = spyOn(fs, "rmSync").mockImplementation((path, ...args) => {
+		if (file === undefined || String(path) === file) {
+			file ??= String(path);
+			if (refused < 3) {
+				refused++;
+				throw Object.assign(new Error("busy"), { code: "EBUSY" });
+			}
+		}
+		return remove(path, ...args);
+	});
+	try {
+		await run([success("once")], { ...context, messages: [...answeredHistory("busy mirror"), ...context.messages] },
+			{ sessionId: "busy-main:side:one-off", parentSessionId: "busy-main", cwd: agentDir });
+		assert.equal(file, sessionPath(queries.at(-1).options.resume, agentDir), "the fixture refused the side mirror's deletion");
+		assert.equal(existsSync(file), true);
+		for (const end = Date.now() + 4000; existsSync(file) && Date.now() < end;) await Bun.sleep(20);
+		assert.equal(existsSync(file), false, "a mirror that stays busy past the first retry is still removed");
+		assert.equal(refused, 3);
+	} finally {
+		spy.mockRestore();
+	}
+}
+console.log("ok   a busy mirror is deleted by a later retry");
 const warmUsage = { type: "stream_event", event: { type: "message_start", message: { usage: {
 	input_tokens: 2, cache_read_input_tokens: 5000, cache_creation_input_tokens: 0, output_tokens: 1,
 } } } };
@@ -2399,9 +2483,9 @@ if (!ompWarmsBridge) {
 		{ type: "stream_event", event: { type: "message_stop" } },
 		success("turn"),
 	];
-	const turn = async (opts, written = 1_000_000) => {
+	const turn = async (opts, written = 1_000_000, provider = registered) => {
 		messages = turnFrames(written);
-		const result = await registered.streamSimple(priced, context, opts).result();
+		const result = await provider.streamSimple(priced, context, opts).result();
 		await new Promise(setImmediate);
 		assert.equal(result.stopReason, "stop", result.errorMessage);
 	};
@@ -2498,6 +2582,25 @@ if (!ompWarmsBridge) {
 		offSlot.fire();
 		await new Promise((resolve) => schedule(resolve, 50));
 		assert.equal(queries.length, offBefore, "cache warming off sends nothing");
+
+		// 100K tokens pays off on the plan's break-even rule but not on OMP's dollar floor, so
+		// a refresh shows that a login confirmed after the turn ended still reached its recipe.
+		writeFileSync(configPath, originalConfig);
+		const info = accountInfo;
+		const late = Promise.withResolvers();
+		const lateHost = await hostBinding(await bind(), SessionManager.create(agentDir, join(agentDir, "journal-bridge-warmer-late")));
+		runners.push(lateHost.runner);
+		const inherited = providerFor(lateHost.binding);
+		accountInfo = late.promise;
+		await turn(lateHost.options, 100_000, inherited);
+		const lateSlot = slots.at(-1);
+		accountInfo = info;
+		late.resolve(info);
+		await new Promise((resolve) => schedule(resolve, 20));
+		const lateBefore = queries.length;
+		messages = [warmUsage, warmThinking];
+		lateSlot.fire();
+		await settle(() => queries.length === lateBefore + 1);
 	} finally {
 		globalThis.setTimeout = schedule;
 		globalThis.clearTimeout = unschedule;

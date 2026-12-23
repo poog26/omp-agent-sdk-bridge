@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { explainClaudeError, explainPlanLimit, formatResetsAt, isExtraUsage, newRateLimitTracker, nextRateLimitStop, rateLimitNotice } from "../src/rate-limit.ts";
+import { explainClaudeError, explainPlanLimit, formatResetsAt, isExtraUsage, isPlanLimitRefusal, newRateLimitTracker, nextRateLimitStop, rateLimitNotice } from "../src/rate-limit.ts";
 
 // SDKRateLimitInfo units: utilization is a fraction 0..1, resetsAt is Unix seconds.
 const inAnHour = Math.floor(Date.now() / 1000) + 3600;
@@ -119,6 +119,17 @@ test("plan-limit errors without a usable reset still classify for OMP", () => {
 		const msg = explainPlanLimit(extraUsageStop, resetsAtMs, new Date());
 		assert.match(msg, /Claude usage limit reached — wait for the plan window to reset, then retry\./);
 		assert.doesNotMatch(msg, /~\d+ min/);
+	}
+});
+
+test("only the plan-limit refusal itself is treated as refusal text", () => {
+	const refusal = "You've hit your session limit \u00b7 resets 4am (Europe/Budapest)";
+	const failure = explainPlanLimit(refusal, Date.now() + 3_600_000);
+	const extraUsageStop = "Stopped: your Claude plan limit is reached and this request was billed to Extra Usage.";
+	for (const text of [refusal, ` ${refusal}\n`, "session limit", "", " \n"]) assert.equal(isPlanLimitRefusal(text, failure), true, JSON.stringify(text));
+	assert.equal(isPlanLimitRefusal(refusal, extraUsageStop), true, "the stop message replaces the streamed refusal");
+	for (const text of ["hit", "a", "4am", "The session limit in auth.ts is 30 minutes.", `Done with step 1.\n${refusal}`]) {
+		assert.equal(isPlanLimitRefusal(text, failure), false, JSON.stringify(text));
 	}
 });
 
