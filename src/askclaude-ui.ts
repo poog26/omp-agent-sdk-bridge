@@ -34,17 +34,17 @@ export function shortPath(p: string, cwd: string = process.cwd()): string {
 	return parts.length > 3 ? parts.slice(-2).join("/") : p;
 }
 
-export function formatToolAction(tc: ToolCallState): string | undefined {
+export function formatToolAction(tc: ToolCallState, cwd: string = process.cwd()): string | undefined {
 	const path = extractPath(tc.rawInput);
 	const verb = tc.name.toLowerCase().split(/\s/)[0];
 	if (verb === "read" || verb === "readfile") {
-		return path ? `Read(${shortPath(path)})` : "Read";
+		return path ? `Read(${shortPath(path, cwd)})` : "Read";
 	} else if (verb === "glob") {
 		const input = tc.rawInput as Record<string, unknown> | undefined;
 		const pat = typeof input?.pattern === "string" ? input.pattern.slice(0, 40) : "";
 		return pat ? `Glob(${pat})` : "Glob";
 	} else if (verb === "edit" || verb === "write" || verb === "writefile" || verb === "multiedit") {
-		return path ? `Edit(${shortPath(path)})` : "Edit";
+		return path ? `Edit(${shortPath(path, cwd)})` : "Edit";
 	} else if (verb === "bashoutput") {
 		return undefined; // redundant with preceding Bash call
 	} else if (verb === "bash" || verb === "terminal") {
@@ -78,11 +78,11 @@ export function formatToolAction(tc: ToolCallState): string | undefined {
 	return tc.name;
 }
 
-export function buildActionSummary(calls: Map<string, ToolCallState>): string {
+export function buildActionSummary(calls: Map<string, ToolCallState>, cwd: string = process.cwd()): string {
 	const parts: string[] = [];
 	let prevVerb = "";
 	for (const [, tc] of calls) {
-		const action = formatToolAction(tc);
+		const action = formatToolAction(tc, cwd);
 		if (!action) continue;
 		const verb = tc.name.toLowerCase().split(/\s/)[0];
 		// Collapse consecutive calls to the same tool — keep only the latest
