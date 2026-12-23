@@ -11,6 +11,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 - AskClaude's Hide Secrets refusal now points the model to the `ask-claude` skill, so a model that tries AskClaude first can go on to the skill.
+- Updated development and CI to OMP 19.8.9 and Claude Agent SDK 0.3.355 (Claude Code 2.1.355).
+- Send inline Claude Code settings over stdin (`settingsDelivery: "initialize"`) instead of the process command line. A custom `pathToClaudeCodeExecutable` now requires Claude Code 2.1.327 or newer (2.1.354+ for Opus/Sonnet 5.6).
+
+### Fixed
+- Treat Opus 5.6 and Sonnet 5.6 as native 1M models with mandatory adaptive thinking: thinking `off` selects `low` effort with the summary hidden instead of sending `thinking: { type: "disabled" }`, and Opus 4.5 no longer receives adaptive thinking options.
+- Enforce a selected 200K window on native 1M models (`CLAUDE_CODE_DISABLE_1M_CONTEXT=1`) and honor an inherited `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` in the picker.
+- Forward OMP's `maxTokens` as a per-response output limit (`CLAUDE_CODE_MAX_OUTPUT_TOKENS`) across conversations, one-shot calls, and cache refreshes (keeping `maxTokens: 1` / `cacheReplay` / `prewarm` reserved for cache refresh).
+- Preserve all fragments of automatically continued replies, sum each response's usage and cost while reporting only the last response's context size (`contextTokens`) for compaction, and end cleanly as truncated (`length`) without API error text when continuations are exhausted (`max_output_tokens`).
+- Discard replies and tool calls when Claude reports `schema_enforcement_failed`, keeping any earlier steered replies and billed usage.
+- Report reasoning tokens onto OMP's `usage.reasoningTokens` field instead of `usage.reasoning`.
+- Thanks to [@felixtremblay](https://github.com/felixtremblay/omp-agent-sdk-bridge/commit/de815ed) for these fixes.
 
 ## [0.11.9] - 2026-12-21
 

@@ -88,6 +88,9 @@ export interface ChildEnvOptions {
 	clientApp?: string;
 	/** Prompt-cache lifetime; "default" leaves Claude Code's own choice. Default "5m". */
 	promptCacheTtl?: PromptCacheTtl;
+	/** Hold native 1M models to the 200K window selected for this query. */
+	disableOneMContext?: boolean;
+	maxOutputTokens?: number;
 }
 
 /**
@@ -127,6 +130,14 @@ function getEnvValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
 	return bestKey === undefined ? undefined : env[bestKey];
 }
 
+/** The limit is per Claude API response, not a budget for the whole SDK query. */
+export function outputTokenLimit(requested: number | undefined, parent: NodeJS.ProcessEnv = process.env): number | undefined {
+	if (requested === undefined) return undefined;
+	if (!Number.isSafeInteger(requested) || requested <= 0) throw new Error("claude-bridge: maxTokens must be a positive integer.");
+	const inherited = Number(getEnvValue(parent, "CLAUDE_CODE_MAX_OUTPUT_TOKENS"));
+	return Number.isSafeInteger(inherited) && inherited > 0 ? Math.min(requested, inherited) : requested;
+}
+
 function deleteEnvKey(env: NodeJS.ProcessEnv, name: string): void {
 	if (process.platform !== "win32") {
 		delete env[name];
@@ -162,6 +173,8 @@ export function ccChildEnv(opts: ChildEnvOptions = {}, parent: NodeJS.ProcessEnv
 	// Identify the bridge in Claude Code's User-Agent, the way the Agent SDK documents
 	// for apps built on it. Requests stay honestly attributed; nothing is spoofed.
 	if (opts.clientApp) setEnvKey(env, "CLAUDE_AGENT_SDK_CLIENT_APP", opts.clientApp);
+	if (opts.disableOneMContext) setEnvKey(env, "CLAUDE_CODE_DISABLE_1M_CONTEXT", "1");
+	if (opts.maxOutputTokens !== undefined) setEnvKey(env, "CLAUDE_CODE_MAX_OUTPUT_TOKENS", String(opts.maxOutputTokens));
 	// Claude Code's documented TTL controls, for both of its request buckets (main
 	// conversation, and side requests such as titles). On a subscription it would
 	// otherwise write 1h entries, billed at 2x input against 1.25x for 5m; measured on

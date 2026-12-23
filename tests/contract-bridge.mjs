@@ -17,6 +17,8 @@ const debugPath = join(agentDir, "bridge", "fixture-debug.log");
 process.env.CLAUDE_BRIDGE_DEBUG = "1";
 process.env.CLAUDE_BRIDGE_DEBUG_PATH = debugPath;
 delete process.env.CLAUDE_BRIDGE_CLI_DEBUG;
+delete process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT;
+delete process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS;
 let messages = [];
 let accountInfo = {};
 let eagerPrompt = false;
@@ -131,6 +133,52 @@ for (const [i, child] of children.entries()) {
 await expectRegisteredAnswer("parent", model);
 console.log("ok   overlapping subagent loads preserve Claude provider access for both children and parent");
 
+for (const id of ["claude-opus-5-6", "claude-sonnet-5-6"]) {
+	const selected = registry.find("claude-bridge", id);
+	assert.ok(selected, `missing ${id} with an offline catalog`);
+	assert.equal(selected.contextWindow, 977_000);
+	assert.equal(selected.maxTokens, 128_000);
+	assert.deepEqual(selected.input, ["text", "image"]);
+	assert.deepEqual(selected.thinking.efforts, ["low", "medium", "high", "xhigh", "max"]);
+	assert.equal(selected.thinking.requiresEffort, true);
+	assert.ok(selected.cost.input > 0 && selected.cost.output > 0 && selected.cost.cacheRead > 0 && selected.cost.cacheWrite > 0);
+	for (const [ctx, opts, effort, display] of [
+		[context, { reasoning: "xhigh" }, "xhigh", "summarized"],
+		[context, { reasoning: "off" }, "low", "omitted"],
+		[summaryContext, { forceReasoningOff: true }, "low", "omitted"],
+		[summaryContext, { disableReasoning: true }, "low", "omitted"],
+	]) {
+		messages = [success("5.6 reply")];
+		const answer = await registered.streamSimple(selected, ctx, { ...opts, sessionId: `launch-${id}` }).result();
+		assert.equal(answer.stopReason, "stop", answer.errorMessage);
+		const { options } = queries.at(-1);
+		assert.equal(options.model ?? options.extraArgs.model, id);
+		assert.equal(options.effort, effort);
+		assert.deepEqual(options.thinking, { type: "adaptive", display });
+	}
+}
+console.log("ok   offline 5.6 models route conversations and utility calls with mandatory adaptive thinking");
+{
+	const legacy = registry.find("claude-bridge", "claude-opus-4-5");
+	messages = [success("budget reply")];
+	const answer = await registered.streamSimple(legacy, context, { sessionId: "opus-45", reasoning: "high" }).result();
+	assert.equal(answer.stopReason, "stop", answer.errorMessage);
+	assert.equal(queries.at(-1).options.effort, "high");
+	assert.equal(queries.at(-1).options.thinking, undefined, "Opus 4.5 rejects adaptive thinking");
+}
+{
+	process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT = "1";
+	try {
+		const limited = providerFor(await bind());
+		for (const id of ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-4-7", "claude-opus-4-6"]) {
+			const entries = limited.models.filter(m => m.id.startsWith(id));
+			assert.deepEqual(entries.map(m => [m.id, m.contextWindow]), [[id, 177_000]]);
+		}
+	} finally {
+		delete process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT;
+	}
+}
+
 const fallback = await run([assistant("ONE ANSWER"), success("ONE ANSWER")]);
 assert.equal(fallback.content.map((block) => block.text ?? "").join(""), "ONE ANSWER");
 console.log("ok   completed assistant + result fallback emits the answer once");
@@ -206,7 +254,7 @@ console.log("ok   SDK block interleaving, replacement replies, and truncation pr
 	assert.equal(result.stopReason, "stop");
 	assert.deepEqual(frames.map(frame => frame.event), ["message_start", "thinking_tokens", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"]);
 	assert.deepEqual(JSON.parse(frames[1].data), hiddenThinking);
-	assert.equal(result.usage.reasoning, undefined, "estimated hidden thinking is not billed usage");
+	assert.equal(result.usage.reasoningTokens, undefined, "estimated hidden thinking is not billed usage");
 	assert.equal(retries.length, 1);
 	assert.deepEqual({ ...retries[0], at: 0 }, { at: 0, attempt: 1, maxAttempts: 11, status: 529, reason: "overloaded", delayMs: 1500 });
 	const accounted = await run([
@@ -217,7 +265,7 @@ console.log("ok   SDK block interleaving, replacement replies, and truncation pr
 		event({ type: "message_stop" }),
 		{ ...success("answer"), usage: { input_tokens: 8, output_tokens: 60, output_tokens_details: { thinking_tokens: 58 } } },
 	], context, { sessionId: "thinking-accounting" });
-	assert.deepEqual([accounted.usage.reasoning, accounted.usage.output, accounted.usage.totalTokens], [58, 60, 68]);
+	assert.deepEqual([accounted.usage.reasoningTokens, accounted.usage.output, accounted.usage.totalTokens], [58, 60, 68]);
 	// A throwing observer is diagnostic only and must not fail the turn.
 	messages = [event({ type: "message_start", message: { id: "msg_throw" } }), hiddenThinking, retry, success("still fine")];
 	const robust = await registered.streamSimple(model, context, { sessionId: "request-trace-throw", onSseEvent: () => { throw new Error("observer"); }, onProviderRetry: () => { throw new Error("observer"); } }).result();
@@ -622,6 +670,37 @@ console.log("ok   plan-limit retries use their own typed reset; credit requireme
 	}
 }
 console.log("ok   truncated or malformed tool input never reaches OMP as a runnable call");
+{
+	const stop = "schema_enforcement_failed";
+	const tool = toolRequest("toolu_schema");
+	const event = (event) => ({ type: "stream_event", event });
+	const usage = { input_tokens: 4, output_tokens: 37 };
+	const invalid = { ...success("invalid output"), stop_reason: stop, usage };
+	for (const [ctx, batch] of [
+		[context, [
+			event({ type: "message_start" }),
+			event({ type: "content_block_start", index: 0, content_block: tool.message.content[0] }),
+			event({ type: "content_block_stop", index: 0 }),
+			event({ type: "message_delta", delta: { stop_reason: stop }, usage }),
+			event({ type: "message_stop" }),
+		]],
+		[context, [{ ...tool, message: { ...tool.message, stop_reason: stop, usage } }]],
+		[context, [assistant("invalid output"), invalid]],
+		[context, [assistant("invalid output"), { ...invalid, is_error: true }]],
+		[summaryContext, [invalid]],
+	]) {
+		const answer = await run(batch, ctx);
+		assert.equal(answer.stopReason, "error");
+		assert.match(answer.errorMessage, /schema/);
+		assert.deepEqual(answer.content, []);
+		assert.equal(answer.usage.output, 37);
+	}
+	const steered = await run([assistant("valid reply"), { ...success("valid reply"), queued_turn_count: 1 },
+		assistant("invalid output"), invalid]);
+	assert.equal(steered.stopReason, "error");
+	assert.deepEqual(steered.content, [{ type: "text", text: "valid reply" }]);
+}
+console.log("ok   schema failures discard only the failed response, not earlier replies or usage");
 {
 	const { readdirSync } = await import("node:fs");
 	const projects = join(process.env.CLAUDE_CONFIG_DIR, "projects");
@@ -1037,19 +1116,23 @@ await startBinding(parent, askContext);
 		assert.equal(call.stopReason, "toolUse");
 		return { ...context, messages: [...context.messages, call, toolResult(id, resultMarker)] };
 	};
-	for (const change of ["model", "thinking-display"]) {
+	for (const change of ["model", "thinking-display", "limit"]) {
 		const options = { cwd: agentDir, sessionId: `parked-settings-${change}` };
 		const continuation = await park(options, `toolu_${change}`);
 		const parked = queries.at(-1);
 		messages = [success("continued on new settings")];
 		const selected = change === "model" ? model : opus;
-		const stream = registered.streamSimple(selected, continuation, { ...options, reasoning: "high", hideThinkingSummary: change === "thinking-display" });
+		const stream = registered.streamSimple(selected, continuation, {
+			...options, reasoning: "high", hideThinkingSummary: change === "thinking-display",
+			maxTokens: change === "limit" ? 128 : undefined,
+		});
 		const answer = await stream.result();
 		assert.equal(answer.content[0]?.text, "continued on new settings", answer.errorMessage);
 		assert.ok(parked.closed);
 		const next = queries.at(-1).options;
 		if (change === "model") assert.match(next.extraArgs.model, /^claude-haiku-5-5(?:\[1m\])?$/);
-		else assert.equal(next.extraArgs["thinking-display"], "omitted");
+		else if (change === "limit") assert.equal(next.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, "128");
+		else assert.deepEqual(next.thinking, { type: "adaptive", display: "omitted" });
 		assert.ok(next.resume);
 		const mirror = readFileSync(sessionPath(next.resume, options.cwd), "utf8");
 		assert.equal(mirror.split(resultMarker).length, 2);
@@ -1108,6 +1191,14 @@ await startBinding(parent, askContext);
 	const projects = join(process.env.CLAUDE_CONFIG_DIR, "projects");
 	const beforeFiles = readdirSync(projects, { recursive: true }).sort();
 	try {
+		const capped = { ...options, maxTokens: 256, reasoning: "low" };
+		const round = await park(capped, "toolu_limit");
+		const child = queries.at(-1);
+		const refused = await registered.streamSimple(opus, round, { ...capped, maxTokens: 512 }).result();
+		assert.match(refused.errorMessage, /cannot change maxTokens/);
+		assert.equal(child.closed, false);
+		assert.equal((await registered.streamSimple(opus, round, capped).result()).content[0]?.text, resultMarker);
+		assert.equal(queries.at(-1), child);
 		const continuation = await park(options, "toolu_unsaved_effort");
 		const parked = queries.at(-1);
 		const count = queries.length;
@@ -1495,6 +1586,17 @@ assert.equal(defaultRead.details.error, undefined);
 assert.equal(queries.at(-1).options.permissionMode, "dontAsk");
 assert.equal(queries.at(-1).options.allowDangerouslySkipPermissions, undefined);
 assert.ok(queries.at(-1).options.allowedTools.includes("Read"));
+assert.equal(queries.at(-1).options.extraArgs.model, "claude-opus-5-6");
+for (const [family, expectedLimit] of [["sonnet", undefined], ["opus-200k", "1"]]) {
+	messages = [success("delegated")];
+	const result = await ask.execute("family", { prompt: "test", model: family, thinking: "off", isolated: true }, undefined, undefined, askContext);
+	assert.equal(result.content[0].text, "delegated");
+	const { options } = queries.at(-1);
+	assert.equal(options.extraArgs.model, `claude-${family.split("-")[0]}-5-6`);
+	assert.equal(options.env.CLAUDE_CODE_DISABLE_1M_CONTEXT, expectedLimit);
+	assert.equal(options.effort, "low");
+	assert.deepEqual(options.thinking, { type: "adaptive", display: "omitted" });
+}
 const before = queries.length;
 const denied = await ask.execute("full", { prompt: "test", mode: "full", isolated: true }, undefined, undefined, askContext);
 assert.equal(denied.isError, true);
@@ -1897,7 +1999,7 @@ const warmThinking = { type: "stream_event", event: {
 	const previous = process.env.OCB_WARM_FIXTURE;
 	try {
 		process.env.OCB_WARM_FIXTURE = "turn";
-		await replay([success("ready")], { ...options, reasoning: "low" });
+		await replay([success("ready")], { ...options, reasoning: "low", maxTokens: 256 });
 		const turn = queries.at(-1);
 		const before = queries.length;
 		assert.equal((await replay([], { ...warm, signal: AbortSignal.abort() })).stopReason, "aborted");
@@ -1925,6 +2027,7 @@ const warmThinking = { type: "stream_event", event: {
 			assert.equal(child.options.persistSession, false);
 			assert.equal(child.options.sessionId, undefined);
 			assert.equal(child.options.env.OCB_WARM_FIXTURE, "refresh");
+			assert.equal(child.options.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, "256");
 			for (const key of ["systemPrompt", "settings", "effort", "thinking", "tools", "allowedTools"]) {
 				assert.deepEqual(child.options[key], turn.options[key], key);
 			}
@@ -1982,11 +2085,135 @@ realWarmer: {
 	const { supportsOutputTokenLimit } = await import("@oh-my-pi/pi-catalog/compat/output-limits");
 	assert.equal(supportsOutputTokenLimit(model), false, "OMP must not advertise a hard cap for this model");
 	const before = queries.length;
-	for (const [ctx, maxTokens] of [[context, 1], [summaryContext, 64]]) {
-		const capped = await run([success("not sent")], ctx, { maxTokens });
-		assert.match(capped.errorMessage, /cannot enforce an output token cap/);
+	for (const opts of [{ maxTokens: 1 }, { maxTokens: 64, cacheReplay: true }, { prewarm: true }, { cacheReplay: true }]) {
+		const replay = await run([success("not sent")], context, opts);
+		assert.match(replay.errorMessage, /cache refresh/);
 		assert.equal(queries.length, before);
 	}
+	process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = "768";
+	try {
+		for (const [ctx, opts, limit] of [
+			[context, { maxTokens: 128 }, "128"],
+			[summaryContext, { maxTokens: 512, disableReasoning: true }, "512"],
+			[{ messages: context.messages }, { maxTokens: 1024, disableReasoning: true, temperature: 0 }, "768"],
+			[context, { maxTokens: 256, parentSessionId: "s", sessionId: "s:side:hint" }, "256"],
+		]) {
+			const answer = await run([success("bounded")], ctx, opts);
+			assert.equal(answer.content[0].text, "bounded", answer.errorMessage);
+			const { options } = queries.at(-1);
+			assert.equal(options.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, limit);
+			assert.equal(options.settings.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, limit);
+			assert.equal(options.settingsDelivery, "initialize");
+		}
+	} finally {
+		delete process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS;
+	}
+	console.log("ok   ordinary limits reach Claude Code in every request path and stale refreshes send nothing");
+	{
+		const event = event => ({ type: "stream_event", event });
+		const response = (id, text, output_tokens, stop_reason) => [
+			event({ type: "message_start", message: { id, usage: { input_tokens: 40_000, cache_read_input_tokens: 5,
+				cache_creation_input_tokens: 3, cache_creation: { ephemeral_5m_input_tokens: 3 }, output_tokens: 1 } } }),
+			event({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+			event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } }),
+			{ type: "assistant", message: { id, content: [{ type: "text", text }], stop_reason: null } },
+			event({ type: "content_block_stop", index: 0 }),
+			event({ type: "message_delta", delta: { stop_reason }, usage: { output_tokens, output_tokens_details: { thinking_tokens: 4 } } }),
+			event({ type: "message_stop" }),
+		];
+		const parts = ["first ", "second ", "third "].flatMap((text, i) => response(`msg_${i}`, text, 32, "max_tokens"));
+		const total = { input_tokens: 160_000, cache_read_input_tokens: 20, cache_creation_input_tokens: 12, output_tokens: 121 };
+		const complete = [...parts, ...response("last", "fourth", 25, "end_turn"),
+			{ ...success("fourth"), usage: total, stop_reason: "end_turn", num_turns: 4 }];
+		const errorText = "API Error: Claude's response exceeded the 32 output token maximum.";
+		const exhausted = [...parts, ...response("last", "cut", 32, "max_tokens"),
+			{ ...assistant(errorText), error: "max_output_tokens" },
+			{ ...success(errorText), is_error: true, stop_reason: "stop_sequence", usage: { ...total, output_tokens: 128 } }];
+		const opts = { cwd: agentDir, maxTokens: 32 };
+		for (const ctx of [context, summaryContext]) {
+			const done = await run(complete, ctx, opts);
+			assert.equal(done.stopReason, "stop", done.errorMessage);
+			assert.equal(done.content.map(b => b.text).join(""), "first second third fourth");
+			assert.equal(done.usage.output, 121);
+			assert.equal(done.usage.reasoningTokens, 16);
+			assert.equal(done.usage.input, 160_000);
+			assert.equal(done.usage.cttl.ephemeral5m, 12);
+			assert.equal(done.usage.contextTokens, 40_033);
+			assert.ok(Math.abs(done.usage.cost.input - 0.16 * model.cost.input) < 1e-10, "each request uses the short-context rate");
+			const cut = await run(exhausted, ctx, opts);
+			assert.equal(cut.stopReason, "length", cut.errorMessage);
+			assert.equal(cut.content.map(b => b.text).join(""), "first second third cut");
+			assert.equal(cut.usage.output, 128);
+			const extra = await run([...parts, overage, success("not delivered")], ctx, opts);
+			assert.match(extra.errorMessage, /Extra Usage/);
+			assert.equal(extra.usage.output, 96);
+			assert.equal(queries.at(-1).delivered.at(-1), "rate_limit_event");
+		}
+		const first = response("first", "before ", 32, "max_tokens");
+		const open = [...first, response("second", "after", 25, "end_turn")[0]];
+		for (const ctx of [context, summaryContext]) {
+			const interrupted = await run([...open, overage], ctx, opts);
+			assert.match(interrupted.errorMessage, /Extra Usage/);
+			assert.equal(interrupted.usage.input, 80_000);
+			assert.equal(interrupted.usage.output, 33);
+			assert.equal(interrupted.usage.contextTokens, 40_009);
+			if (ctx === summaryContext) {
+				const ledger = readFileSync(join(process.env.PI_CODING_AGENT_DIR, "claude-bridge", "usage-ledger.jsonl"), "utf8");
+				const row = JSON.parse(ledger.trimEnd().split("\n").at(-1));
+				assert.deepEqual([row.kind, row.output, row.input], ["one-shot", 33, 80_000]);
+			}
+
+			const controller = new AbortController();
+			const aborted = await run(async function* (closed) {
+				yield* open;
+				controller.abort();
+				await closed;
+				throw new Error("iterator interrupted");
+			}, ctx, { ...opts, signal: controller.signal });
+			assert.equal(aborted.stopReason, "aborted");
+			assert.equal(aborted.usage.output, 33);
+			assert.equal(aborted.usage.input, 80_000);
+
+			const fallback = text => ({ type: "assistant", message: {
+				id: "non-streaming", content: [{ type: "text", text }], stop_reason: "end_turn", usage: { input_tokens: 12, output_tokens: 25 },
+			} });
+			const mixed = await run([...first, fallback("af"), fallback("ter"),
+				{ ...success("after"), stop_reason: "end_turn", usage: { input_tokens: 40_012, output_tokens: 57 } }], ctx, opts);
+			assert.equal(mixed.stopReason, "stop", mixed.errorMessage);
+			assert.equal(mixed.content.map(b => b.text).join(""), "before after");
+			assert.equal(mixed.usage.output, 57, "multiple blocks for the same fallback message are priced once");
+			assert.equal(mixed.usage.input, 40_012);
+			assert.equal(mixed.usage.contextTokens, 37);
+		}
+		const truncatedTool = await run([
+			event({ type: "message_start", message: { id: "cut_tool", usage: { input_tokens: 5 } } }),
+			event({ type: "content_block_start", index: 0, content_block: toolRequest("cut").message.content[0] }),
+			event({ type: "content_block_stop", index: 0 }),
+			event({ type: "message_delta", delta: { stop_reason: "max_tokens" }, usage: { output_tokens: 32 } }),
+			event({ type: "message_stop" }),
+			...complete,
+		], context, opts);
+		assert.equal(truncatedTool.stopReason, "length");
+		assert.equal(truncatedTool.usage.output, 32);
+		assert.deepEqual(truncatedTool.content, []);
+		const id = "toolu_before_continuation";
+		const call = await run(async function* () {
+			const server = queries.at(-1).options.mcpServers["custom-tools"];
+			const tool = toolRequest(id);
+			tool.message.usage = { input_tokens: 5, output_tokens: 6 };
+			yield tool;
+			await withToolClient(server, client => client.callTool({ name: "read", arguments: {} }));
+			yield* complete;
+		}, context, { ...opts, sessionId: id });
+		const child = queries.at(-1);
+		assert.equal(call.usage.output, 6);
+		const after = await registered.streamSimple(model, { ...context, messages: [...context.messages, call, toolResult(id, "ok")] },
+			{ ...opts, sessionId: id }).result();
+		assert.equal(queries.at(-1), child);
+		assert.equal(after.usage.output, 121, "the first tool round is not charged again");
+		assert.equal(after.usage.contextTokens, 40_033);
+	}
+	console.log("ok   continuations preserve reply text, latest context, per-response cost, terminal length and late Extra Usage");
 	if (!ompWarmsBridge) break realWarmer;
 	const configPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
 	const originalConfig = readFileSync(configPath, "utf8");
@@ -2321,7 +2548,7 @@ console.log("ok   OMP parent, child and sibling lifecycle events close only thei
 	}
 	const before = queries.length;
 	const warm = await run([], context, { ...options, maxTokens: 1 });
-	assert.match(warm.errorMessage, /cannot enforce an output token cap/);
+	assert.match(warm.errorMessage, /cache refresh/);
 	assert.equal(queries.length, before, "no refresh is sent for an in-memory conversation");
 	// Consecutive user messages form one prompt. A completed exchange requires a transcript.
 	const prior = { role: "assistant", content: [{ type: "text", text: "prior answer" }], stopReason: "stop", timestamp: 2 };
@@ -3048,6 +3275,22 @@ console.log("ok   shorter matching-prefix history rebuilds with prior messages i
 	const truncated = await delegated.execute("assistant-trunc", { prompt: "check", isolated: true }, undefined, undefined, ctx);
 	assert.equal(truncated.isError, true);
 	assert.match(truncated.content[0].text, /truncated/i);
+
+	messages = [
+		{ type: "stream_event", event: { type: "message_delta", delta: { stop_reason: "schema_enforcement_failed" } } },
+		{ ...success("invalid output"), stop_reason: null, usage: { input_tokens: 5, output_tokens: 39 } },
+	];
+	const failed = await delegated.execute("schema", { prompt: "check", isolated: true }, undefined, undefined, ctx);
+	assert.equal(failed.isError, true);
+	assert.match(failed.content[0].text, /schema/);
+	const ledger = readFileSync(join(process.env.PI_CODING_AGENT_DIR, "claude-bridge", "usage-ledger.jsonl"), "utf8");
+	const last = JSON.parse(ledger.trimEnd().split("\n").at(-1));
+	assert.equal(last.kind, "askclaude");
+	assert.equal(last.output, 39);
+	messages = [assistant("first "), { type: "stream_event", event: { type: "message_delta", delta: { stop_reason: "max_tokens" } } },
+		assistant("second"), { ...success("second"), stop_reason: "end_turn" }];
+	const joined = await delegated.execute("continued", { prompt: "check", isolated: true }, undefined, undefined, ctx);
+	assert.equal(joined.content[0].text, "first second");
 }
 console.log("ok   AskClaude ignores subagent stream_event stop/text and honors top-level assistant stop_reason");
 
