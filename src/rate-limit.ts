@@ -152,6 +152,19 @@ export function isPlanLimitMessage(message: string): boolean {
 	return PLAN_LIMIT_ERROR.test(message) || message.includes(PLAN_LIMIT_HINT);
 }
 
+/**
+ * True when a failed turn's text block is only the plan-limit refusal Claude Code
+ * streamed (or is blank). A reply that is merely short, or that mentions a
+ * session or plan limit, is real work and must stay in the transcript.
+ */
+export function isPlanLimitRefusal(text: string, failure: string): boolean {
+	const trimmed = text.trim();
+	if (!trimmed) return true;
+	if (failure.includes(trimmed)) return trimmed.length >= 16 || isPlanLimitMessage(trimmed);
+	// An Extra Usage stop reports the bridge's own message, not the streamed refusal.
+	return /^you['\u2019]ve (?:hit|reached) your (?:session|plan) limit\b[^\n]*$/i.test(trimmed);
+}
+
 /** The OMP-facing reset hint for a plan-limit stop. */
 export function ompPlanLimitHint(resetsAtMs: number | undefined, now: Date = new Date()): string {
 	if (resetsAtMs !== undefined && resetsAtMs <= 8.64e15 && resetsAtMs > now.getTime()) {

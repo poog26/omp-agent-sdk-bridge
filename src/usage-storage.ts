@@ -14,6 +14,8 @@ const WIN_RETRY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 const sleepCell = new Int32Array(new SharedArrayBuffer(4));
 const lastByte = Buffer.allocUnsafe(1); // accessed only inside synchronous writes
 const pendingAppends = new Map<string, string[]>();
+const failedAppends = new Map<string, string[]>();
+const MAX_FAILED_ROWS = 500;
 
 function renameWithRetry(from: string, to: string): void {
 	const attempts = process.platform === "win32" ? 5 : 1;
@@ -86,17 +88,31 @@ function writeLedgerLine(path: string, line: string): void {
 	}
 }
 
+/** Remove each row as it is written, so a retry never repeats one already on disk. */
+function writeLedgerLines(path: string, lines: string[]): void {
+	while (lines.length) {
+		writeLedgerLine(path, lines[0]);
+		lines.shift();
+	}
+}
+
+/** Keep the newest unwritten rows for the next append to write first. */
+function keepForRetry(path: string, lines: string[]): void {
+	if (lines.length) failedAppends.set(path, lines.slice(-MAX_FAILED_ROWS));
+	warnWriteFailure(path);
+}
+
 async function flushLedger(path: string, lines: string[]): Promise<void> {
 	try {
 		const lock = await acquireFileLock(path);
 		try {
-			for (const line of lines) writeLedgerLine(path, line);
+			writeLedgerLines(path, lines);
 		} finally {
 			lock.release();
 		}
 		failedPaths.delete(path);
 	} catch {
-		warnWriteFailure(path);
+		keepForRetry(path, lines);
 	} finally {
 		pendingAppends.delete(path);
 	}
@@ -109,25 +125,26 @@ export function appendLedger(path: string, entry: LedgerEntry): void {
 		pending.push(line);
 		return;
 	}
+	const lines = [...(failedAppends.get(path) ?? []), line];
+	failedAppends.delete(path);
 	try {
 		mkdirSync(dirname(path), { recursive: true });
 		const lock = tryAcquireFileLock(path);
 		if (!lock) {
 			// Give the reader time to finish without blocking the provider or
 			// letting later rows overtake this one in the same process.
-			const lines = [line];
 			pendingAppends.set(path, lines);
 			void flushLedger(path, lines);
 			return;
 		}
 		try {
-			writeLedgerLine(path, line);
+			writeLedgerLines(path, lines);
 		} finally {
 			lock.release();
 		}
 		failedPaths.delete(path);
 	} catch {
-		warnWriteFailure(path);
+		keepForRetry(path, lines);
 	}
 }
 

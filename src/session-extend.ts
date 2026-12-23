@@ -8,10 +8,11 @@ import { randomUUID } from "crypto";
 import { closeSync, mkdirSync, openSync, readFileSync, statSync, writeFileSync } from "fs";
 import { dirname } from "path";
 import { getSessionPath, normalizeProjectPath, openSession, serializeRecord, type Session } from "cc-session-io";
+import { getEnvValue } from "./child-env.js";
 import { convertPiMessages } from "./convert.js";
 
 export function sessionPath(sessionId: string, cwd: string): string {
-	return getSessionPath(sessionId, normalizeProjectPath(cwd), process.env.CLAUDE_CONFIG_DIR);
+	return getSessionPath(sessionId, normalizeProjectPath(cwd), getEnvValue(process.env, "CLAUDE_CONFIG_DIR"));
 }
 
 function writeMirror(path: string, data: string, flag: "w" | "wx"): void {
@@ -166,7 +167,7 @@ export function extendCleanSession<M extends { role?: string }>(
 	} else {
 		return undefined;
 	}
-	const session = openSession({ sessionId: targetId, projectPath: cwd, claudeDir: process.env.CLAUDE_CONFIG_DIR });
+	const session = openSession({ sessionId: targetId, projectPath: cwd, claudeDir: getEnvValue(process.env, "CLAUDE_CONFIG_DIR") });
 	const keptRecords = session.records.length;
 	// A clean point taken at a tool round ends on Claude Code's tool_use records. Collect
 	// every toolResult before the next assistant turn (even across interleaved steers),

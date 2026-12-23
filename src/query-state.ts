@@ -82,6 +82,8 @@ export class QueryContext {
 	aborted = false;
 	/** When this query's latest large cache write is readable (cache-settle.ts); 0 for none. */
 	cacheReadableAt = 0;
+	/** Ends the current cache-settle hold at once, on abort or teardown. */
+	cancelCacheHold?: () => void;
 	/** Hold on the tool results that trigger the next request, for its ledger entry. */
 	heldMs = 0;
 

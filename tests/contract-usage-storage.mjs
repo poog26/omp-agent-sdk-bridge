@@ -101,6 +101,51 @@ if (process.argv[2] === "contending-writer") {
 	assert.deepEqual(readLedger(ledger).map(({ ts }) => ts), [1, 3]);
 	console.log("ok   a torn ledger tail cannot swallow the next valid entry");
 
+	// Failed rows wait for the next append: none lost, repeated or reordered, even
+	// when a batch fails partway or on the asynchronous lock-wait path.
+	const flaky = join(dir, "flaky.jsonl");
+	const write = fs.writeFileSync;
+	let allowed = 0;
+	const failing = spyOn(fs, "writeFileSync").mockImplementation((...args) => {
+		if (allowed-- <= 0) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+		return write(...args);
+	});
+	const rows = () => readLedger(flaky).map(({ ts }) => ts);
+	try {
+		appendLedger(flaky, entry(1));
+		appendLedger(flaky, entry(2));
+		assert.deepEqual(rows(), []);
+		allowed = 1;
+		appendLedger(flaky, entry(3));
+		assert.deepEqual(rows(), [1], "the batch failed after its first row");
+		allowed = Infinity;
+		appendLedger(flaky, entry(4));
+		assert.deepEqual(rows(), [1, 2, 3, 4]);
+
+		const held = await acquireFileLock(flaky);
+		allowed = 1;
+		appendLedger(flaky, entry(5));
+		appendLedger(flaky, entry(6));
+		held.release();
+		for (let i = 0; allowed >= 0; i++) {
+			assert.ok(i < 400, "the queued flush did not run");
+			await Bun.sleep(5);
+		}
+		assert.deepEqual(rows(), [1, 2, 3, 4, 5]);
+		allowed = Infinity;
+		appendLedger(flaky, entry(7));
+		assert.deepEqual(rows(), [1, 2, 3, 4, 5, 6, 7]);
+
+		allowed = 0;
+		for (let ts = 1000; ts < 1510; ts++) appendLedger(flaky, entry(ts));
+		allowed = Infinity;
+		appendLedger(flaky, entry(1510));
+		assert.deepEqual(rows().slice(7), Array.from({ length: 501 }, (_, i) => 1010 + i), "the queue keeps the newest 500 rows");
+	} finally {
+		failing.mockRestore();
+	}
+	console.log("ok   failed ledger rows are retried once each, in order, and bounded");
+
 	writeFileSync(`${ledger}.1`, "stale generation\n");
 	truncateSync(ledger, 8 * 1024 * 1024 + 1);
 	appendFileSync(ledger, "\n");
