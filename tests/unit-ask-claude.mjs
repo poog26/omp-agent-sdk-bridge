@@ -50,11 +50,15 @@ test("the skill's table names every agent with its model", () => {
 	}
 });
 
-test("the three agents differ only in their family", () => {
+test("the three agents differ only in their family and its version", () => {
 	const [first, ...rest] = agents;
+	for (const agent of agents) {
+		const version = agent.model.match(/\d+(-\d+)?$/)[0].replace("-", ".");
+		assert.match(agent.description, new RegExp(`^Claude ${family(agent)} ${version.replace(".", "\\.")} via `, "i"), `${agent.name}: the description names the model's version`);
+	}
 	const strip = (agent) => ({
-		description: agent.description.replace(new RegExp(family(agent), "gi"), "FAMILY"),
-		model: agent.model.replace(family(agent), "FAMILY"),
+		description: agent.description.replace(new RegExp(family(agent), "gi"), "FAMILY").replace(/\d+(\.\d+)?/, "VERSION"),
+		model: agent.model.replace(family(agent), "FAMILY").replace(/\d+(-\d+)?$/, "VERSION"),
 		rest: [agent["thinking-level"], agent.tools, agent.skills, agent.mcp, agent.blocking],
 		body: agent.body,
 	});

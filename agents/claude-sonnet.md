@@ -1,7 +1,7 @@
 ---
 name: claude-sonnet
-description: Claude Sonnet 5.5 via claude-bridge, read-only. Spawn only when the user asks Claude / Sonnet (the ask-claude skill), never for ordinary delegation.
-model: claude-bridge/claude-sonnet-5-5
+description: Claude Sonnet 5.6 via claude-bridge, read-only. Spawn only when the user asks Claude / Sonnet (the ask-claude skill), never for ordinary delegation.
+model: claude-bridge/claude-sonnet-5-6
 thinking-level: high
 tools: read, find, grep, glob, ast_grep, web_search
 skills: []

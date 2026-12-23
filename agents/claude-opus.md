@@ -1,7 +1,7 @@
 ---
 name: claude-opus
-description: Claude Opus 5.5 via claude-bridge, read-only. Spawn only when the user asks Claude / Opus (the ask-claude skill), never for ordinary delegation.
-model: claude-bridge/claude-opus-5-5
+description: Claude Opus 5.6 via claude-bridge, read-only. Spawn only when the user asks Claude / Opus (the ask-claude skill), never for ordinary delegation.
+model: claude-bridge/claude-opus-5-6
 thinking-level: high
 tools: read, find, grep, glob, ast_grep, web_search
 skills: []

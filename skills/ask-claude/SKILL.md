@@ -13,14 +13,14 @@ Always use one of the read-only agents below, never an `mN` agent, even when the
 
 | Family | Agent | Model |
 |---|---|---|
-| opus (default) | `claude-opus` | `claude-bridge/claude-opus-5-5` |
-| sonnet | `claude-sonnet` | `claude-bridge/claude-sonnet-5-5` |
+| opus (default) | `claude-opus` | `claude-bridge/claude-opus-5-6` |
+| sonnet | `claude-sonnet` | `claude-bridge/claude-sonnet-5-6` |
 | haiku | `claude-haiku` | `claude-bridge/claude-haiku-5-5` |
 
-- **Family:** from the tag (`^claude-bridge/claude-sonnet-5-5…` → sonnet) or from the user's words (opus, sonnet, haiku).
+- **Family:** from the tag (`^claude-bridge/claude-sonnet-5-6…` → sonnet) or from the user's words (opus, sonnet, haiku).
 - **Level:** from the tag's suffix (`…:medium`) or from the user's words (low, medium, high, xhigh, max). Default: `high`, which is also the agent's own level.
 - **Level fields:** the `task` tool sets the level only through the parameters it has. Look at its parameters, not at what you remember:
-  - **It has `model`:** `model` = the model from the table with `:<level>` (`claude-bridge/claude-opus-5-5:medium`), and no `effort`.
+  - **It has `model`:** `model` = the model from the table with `:<level>` (`claude-bridge/claude-opus-5-6:medium`), and no `effort`.
   - **It has no `model` but has `effort`:** `low` → `effort: "lo"`, `max` → `effort: "hi"`, `high` → no `effort`. `medium` and `xhigh` → no `effort`: Claude runs at `high`.
   - **It has neither:** no level field. Claude runs at `high`.
 

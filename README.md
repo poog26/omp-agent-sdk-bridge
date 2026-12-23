@@ -178,7 +178,7 @@ The plugin also ships an `ask-claude` skill and three task agents, `claude-opus`
 
 | Setting | `task` tool offers | Levels you can ask for |
 | --- | --- | --- |
-| `task.perCallModel: on` | `model` | any level the model supports: `claude-bridge/claude-opus-5-5:medium` |
+| `task.perCallModel: on` | `model` | any level the model supports: `claude-bridge/claude-opus-5-6:medium` |
 | `task.enableEffort: true` only | `effort` | `low`, `high` (default) and `max` (the model's highest) |
 | neither (OMP's default) | — | `high` only |
 
@@ -190,8 +190,8 @@ Recommended settings for the full range in `~/.omp/agent/config.yml`:
 task:
   perCallModel: on
   perCallModelAllow:        # optional: per-call models only from this list
-    - claude-bridge/claude-opus-5-5
-    - claude-bridge/claude-sonnet-5-5
+    - claude-bridge/claude-opus-5-6
+    - claude-bridge/claude-sonnet-5-6
     - claude-bridge/claude-haiku-5-5
   maxEffortByModel:         # optional: keep subagents off `max`
     claude-bridge/: xhigh
