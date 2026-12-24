@@ -7,6 +7,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Changed
+- When Hide Secrets blocks AskClaude, the message now says how to ask Claude anyway: tag a claude-bridge model with `^`, which runs it as an OMP subagent behind OMP’s secret filter. AskClaude itself stays blocked.
 - Updated development and CI to OMP 19.8.9 and Claude Agent SDK 0.3.355 (Claude Code 2.1.355).
 - Send inline Claude Code settings over stdin (`settingsDelivery: "initialize"`) instead of the process command line. A custom `pathToClaudeCodeExecutable` now requires Claude Code 2.1.327 or newer (2.1.354+ for Opus/Sonnet 5.6).
 

@@ -3476,7 +3476,7 @@ export default async function (pi: ExtensionAPI) {
 				const privacy = ctx.sessionManager && askPrivacy.get(ctx.sessionManager);
 				if (!privacy || !secretsOff(privacy)) {
 					return {
-						content: [{ type: "text" as const, text: "AskClaude is unavailable unless OMP’s Hide Secrets (`secrets.enabled`) is off, or when its policy cannot be determined. Delegation does not use OMP’s outbound secret filter." }],
+						content: [{ type: "text" as const, text: "AskClaude only runs when OMP’s Hide Secrets (`secrets.enabled`) is off, because it does not go through OMP’s secret filter. Here it is on or auto, or its setting could not be read. To ask Claude anyway, the user can type `^` in the prompt, pick a claude-bridge model and send the request: OMP then runs Claude as a subagent, which does use the filter. Tell the user this; do not change the setting or delegate another way yourself." }],
 						details: { error: true },
 						isError: true,
 					};
