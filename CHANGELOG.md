@@ -6,6 +6,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- Forward a subagent's own prompt block (agent definition, shared `context`, peer and completion instructions) to Claude. It was dropped silently, so subagents on bridge models never saw their own instructions. Prompt blocks that are still not forwarded are listed in the debug log by index, kind and length.
+
 ## [0.11.10] - 2026-12-25
 
 ### Added
