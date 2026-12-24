@@ -153,6 +153,8 @@ Compaction summaries, titles and recaps also report their usage to OMP, so they 
 
 AskClaude is unavailable unless OMP’s **Hide Secrets** (`secrets.enabled`) is `off` — OMP 19.4.2+ defaults it to `auto`, which also blocks delegation — or when the bridge cannot determine the calling session’s policy. This applies to isolated delegation too: its tool arguments can contain values OMP restored for local use.
 
+To ask Claude with Hide Secrets on, type `^` in the prompt, pick a claude-bridge model and write your request, for example `Have ^claude-bridge/claude-opus-5-6 review this plan`. OMP runs Claude as a [subagent](https://github.com/can1357/oh-my-pi/blob/main/docs/task-agent-discovery.md#user-tagged-model-agents), whose requests go through OMP’s secret filter like any other bridge turn. Unlike AskClaude, it does not see the conversation, only the task your current model writes for it, and it has OMP’s normal subagent tools, so say so if you want a read-only review.
+
 Available whenever the active provider is **not** claude-bridge. Ask your current model to *"ask Claude to review this plan"*, *"ask Claude where auth is handled"*, and so on.
 
 | Parameter | Values | |

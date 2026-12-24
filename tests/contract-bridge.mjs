@@ -2683,6 +2683,7 @@ console.log("ok   in-memory OMP main, side, and shared delegation do not create 
 		await startBinding(other, ctx, Settings.isolated({ "secrets.enabled": mode }));
 		const blocked = await other.extensions[0].tools.get("AskClaude").definition.execute("mode", { prompt: "x", isolated: true }, undefined, undefined, ctx);
 		assert.match(blocked.content[0].text, /Hide Secrets/, `Hide Secrets "${mode}" blocks delegation`);
+		assert.match(blocked.content[0].text, /`\^`.*claude-bridge model/, "the refusal says how to ask Claude through OMP's filter");
 	}
 	const secret = "fixture-argument-secret";
 	const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
