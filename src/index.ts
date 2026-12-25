@@ -2404,10 +2404,10 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	// snapshot as labelled input because they never need to execute tools.
 	const requestPrompt = context.systemPrompt;
 	const sessionPrompt = ctx?.getSystemPrompt?.();
-	const hasProjectPrompt = isAgentPrompt(requestPrompt);
+	const hasAgentPrompt = isAgentPrompt(requestPrompt);
 	const isAgent = sessionPrompt && (sessionPrompt.length > 0 || requestPrompt?.length === 0)
 		? requestPrompt?.length === sessionPrompt.length && sessionPrompt.every((block, i) => block === requestPrompt[i])
-		: hasProjectPrompt;
+		: hasAgentPrompt;
 	if (sideRequest ? !persistent : !isAgent) {
 		if (unsupportedChoice) throw new Error("claude-bridge: the Agent SDK cannot enforce a required or named tool choice.");
 		if (dispatch) await dispatch();
@@ -2449,9 +2449,9 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const cliModel = runtime.cliModelId;
 	const thinking = planThinking(model, options ?? {});
 	const cwd = options?.cwd ?? process.cwd();
-	const promptParts = hasProjectPrompt ? extractOmpPromptParts(requestPrompt) : { customText: systemPromptText(requestPrompt) };
+	const promptParts = hasAgentPrompt ? extractOmpPromptParts(requestPrompt) : { customText: systemPromptText(requestPrompt) };
 	// Logged here, not with the fresh query: a continuation can bring new blocks too.
-	const droppedBlocks = DEBUG && hasProjectPrompt ? droppedPromptBlocks(requestPrompt) : [];
+	const droppedBlocks = DEBUG && hasAgentPrompt ? droppedPromptBlocks(requestPrompt) : [];
 	if (droppedBlocks.length) debug(`provider: OMP prompt blocks not forwarded: ${droppedBlocks.join("; ")}`);
 	const forward = forwardSettings(providerSettings.forward);
 	const usesOutputStyle = Boolean(promptParts.personality && forward.personality !== false &&
