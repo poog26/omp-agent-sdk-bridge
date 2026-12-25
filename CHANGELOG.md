@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- Forward a subagent's own prompt block (agent definition, shared `context`, peer and completion instructions) to Claude. It was dropped silently, so subagents on bridge models never saw their own instructions. Prompt blocks that are still not forwarded are listed in the debug log by index, kind and length.
+- Recognize a subagent prompt that starts with OMP's default harness even when an extension hook removed its `<project-context>` block. The harness text was forwarded as custom text, and without a bound session prompt the subagent ran as a one-shot call without tools.
+
 ## [0.11.10] - 2026-12-25
 
 ### Added
