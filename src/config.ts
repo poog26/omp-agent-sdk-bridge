@@ -44,6 +44,10 @@ export interface Config {
 		billing?: BillingMode;
 		/** Keep going when a request is billed to Extra Usage. Default false: the turn stops. */
 		allowExtraUsage?: boolean;
+		/** Show a refusal instead of letting Claude Code retry it on another model. Default false. */
+		disableRefusalFallback?: boolean;
+		/** Fail when the account can't use the selected model instead of letting Claude Code pick another. Default false. */
+		disableModelAccessFallback?: boolean;
 		/** "max" enables Opus 4.6 at 1M by default. */
 		plan?: "pro" | "max";
 		/** Opt into metered 1M context for Sonnet 4.6 / Opus 4.6 on Pro. */
@@ -137,7 +141,7 @@ export function validateConfig(config: Config, warn: (msg: string) => void = con
 			}
 		}
 	}
-	for (const key of ["allowExtraUsage", "claudeHooks", "longContextExtraUsage", "autoMemoryEnabled", "claudeOutputStyle", "strictMcpConfig"] as const) {
+	for (const key of ["allowExtraUsage", "claudeHooks", "longContextExtraUsage", "autoMemoryEnabled", "claudeOutputStyle", "strictMcpConfig", "disableRefusalFallback", "disableModelAccessFallback"] as const) {
 		if (p[key] !== undefined && typeof p[key] !== "boolean") {
 			const fallback = key === "strictMcpConfig";
 			warn(`claude-bridge: invalid provider.${key}: expected a boolean, using ${fallback}`);

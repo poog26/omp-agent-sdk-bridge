@@ -82,13 +82,13 @@ test("tool input streams as Claude writes it unless the user opted out", () => {
 const DOCUMENTED_CHILD_ENV = new Set([
 	"ENABLE_CLAUDEAI_MCP_SERVERS", "DISABLE_AUTO_COMPACT", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
 	"CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS", "CLAUDE_AGENT_SDK_CLIENT_APP", "CLAUDE_CODE_DISABLE_1M_CONTEXT",
-	"CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+	"CLAUDE_CODE_MAX_OUTPUT_TOKENS", "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK",
 	"CLAUDE_CODE_PROMPT_CACHE_TTL", "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL", "CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING",
 ]);
 
 test("the bridge sets only Claude Code variables that Anthropic documents", () => {
 	for (const billing of ["inherit", "subscription", "apiKey"]) {
-		const env = ccChildEnv({ billing, clientApp: "omp-agent-sdk-bridge/1.0.0", disableOneMContext: true, maxOutputTokens: 256 }, billing === "apiKey" ? { ANTHROPIC_API_KEY: "sk" } : {});
+		const env = ccChildEnv({ billing, clientApp: "omp-agent-sdk-bridge/1.0.0", disableOneMContext: true, maxOutputTokens: 256, disableRefusalFallback: true, disableModelAccessFallback: true }, billing === "apiKey" ? { ANTHROPIC_API_KEY: "sk" } : {});
 		const added = Object.keys(env).filter((k) => k !== "ANTHROPIC_API_KEY");
 		assert.deepEqual(added.filter((k) => !DOCUMENTED_CHILD_ENV.has(k)), [], billing);
 	}
@@ -102,6 +102,21 @@ test("an OMP response limit never raises a smaller inherited output limit", () =
 	assert.equal(ccChildEnv({ maxOutputTokens: outputTokenLimit(64, parent) }, parent).CLAUDE_CODE_MAX_OUTPUT_TOKENS, "64");
 	assert.equal(ccChildEnv({}, parent).CLAUDE_CODE_MAX_OUTPUT_TOKENS, "128");
 	for (const limit of [0, -2, 1.5, NaN, Infinity]) assert.throws(() => outputTokenLimit(limit, parent), /positive integer/);
+});
+
+test("fallback switches set their own variable, and leaving one off keeps an inherited choice", () => {
+	const refusal = "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK";
+	const access = "CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK";
+	const parent = {};
+	const one = ccChildEnv({ disableRefusalFallback: true }, parent);
+	assert.deepEqual([one[refusal], one[access]], ["1", undefined]);
+	const both = ccChildEnv({ disableRefusalFallback: true, disableModelAccessFallback: true }, parent);
+	assert.deepEqual([both[refusal], both[access]], ["1", "1"]);
+	assert.deepEqual(parent, {});
+	for (const off of [undefined, false]) {
+		const env = ccChildEnv({ disableRefusalFallback: off, disableModelAccessFallback: off }, { [refusal]: "1" });
+		assert.deepEqual([env[refusal], access in env], ["1", false]);
+	}
 });
 
 test("building the child env never mutates the parent env", () => {

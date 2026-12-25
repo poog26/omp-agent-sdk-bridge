@@ -91,6 +91,10 @@ export interface ChildEnvOptions {
 	/** Hold native 1M models to the 200K window selected for this query. */
 	disableOneMContext?: boolean;
 	maxOutputTokens?: number;
+	/** Return a refusal instead of retrying it on another model. */
+	disableRefusalFallback?: boolean;
+	/** Fail when the account can't use the requested model instead of switching. */
+	disableModelAccessFallback?: boolean;
 }
 
 /**
@@ -175,6 +179,9 @@ export function ccChildEnv(opts: ChildEnvOptions = {}, parent: NodeJS.ProcessEnv
 	if (opts.clientApp) setEnvKey(env, "CLAUDE_AGENT_SDK_CLIENT_APP", opts.clientApp);
 	if (opts.disableOneMContext) setEnvKey(env, "CLAUDE_CODE_DISABLE_1M_CONTEXT", "1");
 	if (opts.maxOutputTokens !== undefined) setEnvKey(env, "CLAUDE_CODE_MAX_OUTPUT_TOKENS", String(opts.maxOutputTokens));
+	// Unset leaves the user's own choice in place, so an exported "1" keeps working.
+	if (opts.disableRefusalFallback) setEnvKey(env, "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1");
+	if (opts.disableModelAccessFallback) setEnvKey(env, "CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK", "1");
 	// Claude Code's documented TTL controls, for both of its request buckets (main
 	// conversation, and side requests such as titles). On a subscription it would
 	// otherwise write 1h entries, billed at 2x input against 1.25x for 5m; measured on

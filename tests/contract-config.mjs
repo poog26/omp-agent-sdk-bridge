@@ -148,7 +148,7 @@ test("malformed opt-ins and explicit full-mode restrictions fail closed", (t) =>
 	const warnings = [];
 	t.mock.method(console, "error", (message) => warnings.push(message));
 	const config = loadFixture(t, {
-		provider: { allowExtraUsage: "false", claudeHooks: "false", longContextExtraUsage: 1, strictMcpConfig: null },
+		provider: { allowExtraUsage: "false", claudeHooks: "false", longContextExtraUsage: 1, strictMcpConfig: null, disableRefusalFallback: "true", disableModelAccessFallback: 1 },
 		askClaude: { defaultMode: "full" },
 	}, {
 		askClaude: { allowFullMode: "false" },
@@ -157,6 +157,9 @@ test("malformed opt-ins and explicit full-mode restrictions fail closed", (t) =>
 	assert.equal(config.provider.claudeHooks, false);
 	assert.equal(config.provider.longContextExtraUsage, false);
 	assert.equal(config.provider.strictMcpConfig, true);
+	assert.equal(config.provider.disableRefusalFallback, false);
+	assert.equal(config.provider.disableModelAccessFallback, false);
+	assert.ok(warnings.some((warning) => /invalid provider.disableRefusalFallback/.test(warning)));
 	assert.equal(config.askClaude.allowFullMode, false);
 	assert.equal(config.askClaude.defaultMode, "read");
 	assert.ok(warnings.some((warning) => /invalid askClaude.allowFullMode/.test(warning)));

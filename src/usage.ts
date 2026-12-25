@@ -5,6 +5,7 @@
 
 import type { SDKAssistantMessage, SDKPartialAssistantMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { Usage } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
+import { ResponseAttempts } from "./served-model.js";
 
 export interface TokenPrice {
 	input: number;
@@ -95,15 +96,58 @@ function combinedUsage(prior: Usage, latest: Usage): Usage {
 	return total;
 }
 
-/** One OMP reply. Each Claude response reports cumulative snapshots of its own usage. */
+/** Tokens a model ran; `model` is undefined for the requested one. */
+interface ServedTokens {
+	model?: string;
+	usage: Usage;
+}
+
+const COSTS = ["input", "output", "cacheRead", "cacheWrite", "total"] as const;
+
+/**
+ * One OMP reply. Each Claude response reports cumulative snapshots of its own usage.
+ * Token counts cover the returned attempts; the cost also includes billed attempts that
+ * refused and handed over, each at the price of the model that ran it.
+ */
 export class ReplyUsage {
 	private prior?: Usage;
 	private current?: Usage;
+	private attempts: ResponseAttempts;
+	private rows: ServedTokens[] = [];
+	private settled: ServedTokens[] = [];
 	private id?: string;
 	private state?: "streaming" | "stopped" | "unstreamed";
 	total?: Usage;
 
-	observe(message: SDKPartialAssistantMessage | SDKAssistantMessage, model: { cost: TokenPrice }, price: PriceFn): Usage | undefined {
+	constructor(private readonly requested: string) {
+		this.attempts = new ResponseAttempts(requested);
+	}
+
+	/** The model behind the latest response, when it isn't the requested one. */
+	get servedModel(): string | undefined {
+		return this.attempts.model;
+	}
+
+	/** Tokens of every response and billed refusal, by the model that ran them. */
+	byModel(): Map<string | undefined, Pick<Usage, "input" | "output" | "cacheRead" | "cacheWrite">> {
+		const totals = new Map<string | undefined, Pick<Usage, "input" | "output" | "cacheRead" | "cacheWrite">>();
+		for (const { model, usage } of [...this.settled, ...this.rows]) {
+			const { input, output, cacheRead, cacheWrite } = usage;
+			const sum = totals.get(model);
+			totals.set(model, !sum ? { input, output, cacheRead, cacheWrite } : {
+				input: sum.input + input, output: sum.output + output,
+				cacheRead: sum.cacheRead + cacheRead, cacheWrite: sum.cacheWrite + cacheWrite,
+			});
+		}
+		return totals;
+	}
+
+	/** `modelFor` finds the price of a served model; it gets undefined for the requested one. */
+	observe(
+		message: SDKPartialAssistantMessage | SDKAssistantMessage,
+		modelFor: (served: string | undefined) => { cost: TokenPrice },
+		price: PriceFn,
+	): Usage | undefined {
 		let report: unknown;
 		if (message.type === "assistant") {
 			const { id, usage } = message.message;
@@ -111,6 +155,7 @@ export class ReplyUsage {
 			if (!usage || message.error || (this.state !== "unstreamed" && this.state && (!id || id === this.id))) return;
 			if (id !== this.id) this.begin(id);
 			this.state = "unstreamed";
+			this.attempts.message(message.message);
 			report = usage;
 		} else if (message.event.type === "message_start") {
 			this.begin(message.event.message?.id);
@@ -120,16 +165,32 @@ export class ReplyUsage {
 			if (message.event.delta?.stop_reason) this.state = "stopped";
 			report = message.event.usage;
 		}
+		if (message.type === "stream_event") this.attempts.event(message.event);
 		if (!report) return;
+		const { model, waived, declined } = this.attempts;
 		const current = this.current ??= emptyUsage();
-		applyClaudeUsage(current, report as Report, model, price);
+		applyClaudeUsage(current, report as Report, modelFor(model), price);
+		if (waived) current.cost = emptyUsage().cost;
+		this.rows = [{ model, usage: current }];
+		for (const attempt of declined) {
+			if (!attempt.billed) continue;
+			const usage = emptyUsage();
+			applyClaudeUsage(usage, attempt.report, modelFor(attempt.model), price);
+			for (const key of COSTS) current.cost[key] += usage.cost[key];
+			this.rows.push({ model: attempt.model, usage });
+		}
 		this.total = this.prior ? combinedUsage(this.prior, current) : current;
 		return this.total;
 	}
 
 	private begin(id: string | undefined): void {
 		// A second start before a stop replaces an interrupted attempt.
-		if (this.state === "stopped" || this.state === "unstreamed") this.prior = this.total;
+		if (this.state === "stopped" || this.state === "unstreamed") {
+			this.prior = this.total;
+			this.settled.push(...this.rows);
+		}
+		this.rows = [];
+		this.attempts = new ResponseAttempts(this.requested);
 		this.current = undefined;
 		this.id = id;
 	}
