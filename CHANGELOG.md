@@ -25,6 +25,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Retry deleting a temporary session mirror after 100 ms, 300 ms and 1 s when Windows still holds the file, instead of once.
 - Apply the Claude-plan cache-refresh rule when the login is confirmed only after a fast turn has finished.
 - Shorten AskClaude action paths against the session's working directory instead of the process's.
+- Asides can read files (OMP 19.8.2+) and see completed tool results while the main conversation keeps working. OMP enforces the read-only tool set.
+- Avoid replaying stale signed thinking after compaction or when a follow-up aside sees new main conversation history.
+- Let OMP 19.8.9+ recover from schema failures within its limit of three retries, without repeating completed tools.
+- Keep the replacement answer and report the serving model when Claude Code switches models. Discard declined tool calls before execution.
+- When a reply fails or is cancelled before any visible output, keep its prompt in the conversation as OMP's built-in Anthropic provider does, without a placeholder reply.
+- Thanks to [@felixtremblay](https://github.com/felixtremblay/omp-agent-sdk-bridge/commit/9dfff75) for the asides, retry, model-fallback and interrupted-reply fixes above.
 
 ## [0.11.9] - 2026-12-21
 

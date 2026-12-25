@@ -56,6 +56,8 @@ mock.module("@anthropic-ai/claude-agent-sdk", () => ({
 }));
 const { default: extension, __test } = await import("../src/index.ts");
 const { AuthStorage, streamSimple } = await import("@oh-my-pi/pi-ai");
+const AIError = await import("@oh-my-pi/pi-ai/error");
+const { capsSchemaRetries, runsBtwReads: btwReads } = (await import("../src/omp-version.ts")).ompFeatures((await import("@oh-my-pi/pi-utils")).VERSION);
 const { ModelRegistry } = await import("@oh-my-pi/pi-coding-agent/config/model-registry");
 const { bindPreparedExtensions } = await import("@oh-my-pi/pi-coding-agent/extensibility/extensions/loader");
 const auth = await AuthStorage.create(join(agentDir, "bridge", "agent.db"));
@@ -153,7 +155,8 @@ for (const id of ["claude-opus-5-6", "claude-sonnet-5-6"]) {
 		const answer = await registered.streamSimple(selected, ctx, { ...opts, sessionId: `launch-${id}` }).result();
 		assert.equal(answer.stopReason, "stop", answer.errorMessage);
 		const { options } = queries.at(-1);
-		assert.equal(options.model ?? options.extraArgs.model, id);
+		assert.equal(options.model, id);
+		assert.equal(options.strictMcpConfig, true);
 		assert.equal(options.effort, effort);
 		assert.deepEqual(options.thinking, { type: "adaptive", display });
 	}
@@ -233,6 +236,75 @@ console.log("ok   completed assistant + result fallback emits the answer once");
 	}
 }
 console.log("ok   SDK block interleaving, replacement replies, and truncation preserve the stream contract");
+
+{
+	const frame = event => ({ type: "stream_event", event });
+	const start = (id, served = model.id) => frame({ type: "message_start", message: { id, model: served, usage: { input_tokens: 12 } } });
+	const block = (index, content_block) => [
+		frame({ type: "content_block_start", index, content_block }),
+		frame({ type: "content_block_stop", index }),
+	];
+	const text = (index, value) => [
+		frame({ type: "content_block_start", index, content_block: { type: "text", text: "" } }),
+		frame({ type: "content_block_delta", index, delta: { type: "text_delta", text: value } }),
+		frame({ type: "content_block_stop", index }),
+	];
+	const stop = stop_reason => [
+		frame({ type: "message_delta", delta: { stop_reason }, usage: { output_tokens: 8 } }),
+		frame({ type: "message_stop" }),
+	];
+	const other = "claude-sonnet-5-6";
+	const refused = [start("a"), ...text(0, "withdrawn"), ...block(1, toolRequest("declined").message.content[0]), ...stop("refusal")];
+	const answer = [start("b", `${other}[1m]`), ...text(0, "replacement"), ...stop("end_turn"), success("replacement")];
+	const retried = await run(async function* () {
+		yield* refused;
+		const declined = await withToolClient(queries.at(-1).options.mcpServers["custom-tools"], client =>
+			client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) }));
+		assert.equal(declined.isError, true, "a declined call must not park the query");
+		yield* answer;
+	});
+	assert.equal(retried.stopReason, "stop", retried.errorMessage);
+	assert.deepEqual(retried.content, [{ type: "text", text: "replacement" }]);
+	assert.equal(retried.upstreamModel, other);
+	assert.equal(retried.usage.output, 16, "the refused attempt is still billed");
+
+	const terminal = await run([...refused, { ...success("declined"), stop_reason: "refusal" }]);
+	assert.equal(terminal.stopReason, "error");
+	assert.ok(!terminal.content.some(b => b.type === "toolCall"));
+	const charged = await run([...refused, overage, ...answer]);
+	assert.match(charged.errorMessage, /Extra Usage/);
+
+	const malformed = { ...assistant("malformed"), uuid: "dropped" };
+	const reparsed = await run([malformed, { ...assistant("replacement"), uuid: "kept", supersedes: ["dropped"] }, success("replacement")]);
+	assert.deepEqual(reparsed.content, retried.content, "a response Claude Code withdraws without a refusal is removed too");
+
+	const handoff = { type: "fallback", from: { model: model.id }, to: { model: other } };
+	const continued = await run([
+		start("server"), ...text(0, "kept"), ...block(1, { type: "redacted_thinking", data: "discarded" }),
+		...block(2, toolRequest("declined").message.content[0]), ...block(3, handoff),
+		...block(4, toolRequest("accepted").message.content[0]), ...stop("tool_use"),
+	]);
+	assert.deepEqual(continued.content.map(b => b.id ?? b.text ?? b.type), ["kept", "fallback", "accepted"]);
+	assert.equal(continued.upstreamModel, other);
+
+	const textOnly = await run([
+		start("chain"), ...text(0, "kept "), ...block(1, toolRequest("declined-1").message.content[0]), ...block(2, handoff),
+		...block(3, { type: "redacted_thinking", data: "declined too" }), ...block(4, toolRequest("declined-2").message.content[0]),
+		...block(5, { type: "fallback", from: { model: other }, to: { model: model.id } }),
+		...text(6, "answer"), ...stop("end_turn"), success("kept answer"),
+	]);
+	assert.equal(textOnly.stopReason, "stop", "declined calls must not leave the turn waiting for tools");
+	assert.deepEqual(textOnly.content.map(b => b.text ?? b.type), ["kept ", "fallback", "fallback", "answer"]);
+	assert.equal(textOnly.upstreamModel, undefined, "the last fallback returned to the requested model");
+
+	const late = await run([
+		start("late"), ...text(0, "kept "), ...block(1, handoff), ...text(2, "answer"),
+		{ type: "assistant", message: { id: "late", model: model.id, content: [{ type: "text", text: "answer" }] } },
+		...stop("end_turn"), success("kept answer"),
+	]);
+	assert.equal(late.upstreamModel, other, "a completed message naming the first model does not undo the handoff");
+}
+console.log("ok   fallback keeps accepted tools and usage, retracts refused attempts and still stops on Extra Usage");
 {
 	// OMP 19.4.9+ shows "waiting for a response" 20s into a request unless frames reach
 	// its trace; Claude Code owns the HTTP stream, so the bridge reports them.
@@ -395,9 +467,16 @@ console.log("ok   a hidden context message after the user's prompt joins the pro
 		assert.equal(queries.at(-1).options.resume, undefined);
 		assert.deepEqual(queries.at(-1).input, expected);
 	}
-	const aborted = { ...thinking, stopReason: "aborted" };
-	await runHistory([...history, aborted, follow], "aborted-thinking");
-	assert.deepEqual(queries.at(-1).input, expected.slice(2), "aborted questions are not resent as new prompts");
+	for (const stopReason of ["aborted", "error"]) {
+		for (const content of [thinking.content, []]) {
+			await runHistory([...history, { ...thinking, stopReason, content }, follow], `${stopReason}-${content.length}`);
+			assert.deepEqual(queries.at(-1).input, expected, "like OMP's own provider, a reply cut off before visible output leaves its prompt pending");
+			assert.doesNotMatch(readFileSync(sessionPath(queries.at(-1).options.resume, agentDir), "utf8"), /incompatible content/);
+		}
+	}
+	const partial = { ...thinking, stopReason: "aborted", content: [...thinking.content, { type: "text", text: "partial reply" }] };
+	await runHistory([...history, partial, follow], "aborted-partial");
+	assert.deepEqual(queries.at(-1).input, expected.slice(2), "a visible partial reply still separates the prompts");
 }
 console.log("ok   thinking-only replies are omitted from replay and cannot split prompts or anchor forks");
 
@@ -693,6 +772,8 @@ console.log("ok   truncated or malformed tool input never reaches OMP as a runna
 		const answer = await run(batch, ctx);
 		assert.equal(answer.stopReason, "error");
 		assert.match(answer.errorMessage, /schema/);
+		assert.equal(answer.stopDetails?.type, capsSchemaRetries ? stop : undefined);
+		assert.equal(AIError.retriable(answer.errorId ?? 0), capsSchemaRetries, "retried only where OMP caps it");
 		assert.deepEqual(answer.content, []);
 		assert.equal(answer.usage.output, 37);
 	}
@@ -700,6 +781,9 @@ console.log("ok   truncated or malformed tool input never reaches OMP as a runna
 		assistant("invalid output"), invalid]);
 	assert.equal(steered.stopReason, "error");
 	assert.deepEqual(steered.content, [{ type: "text", text: "valid reply" }]);
+	const charged = await run([event({ type: "message_delta", delta: { stop_reason: stop } }), overage, invalid]);
+	assert.match(charged.errorMessage, /Extra Usage/);
+	assert.equal(charged.stopDetails, undefined, "OMP must not retry past an Extra Usage stop");
 }
 console.log("ok   schema failures discard only the failed response, not earlier replies or usage");
 {
@@ -758,7 +842,7 @@ console.log("ok   cancellation stops before SDK and mirror work; an aborted iter
 }
 console.log("ok   hard tool choices never release an incompatible request or a parked tool result");
 
-for (const sessionId of ["main:side:one-off", "main:side:conversation:btw:test:0"]) {
+for (const sessionId of ["main:side:one-off", "main:side:conversation:other:test:0"]) {
 	messages = async function* (closed) {
 		yield toolRequest("toolu_side_denied");
 		await closed;
@@ -774,7 +858,7 @@ for (const sessionId of ["main:side:one-off", "main:side:conversation:btw:test:0
 		client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) }));
 	assert.equal(denied.isError, true, "the exposed schema has no executable handler on side turns");
 }
-console.log("ok   one-off side requests and /btw reject tool attempts without parking");
+console.log("ok   one-off and unrelated keyed side requests reject tool attempts without parking");
 
 // OMP converts the hidden capture message to developer + agent attribution.
 // The same pasted text in an ordinary user turn must reach Claude unchanged.
@@ -1145,7 +1229,7 @@ await startBinding(parent, askContext);
 		assert.equal(answer.content[0]?.text, "continued on new settings", answer.errorMessage);
 		assert.ok(parked.closed);
 		const next = queries.at(-1).options;
-		if (change === "model") assert.match(next.extraArgs.model, /^claude-haiku-5-5(?:\[1m\])?$/);
+		if (change === "model") assert.match(next.model, /^claude-haiku-5-5(?:\[1m\])?$/);
 		else if (change === "limit") assert.equal(next.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, "128");
 		else assert.deepEqual(next.thinking, { type: "adaptive", display: "omitted" });
 		assert.ok(next.resume);
@@ -1283,7 +1367,7 @@ console.log("ok   an idle in-memory query takes the user's prompt and its hidden
 			const apiKey = await registry.getApiKey(model);
 			const answer = await streamSimple(model, context, { ...sessions[i].options, apiKey }).result();
 			assert.equal(answer.content[0]?.text, "first dispatch", answer.errorMessage);
-			assert.equal(queries.at(-1).options.extraArgs.model, cliModel, "the initiating session still chooses the SDK model");
+			assert.equal(queries.at(-1).options.model, cliModel, "the initiating session still chooses the SDK model");
 		}
 		assert.deepEqual(payloads, [{ requestedModel: model.id }, { requestedModel: model.id }]);
 	} finally {
@@ -1608,13 +1692,14 @@ assert.equal(defaultRead.details.error, undefined);
 assert.equal(queries.at(-1).options.permissionMode, "dontAsk");
 assert.equal(queries.at(-1).options.allowDangerouslySkipPermissions, undefined);
 assert.ok(queries.at(-1).options.allowedTools.includes("Read"));
-assert.equal(queries.at(-1).options.extraArgs.model, "claude-opus-5-6");
+assert.equal(queries.at(-1).options.model, "claude-opus-5-6");
+assert.equal(queries.at(-1).options.strictMcpConfig, true);
 for (const [family, expectedLimit] of [["sonnet", undefined], ["opus-200k", "1"]]) {
 	messages = [success("delegated")];
 	const result = await ask.execute("family", { prompt: "test", model: family, thinking: "off", isolated: true }, undefined, undefined, askContext);
 	assert.equal(result.content[0].text, "delegated");
 	const { options } = queries.at(-1);
-	assert.equal(options.extraArgs.model, `claude-${family.split("-")[0]}-5-6`);
+	assert.equal(options.model, `claude-${family.split("-")[0]}-5-6`);
 	assert.equal(options.env.CLAUDE_CODE_DISABLE_1M_CONTEXT, expectedLimit);
 	assert.equal(options.effort, "low");
 	assert.deepEqual(options.thinking, { type: "adaptive", display: "omitted" });
@@ -2116,7 +2201,8 @@ const warmThinking = { type: "stream_event", event: {
 				assert.deepEqual(child.options[key], turn.options[key], key);
 			}
 			assert.deepEqual(Object.keys(child.options.mcpServers), Object.keys(turn.options.mcpServers));
-			assert.equal(child.options.extraArgs.model, turn.options.extraArgs.model);
+			assert.equal(child.options.model, turn.options.model);
+			assert.equal(child.options.strictMcpConfig, true);
 		}
 		const ledger = readFileSync(join(cwd, "claude-bridge", "usage-ledger.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
 		assert.deepEqual(ledger.filter(row => row.kind === "warm").slice(-2).map(row => [row.cacheRead, row.cacheWrite, row.output]), [[5000, 0, 1], [5000, 0, 3]]);
@@ -2307,6 +2393,7 @@ realWarmer: {
 	const binding = await bind();
 	const manager = SessionManager.create(agentDir, join(agentDir, "journal-real-warmer"));
 	const { runner, options } = await hostBinding(binding, manager);
+	const beforeSeed = queries.length;
 	const seed = await run([success("real warmer fixture")], context, options);
 	assert.equal(seed.stopReason, "stop", seed.errorMessage);
 	messages = [warmUsage, warmThinking];
@@ -2359,7 +2446,7 @@ realWarmer: {
 		assert.equal(await decided.promise, "warm", "OMP otherwise would replay");
 		assert.equal((await warmed.promise)?.message.usage.cacheRead, 5000, "OMP receives the refresh usage");
 		assert.equal(streams, 1);
-		assert.equal(queries.length, before + 2, "only the real turn and one refresh reached the SDK");
+		assert.equal(queries.length, beforeSeed + 2, "only the real turn and one refresh reached the SDK");
 		// Cancel while OMP is waiting on an extension decision. Even approving the
 		// stale decision must not dispatch a refresh.
 		decided = Promise.withResolvers();
@@ -2371,7 +2458,7 @@ realWarmer: {
 		pendingDecision.resolve("warm");
 		await new Promise(setImmediate);
 		assert.equal(streams, 1, "late approval cannot replay after cancellation");
-		assert.equal(queries.length, before + 2);
+		assert.equal(queries.length, beforeSeed + 2);
 
 		// Cancellation after the provider accepted the replay, before generation.
 		const accepted = Promise.withResolvers();
@@ -2932,13 +3019,13 @@ console.log("ok   disposing a bound OMP session cancels a side turn waiting to d
 }
 console.log("ok   malformed catalog and section fields cannot prevent OMP provider registration");
 
-async function withInMemoryTool({ settings, ...tool }, test) {
+async function withSessionTool({ settings, sessionManager = SessionManager.inMemory(agentDir), ...tool }, test) {
 	const { createAgentSession } = await import("@oh-my-pi/pi-coding-agent");
 	const { initializeExtensions } = await import("@oh-my-pi/pi-coding-agent/modes/runtime-init");
 	const { session } = await createAgentSession({
 		cwd: agentDir, agentDir: process.env.PI_CODING_AGENT_DIR,
 		model, modelRegistry: registry, authStorage: auth,
-		sessionManager: SessionManager.inMemory(agentDir),
+		sessionManager,
 		settings: Settings.isolated({ "secrets.enabled": false, ...settings }),
 		customTools: [{ label: tool.name, description: "An inert offline fixture", approval: "read", loadMode: "essential", ...tool }],
 		preloadedPreparedExtensions: prepared, disableExtensionDiscovery: true, cacheWarming: "off",
@@ -2961,7 +3048,7 @@ async function withInMemoryTool({ settings, ...tool }, test) {
 	const executed = [];
 	const delivered = [];
 	const intent = "Inspect offline fixture";
-	await withInMemoryTool({
+	await withSessionTool({
 		name: "fixture_intent", settings: { "tools.intentTracing": true },
 		parameters: z.object({ marker: z.string() }),
 		execute: async (_id, args) => {
@@ -2994,6 +3081,166 @@ async function withInMemoryTool({ settings, ...tool }, test) {
 }
 console.log("ok   OMP tool intent labels do not interrupt an unsaved tool round");
 
+if (btwReads) {
+	const { btwPromptMessage, runBtwTurn } = await import("@oh-my-pi/pi-coding-agent/session/btw-turn");
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const { z } = await import("zod");
+	const firstResult = Promise.withResolvers();
+	const release = Promise.withResolvers();
+	const delivered = [];
+	await withSessionTool({
+		sessionManager: SessionManager.create(agentDir, join(agentDir, "journal-aside")),
+		settings: { "secrets.enabled": "on" },
+		name: "fixture_aside",
+		parameters: z.object({ part: z.string() }),
+		execute: async (_id, { part }) => {
+			if (part === "second") await release.promise;
+			return { content: [{ type: "text", text: `${part} result` }], details: {} };
+		},
+	}, async session => {
+		const parts = ["first", "second"];
+		session.subscribe(event => {
+			if (event.type === "message_end" && event.message.role === "toolResult" && event.message.toolCallId === "toolu_first") firstResult.resolve();
+		});
+		messages = async function* () {
+			const server = queries.at(-1).options.mcpServers["custom-tools"];
+			yield { type: "assistant", message: { content: [
+				{ type: "thinking", thinking: "plan", signature: "original_signature" },
+				{ type: "text", text: "Reading both parts." },
+				...parts.map(part => ({ type: "tool_use", id: `toolu_${part}`, name: "mcp__custom-tools__fixture_aside", input: { part } })),
+			] } };
+			await withToolClient(server, async client => {
+				for (const part of parts) {
+					const result = await client.callTool({ name: "fixture_aside", arguments: { part } }, undefined, { signal: AbortSignal.timeout(5000) });
+					delivered.push(result.content[0].text);
+				}
+			});
+			yield success("main finished");
+		};
+		const before = queries.length;
+		const replay = [];
+		const aside = async question => {
+			const answer = await runBtwTurn(session, {
+				question, replay, working: true, conversationKey: "btw:working:0",
+				onTextDelta() {}, signal: AbortSignal.timeout(5000),
+			});
+			replay.push(btwPromptMessage(question, undefined, { working: true }, Date.now()), ...answer.messages);
+			return answer.replyText;
+		};
+		const main = session.prompt("Read both parts.");
+		try {
+			await Promise.race([firstResult.promise, main]);
+			const path = join(process.env.PI_CODING_AGENT_DIR, "skill", "reference.txt");
+			const target = join(agentDir, "forbidden-side-write.txt");
+			const lookups = [];
+			messages = async function* () {
+				const server = queries.at(-1).options.mcpServers["custom-tools"];
+				const calls = [
+					{ name: "read", arguments: { path } },
+					{ name: "write", arguments: { path: target, content: "not permitted" } },
+				];
+				yield { type: "assistant", message: { content: [
+					{ type: "thinking", thinking: "check", signature: "side_signature" },
+					...calls.map(call => ({ type: "tool_use", id: `side_${call.name}`, name: `mcp__custom-tools__${call.name}`, input: call.arguments })),
+				] } };
+				await withToolClient(server, async client => {
+					for (const call of calls) lookups.push(await client.callTool(call, undefined, { signal: AbortSignal.timeout(5000) }));
+				});
+				yield { type: "assistant", message: { content: [
+					{ type: "thinking", thinking: "done", signature: "answer_signature" },
+					{ type: "text", text: "The first part is ready." },
+				] } };
+				yield success("The first part is ready.");
+			};
+			assert.equal(await aside("What is ready?"), "The first part is ready.");
+			assert.match(lookups[0].content[0].text, /REFERENCE FIXTURE BODY/);
+			assert.equal(lookups[1].isError, true);
+			assert.match(lookups[1].content[0].text, /does not run in a side turn/);
+			assert.equal(existsSync(target), false);
+			const { options } = queries.at(-1);
+			const file = sessionPath(options.resume, options.cwd);
+			const mirror = readFileSync(file, "utf8");
+			assert.match(mirror, /Reading both parts\./);
+			assert.match(mirror, /first result/);
+			assert.doesNotMatch(mirror, /toolu_second|no tool result recorded|original_signature/);
+			appendFileSync(file, JSON.stringify({ type: "marker", note: "unchanged topic" }) + "\n");
+			messages = [success("Still reading.")];
+			assert.equal(await aside("And now?"), "Still reading.");
+			assert.match(readFileSync(file, "utf8"), /unchanged topic/);
+			assert.deepEqual(delivered, []);
+		} finally {
+			release.resolve();
+			await main;
+		}
+		assert.deepEqual(delivered, ["first result", "second result"]);
+		assert.equal(queries.length, before + 3, "both tool batches resumed on their own SDK query");
+		messages = [success("Both ready.")];
+		assert.equal(await aside("Finished?"), "Both ready.");
+		const { resume, cwd } = queries.at(-1).options;
+		const rebuilt = readFileSync(sessionPath(resume, cwd), "utf8");
+		assert.match(rebuilt, /second result/);
+		assert.match(rebuilt, /REFERENCE FIXTURE BODY/);
+		assert.match(rebuilt, /original_signature/);
+		assert.doesNotMatch(rebuilt, /side_signature|answer_signature|unchanged topic/);
+	});
+}
+console.log(btwReads ? "ok   a working aside sees completed results while the main tool batch stays live" : "skip a working aside needs OMP 19.8.2+");
+
+if (btwReads) {
+	const { runner, options } = await hostBinding(await bind(), SessionManager.create(agentDir, join(agentDir, "journal-parked-aside")));
+	const opts = { ...options, sessionId: `${options.sessionId}:side:conversation:btw:parked:0`, parentSessionId: options.sessionId };
+	const park = async signal => {
+		messages = async function* (closed) { yield toolRequest("toolu_aside_read"); await closed; };
+		const request = await registered.streamSimple(model, context, { ...opts, signal }).result();
+		assert.equal(request.stopReason, "toolUse", request.errorMessage);
+		return queries.at(-1);
+	};
+	const controller = new AbortController();
+	const interrupted = await park(controller.signal);
+	controller.abort();
+	assert.equal(interrupted.closed, true, "cancelling a side read closes the parked SDK child");
+	const superseded = await park();
+	const current = await park();
+	assert.equal(superseded.closed, true, "a fresh same-key prompt retires an unanswered side request");
+	assert.equal(current.closed, false);
+	await runner.emit({ type: "session_switch", reason: "new" });
+	assert.equal(current.closed, true, "a session switch releases a waiting side child");
+}
+if (btwReads) console.log("ok   cancellation, replacement and session changes release parked aside queries");
+
+{
+	const { z } = await import("zod");
+	let executions = 0;
+	let attempts = 0;
+	await withSessionTool({
+		sessionManager: SessionManager.create(agentDir, join(agentDir, "journal-schema-retry")),
+		settings: { "retry.baseDelayMs": 1, "retry.modelFallback": false, "retry.maxRetries": 8 },
+		name: "fixture_schema",
+		parameters: z.object({}),
+		execute: async () => {
+			executions++;
+			return { content: [{ type: "text", text: "already completed" }], details: {} };
+		},
+	}, async session => {
+		messages = async function* () {
+			if (!attempts) {
+				const server = queries.at(-1).options.mcpServers["custom-tools"];
+				yield { type: "assistant", message: { content: [
+					{ type: "tool_use", id: "toolu_schema_ready", name: "mcp__custom-tools__fixture_schema", input: {} },
+				] } };
+				await withToolClient(server, client => client.callTool({ name: "fixture_schema", arguments: {} }, undefined, { signal: AbortSignal.timeout(5000) }));
+			}
+			attempts++;
+			yield { ...success("discard me"), stop_reason: "schema_enforcement_failed" };
+		};
+		await session.prompt("Run the fixture once.");
+		await session.waitForIdle();
+		assert.equal(executions, 1);
+		assert.equal(attempts, capsSchemaRetries ? 4 : 1, "OMP bounds schema recovery to three retries");
+	});
+}
+console.log("ok   OMP retries schema failures within its cap without repeating completed tools");
+
 {
 	const { z } = await import("zod");
 	const args = { file_path: "legacy marker", path: "current marker" };
@@ -3004,7 +3251,7 @@ console.log("ok   OMP tool intent labels do not interrupt an unsaved tool round"
 		const expected = native ? { path: args.file_path } : args;
 		const input = native ? { file_path: args.file_path } : args;
 		const executed = [];
-		await withInMemoryTool({
+		await withSessionTool({
 			name: "read",
 			parameters: z.object({ file_path: z.string().optional(), path: z.string() }),
 			execute: async (_id, received) => {
@@ -3191,6 +3438,9 @@ console.log("ok   cut-off response followed by second message_start clears stale
 	const call = await registered.streamSimple(model, { ...baseCtx, messages: [u1] }, opt).result();
 	assert.equal(call.stopReason, "toolUse");
 	const parked = queries.at(-1);
+	const partial = await registered.streamSimple(model, { ...baseCtx, messages: [u1, call, toolResult("toolu_p1", "A")] }, opt).result();
+	assert.match(partial.errorMessage, /do not match the preceding tool calls/);
+	assert.equal(queries.at(-1), parked, "a partial main batch must not dispatch");
 	// Interleaved steer between toolu_p1 and toolu_p2 must be pushed to promptStream even though last message is toolResult.
 	const done = await registered.streamSimple(model, {
 		...baseCtx,

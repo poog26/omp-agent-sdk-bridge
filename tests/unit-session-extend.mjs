@@ -165,7 +165,7 @@ test("after an abort at a tool round, CC's records for the round are kept and OM
 	const [answer, ...rest] = records.slice(result.keptRecords);
 	assert.equal(answer.parentUuid, "t3");
 	assert.deepEqual(answer.message.content.map((b) => [b.tool_use_id, b.content, Boolean(b.is_error)]), [["toolu_a", "result a", false], ["toolu_b", "aborted", true]]);
-	assert.deepEqual(rest.map((r) => r.message.role), ["assistant"]);
+	assert.deepEqual(rest, [], "an empty reply adds no record");
 	assert.ok(!records.some((r) => r.uuid === "a2" || r.uuid === "late"), "records after the clean point are dropped");
 });
 

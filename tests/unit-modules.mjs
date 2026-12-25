@@ -6,6 +6,7 @@ import { effortFor, planThinking } from "../src/effort.ts";
 import { askClaudeToolPolicy, resolveAskClaudeMode, READ_ONLY_TOOLS } from "../src/askclaude-tools.ts";
 import { composeAppend, extractOmpPromptParts, isAgentPrompt } from "../src/omp-prompt.ts";
 import { convertPiMessages } from "../src/convert.ts";
+import { ompFeatures } from "../src/omp-version.ts";
 import { buildActionSummary, formatToolAction, shortPath } from "../src/askclaude-ui.ts";
 
 // --- child env ---
@@ -397,4 +398,9 @@ test("persona style: cache hit refreshes mtime so active persona survives LRU pr
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
+});
+
+test("OMP feature gates compare versions numerically and reject unknown ones", () => {
+	for (const version of ["18.15.0", "19.3.0", "19.7.12", "19.8.1", "unknown"]) assert.equal(ompFeatures(version).runsBtwReads, false, version);
+	for (const version of ["19.8.2", "19.8.14", "19.9.0", "19.10.0-beta.1", "20.0.0"]) assert.equal(ompFeatures(version).runsBtwReads, true, version);
 });

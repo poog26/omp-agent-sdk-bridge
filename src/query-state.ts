@@ -90,7 +90,9 @@ export class QueryContext {
 	// Per-turn (reset together)
 	turnOutput: AssistantMessage | null = null;
 	replyUsage!: ReplyUsage;
-	discardResponse = false;
+	failedResponse?: "schema_enforcement_failed" | "refusal";
+	/** SDK message behind each block: Claude Code names those when it withdraws a response. */
+	readonly blockUuids = new WeakMap<object, string>();
 	turnStarted = false;
 	responseStart = 0;
 	streamResponseId?: string;
@@ -112,7 +114,7 @@ export class QueryContext {
 			stopReason: "stop", timestamp: Date.now(),
 		};
 		this.replyUsage = new ReplyUsage();
-		this.discardResponse = false;
+		this.failedResponse = undefined;
 		this.turnStarted = false;
 		this.responseStart = 0;
 		this.streamResponseId = undefined;

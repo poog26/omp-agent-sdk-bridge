@@ -1,5 +1,6 @@
 import { StringEnum, Type, calculateCost, getModels, type AssistantMessage, type AssistantMessageEventStream, type Context, type Model, type SimpleStreamOptions, type Tool, type Usage } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
 import * as piAi from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { filterProviderReplayMessages } from "@oh-my-pi/pi-agent-core";
 import { normalizeAnthropicToolSchema } from "@oh-my-pi/pi-ai/providers/anthropic";
@@ -12,7 +13,7 @@ import { convertToLlm, replaceLlmImagesWithText } from "@oh-my-pi/pi-coding-agen
 import { createSdkMcpServer, query, type AccountInfo, type McpSdkServerConfigWithInstance, type Query, type SDKAPIRetryMessage, type SDKMessage, type SDKRateLimitInfo, type SDKUserMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
 import type { Base64ImageSource, ContentBlockParam, MessageParam } from "@anthropic-ai/sdk/resources";
 import * as piTui from "@oh-my-pi/pi-tui";
-import { getAgentDir, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
+import { getAgentDir, parseStreamingJsonThrottled, VERSION as OMP_VERSION } from "@oh-my-pi/pi-utils";
 import { clearStreamingPartialJson, getStreamingPartialJson, kStreamingLastParseLen, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { createSession, deleteSession, getClaudeDir, repairToolPairing, type Session } from "cc-session-io";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -25,7 +26,8 @@ import { PROVIDER_ID, messageContentToText, convertPiMessages, isInvisibleReply,
 import { buildVariantModels, buildModels, parseVariantId, resolveRuntime, TWO_HUNDRED_K_CONTEXT, type ClaudeCodeRuntimeModel, type LongContextSettings, resolveModel, withSupplementalModels } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
-import { isSideConversation } from "./side-conversation.js";
+import { isSideConversation, sideSnapshot, withoutSignedThinking } from "./side-conversation.js";
+import { ompFeatures } from "./omp-version.js";
 import { messageFingerprint, historyMatches } from "./history-fingerprint.js";
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
 import { QueryContext, type RequestTraceHooks } from "./query-state.js";
@@ -617,7 +619,7 @@ function oneShotPrompt(messages: Context["messages"]): string | ContentBlockPara
 function resultErrorText(message: SDKMessage): string {
 	if (message.type === "result") {
 		const outcome = mapStopReason(message.stop_reason);
-		if (outcome.stop === "error" && outcome.discard) return outcome.error;
+		if (outcome.stop === "error" && outcome.reason === "schema_enforcement_failed") return outcome.error;
 	}
 	const result = message as SDKMessage & { subtype?: string; errors?: unknown; error?: unknown; result?: unknown };
 	if (Array.isArray(result.errors) && result.errors.length) return result.errors.map(String).join("\n");
@@ -961,6 +963,7 @@ async function runOneShot(
 			output.stopReason = wasAborted ? "aborted" : "error";
 			output.errorMessage = wasAborted ? "Operation aborted" :
 				explainRateLimitFailure(errorText ?? (!finished ? INCOMPLETE_STREAM : "Claude Code returned empty text"), limit);
+			if (omp.capsSchemaRetries && !wasAborted && errorText === SCHEMA_ERROR) markSchemaFailure(output);
 			if (!wasAborted && !finished && !errorText && assistantText) output.content.push({ type: "text", text: assistantText });
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
@@ -1447,6 +1450,7 @@ function resolveMcpTools(context: Context, excludeToolName?: string): {
 // Handlers close over the captured `queryCtx`, ensuring they operate on the
 // correct query's state while multiple queries run concurrently.
 const SIDE_TOOL_ERROR = "Tools are not available for this side request";
+const WITHDRAWN_TOOL_CALL: McpResult = { isError: true, content: [{ type: "text", text: "This tool call was withdrawn" }] };
 const denyToolHooks = {
 	PreToolUse: [{ hooks: [async () => ({
 		hookSpecificOutput: { hookEventName: "PreToolUse" as const, permissionDecision: "deny" as const, permissionDecisionReason: SIDE_TOOL_ERROR },
@@ -1468,8 +1472,8 @@ function buildMcpServers(tools: Tool[], queryCtx: QueryContext): Record<string, 
 				return { isError: true, content: [{ type: "text", text: CAPTURE_TOOL_ERROR }] };
 			}
 			const toolCallId = queryCtx.turnToolCallIds[queryCtx.nextHandlerIdx++];
-			if (!toolCallId) debug(`WARNING: mcp handler ${tool.name} has no toolCallId (idx=${queryCtx.nextHandlerIdx - 1}, available=${queryCtx.turnToolCallIds.length})`);
-			if (toolCallId && queryCtx.pendingResults.has(toolCallId)) {
+			if (!toolCallId) return WITHDRAWN_TOOL_CALL;
+			if (queryCtx.pendingResults.has(toolCallId)) {
 				const result = queryCtx.pendingResults.get(toolCallId)!;
 				queryCtx.pendingResults.delete(toolCallId);
 				debug(`mcp handler: ${tool.name} [${toolCallId}] → resolved from queue (${queryCtx.pendingResults.size} remaining)`);
@@ -1519,7 +1523,17 @@ function logServedContextWindow(label: string, message: SDKMessage, model: Model
 
 // --- Provider helpers: misc ---
 
-type Outcome = { stop: "stop" | "length" | "toolUse" } | { stop: "error"; error: string; discard: boolean };
+const omp = ompFeatures(OMP_VERSION);
+
+const SCHEMA_ERROR = "Claude Code could not satisfy the output or tool schema; the response was discarded.";
+
+type Outcome = { stop: "stop" | "length" | "toolUse" } | { stop: "error"; error: string; reason: "schema_enforcement_failed" | "refusal" };
+
+// OMP owns the retry budget and decides whether an earlier reply makes replay unsafe.
+function markSchemaFailure(output: AssistantMessage): void {
+	output.stopDetails = { type: "schema_enforcement_failed" };
+	output.errorId = AIError.create(AIError.Flag.ProviderFinishError);
+}
 
 function mapStopReason(reason: string | null | undefined): Outcome {
 	switch (reason) {
@@ -1527,8 +1541,8 @@ function mapStopReason(reason: string | null | undefined): Outcome {
 		case "max_tokens":
 		case "model_context_window_exceeded": return { stop: "length" };
 		case "schema_enforcement_failed":
-			return { stop: "error", error: "Claude Code could not satisfy the output or tool schema; the response was discarded.", discard: true };
-		case "refusal": return { stop: "error", error: "Claude Code refused the request", discard: false };
+			return { stop: "error", error: SCHEMA_ERROR, reason };
+		case "refusal": return { stop: "error", error: "Claude Code refused the request", reason };
 		default: return { stop: "stop" };
 	}
 }
@@ -1537,7 +1551,7 @@ function setTurnStop(c: QueryContext, reason: string): void {
 	const outcome = mapStopReason(reason);
 	c.turnOutput!.stopReason = outcome.stop;
 	if (outcome.stop === "error") {
-		c.discardResponse = outcome.discard;
+		c.failedResponse = outcome.reason;
 		c.resultError = outcome.error;
 	}
 }
@@ -1581,8 +1595,56 @@ function rejectCaptureTool(c: QueryContext): void {
 	c.resultError = CAPTURE_TOOL_ERROR;
 }
 
+function noteServedModel(output: AssistantMessage, id: string | undefined): void {
+	const served = id?.replace(/\[1m\]$/i, "").replace(/-20\d{6}$/, "");
+	if (!served?.startsWith("claude-")) return;
+	if (served !== parseVariantId(output.model).baseId) output.upstreamModel = served;
+	else delete output.upstreamModel; // back on the requested model
+}
+
+/** A client retry replaces a refused attempt. A server handoff continues from its text. */
+function discardAttempt(c: QueryContext, keepText: boolean): void {
+	const output = c.turnOutput!;
+	output.content = output.content.filter((block, i) => i < c.responseStart ||
+		(keepText && (block.type === "text" || block.type === "fallback")));
+	for (const id of c.turnToolCallIds) {
+		c.pendingToolCalls.get(id)?.resolve(WITHDRAWN_TOOL_CALL);
+		c.pendingToolCalls.delete(id);
+	}
+	c.turnToolCallIds = [];
+	c.turnSawToolCall = false;
+	c.nextHandlerIdx = 0;
+}
+
+function replaceRefusal(c: QueryContext): void {
+	if (c.failedResponse !== "refusal") return;
+	discardAttempt(c, false);
+	c.failedResponse = undefined;
+	c.resultError = undefined;
+	c.turnOutput!.stopReason = "stop";
+	c.turnStarted = false; // another start event resets OMP's partial reply
+}
+
+function applyFallback(c: QueryContext, { from, to }: { from: { model: string }; to: { model: string } }): void {
+	discardAttempt(c, true);
+	c.turnBlocks.push({ type: "fallback", from, to });
+	noteServedModel(c.turnOutput!, to.model);
+}
+
+/** Claude Code can also withdraw a response it could not parse, without a refusal. */
+function retractBlocks(c: QueryContext, uuids: readonly string[]): void {
+	const kept = (block: object) => !uuids.includes(c.blockUuids.get(block)!);
+	c.responseStart = c.turnBlocks.slice(0, c.responseStart).filter(kept).length;
+	c.turnOutput!.content = c.turnBlocks.filter(kept);
+}
+
 function finishToolBatch(c: QueryContext): void {
 	const output = c.turnOutput!;
+	if (c.failedResponse === "refusal") {
+		// Claude Code may still retry on another model within this query.
+		discardAttempt(c, true);
+		return;
+	}
 	if (c.toolsDisabled || output.stopReason === "length" || c.resultError || c.turnBlocks.some((block) =>
 		block.type === "toolCall" && block.index !== undefined)) {
 		output.content = output.content.filter((block) => block.type !== "toolCall");
@@ -1698,6 +1760,8 @@ function processStreamEvent(
 	const event = (message as SDKMessage & { event: any }).event;
 
 	if (event?.type === "message_start") {
+		replaceRefusal(c);
+		noteServedModel(c.turnOutput, event.message?.model);
 		if (c.streamedResponse && !c.streamedStop) {
 			c.turnOutput.content = c.turnOutput.content.filter((block, index) =>
 				index < c.responseStart || (block.type !== "toolCall" && !isProtectedThinking(block)));
@@ -1725,7 +1789,9 @@ function processStreamEvent(
 			return;
 		}
 		ensureTurnStarted(c);
-		if (event.content_block?.type === "text") {
+		if (event.content_block?.type === "fallback") {
+			applyFallback(c, event.content_block);
+		} else if (event.content_block?.type === "text") {
 			c.turnBlocks.push({ type: "text", text: "", index: event.index });
 			c.currentPiStream!.push({ type: "text_start", contentIndex: c.turnBlocks.length - 1, partial: c.turnOutput });
 		} else if (event.content_block?.type === "thinking") {
@@ -1838,6 +1904,10 @@ function processAssistantMessage(message: Extract<SDKMessage, { type: "assistant
 	}
 	const stream = c.currentPiStream!;
 	const output = c.turnOutput!;
+	if (assistantMsg.id && assistantMsg.id !== c.streamResponseId) replaceRefusal(c);
+	if (message.supersedes) retractBlocks(c, message.supersedes);
+	// A streamed response already named its model. Its later messages can still name the one that handed off.
+	if (!assistantMsg.id || assistantMsg.id !== c.streamResponseId) noteServedModel(output, assistantMsg.model);
 	if (c.streamedStop && assistantMsg.id && assistantMsg.id !== c.streamResponseId) {
 		// A non-streamed continuation follows a completed response, not a cut-off stream to replace.
 		c.responseStart = c.turnBlocks.length;
@@ -1853,6 +1923,8 @@ function processAssistantMessage(message: Extract<SDKMessage, { type: "assistant
 			let index = c.turnBlocks.length - 1;
 			while (index >= c.responseStart && c.turnBlocks[index].index === undefined) index--;
 			const open = index >= c.responseStart ? c.turnBlocks[index] : undefined;
+			const current = open ?? c.turnBlocks.slice(c.responseStart).at(-1);
+			if (current) c.blockUuids.set(current, message.uuid);
 			if (assistantMsg.content.length === 1 && completed?.type === "text" && open?.type === "text") {
 				if (!completed.text.startsWith(open.text)) throw new Error(REPLACEMENT_MISMATCH);
 				const delta = completed.text.slice(open.text.length);
@@ -1870,10 +1942,14 @@ function processAssistantMessage(message: Extract<SDKMessage, { type: "assistant
 			block.type !== "toolCall" && (index < c.responseStart || !isProtectedThinking(block)));
 		clearOpenBlockIndices(c);
 	}
+	c.streamResponseId = assistantMsg.id;
 	c.turnToolCallIds = [];
 	c.nextHandlerIdx = 0;
+	const firstBlock = c.turnBlocks.length;
 	for (const block of assistantMsg.content) {
-		if (block.type === "text" && block.text) {
+		if (block.type === "fallback") {
+			applyFallback(c, block);
+		} else if (block.type === "text" && block.text) {
 			let text = block.text;
 			const prefix = c.replacementPrefix;
 			if (prefix) {
@@ -1922,6 +1998,7 @@ function processAssistantMessage(message: Extract<SDKMessage, { type: "assistant
 			debug("processAssistantMessage: unhandled block type", block.type);
 		}
 	}
+	for (const block of c.turnBlocks.slice(firstBlock)) c.blockUuids.set(block, message.uuid);
 	const usage = c.replyUsage.observe(message, model, calculateCost);
 	if (usage) output.usage = usage;
 
@@ -2011,7 +2088,7 @@ async function consumeQuery(
 				(message.subtype === "success" && (message.queued_turn_count ?? 0) > 0);
 			if (isErrorResult(message) || (!moreInput && !memory)) queryCtx.promptStream?.end();
 			if (isErrorResult(message)) {
-				if (!queryCtx.discardResponse) queryCtx.resultError = resultErrorText(message);
+				if (queryCtx.failedResponse !== "schema_enforcement_failed") queryCtx.resultError = resultErrorText(message);
 				debug(`consumeQuery: error result (${message.subtype})`);
 				break;
 			}
@@ -2309,6 +2386,11 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		void runOneShot(model, context, options, stream, maxTokens);
 		return stream;
 	}
+	// The aside starts with a question over a possibly partial parent batch.
+	// Its own tool callbacks end in results and must validate the full batch.
+	const delivery = sideRequest && lastMsg?.role !== "toolResult" ? undefined : toolResultTail(context.messages);
+	const snapshot = sideRequest ? sideSnapshot(context.messages) : undefined;
+	if (snapshot) context = { ...context, messages: snapshot.messages };
 	const slot = sessionSlot(sessionKey);
 
 	// OMP 18 starts some runs with a "developer" message (auto-continue); it is a prompt like a user message.
@@ -2317,7 +2399,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	debug(`provider: streamClaudeAgentSdk called, activeContexts=${activeQueryContexts.size}, lastMsgRole=${lastMsgRole}`);
 
 	const pendingRecovery = pendingToolRecoveries.get(sessionKey);
-	const { results: allResults, ids: resultIds, stopIdx: resultStopIdx } = toolResultTail(context.messages);
+	const resultIds = delivery?.ids;
 	const resultCtx = contextForToolResults(sessionKey, resultIds);
 	// A replacement query must keep the capture policy even if the incoming
 	// history no longer contains the capture prompt.
@@ -2354,7 +2436,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	if (runningPlan && !persistent && runningPlan.maxTokens !== maxTokens) {
 		throw new Error("claude-bridge: cannot change maxTokens in an unsaved tool round. Retry with the original limit.");
 	}
-	const steer = resultCtx ? toolRoundSteer(context.messages, resultStopIdx + 1) : null;
+	const steer = resultCtx ? toolRoundSteer(context.messages, delivery!.stopIdx + 1) : null;
 	// OMP can rewrite the already-dispatched prefix, including a tool call,
 	// without changing its length or emitting a compaction stamp.
 	const history = context.messages.map(messageFingerprint);
@@ -2375,6 +2457,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	// (everything after the last assistant message) and match against waiting MCP
 	// handlers. Results that arrive before their handler get queued in pendingResults.
 	if (resultCtx && !replacement) {
+		const { results: allResults, stopIdx: resultStopIdx } = delivery!;
 		claimCurrentPiStream(stream, "tool-result", resultCtx);
 		resultCtx.resetTurnState(model);
 		resultCtx.deliveredToolIds = resultCtx.turnToolCallIds;
@@ -2518,7 +2601,8 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	try {
 		env = childEnv(runtime, maxTokens);
 		if (persistent) {
-			syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, sessionKey, replacement !== undefined, history, forkSource);
+			const prior = snapshot ? withoutSignedThinking(context.messages, snapshot.unsignedFrom) : context.messages;
+			syncResult = syncSharedSession(prior, cwd, customToolNameToSdk, cliModel, sessionKey, replacement !== undefined, history, forkSource);
 		} else {
 			if (trailingPromptStart(context.messages) !== 0 || lastMsgRole !== "user") {
 				throw new Error("claude-bridge: this continuation needs a transcript, but OMP session persistence is off or unavailable.");
@@ -2564,20 +2648,18 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	void promptStream.push(userMessage(promptBlocks ?? [{ type: "text", text: promptText }])).catch(() => {});
 	queryCtx.promptStream = promptStream;
 	const noTools = choice === "none";
-	queryCtx.toolsDisabled = sideRequest || noTools;
+	// OMP answers /btw calls through its own read-only slate, including refusals.
+	// Other side requests may never send a result, so must not park a query.
+	const btw = sideRequest && omp.runsBtwReads && sessionKey.startsWith(`${parentSessionId}:side:conversation:btw:`);
+	queryCtx.toolsDisabled = noTools || (sideRequest && !btw);
 	const mcpServers = noTools ? undefined : buildMcpServers(mcpTools, queryCtx);
 	// OMP's persona, skills/rules, project context and append text, verbatim.
 	const personaStyle = personaStyleFor(promptParts.personality, forward);
 	// With the persona delivered as the output style, don't append it a second time.
 	const systemPromptAppend = composeAppend(promptParts, personaStyle ? { ...forward, personality: false } : forward);
 
-	const strictMcpConfigEnabled = noTools || autoLearnCapture || providerSettings.strictMcpConfig !== false;
+	const strictMcpConfigEnabled = noTools || sideRequest || autoLearnCapture || providerSettings.strictMcpConfig !== false;
 	const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
-
-	// replay-user-messages: Claude Code echoes each input message it takes in, which
-	// is how the bridge knows a steer was consumed and the input may be closed.
-	const extraArgs: Record<string, string | null> = { model: cliModel, "replay-user-messages": null };
-	if (strictMcpConfigEnabled) extraArgs["strict-mcp-config"] = null;
 
 	const queryOptions: NonNullable<Parameters<typeof query>[0]["options"]> = {
 		cwd,
@@ -2603,7 +2685,10 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 			type: "preset", preset: "claude_code",
 			append: systemPromptAppend,
 		},
-		extraArgs,
+		model: cliModel,
+		strictMcpConfig: strictMcpConfigEnabled,
+		// Acknowledgements distinguish consumed steers from input still waiting to be delivered.
+		extraArgs: { "replay-user-messages": null },
 		...thinkingOptions(thinking),
 		...(mcpServers ? { mcpServers } : {}),
 		...(resumeSessionId ? { resume: resumeSessionId, ...(fork ? { forkSession: true, resumeSessionAt: forkAt } : {}) } : {}),
@@ -2910,11 +2995,11 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 			if (canWarm && mirror?.completed && !mirror.needsRebuild && lastRequestMessage && warmRevision === owner.warmRevision) {
 				// Do not retain the child environment or live MCP handlers in a recipe.
 				const { env: _env, resume: _resume, sessionId: _id, mcpServers: _mcp, stderr: _stderr,
-					debug: _debug, debugFile: _file, extraArgs: { "replay-user-messages": _replay, ...warmArgs } = {}, ...base } = queryOptions;
+					debug: _debug, debugFile: _file, extraArgs: _args, ...base } = queryOptions;
 				const recipe: WarmRecipe = { sessionKey, model: model.id, maxTokens, mirror, lastMessage: lastRequestMessage,
 					requestLength: queryCtx.history.length, mcpTools: noTools ? [] : mcpTools,
 					personality: personaStyle ? promptParts.personality : undefined,
-					options: { ...base, ...thinkingOptions(queryCtx.modelPlan!.thinking), extraArgs: warmArgs }, onSubscription };
+					options: { ...base, ...thinkingOptions(queryCtx.modelPlan!.thinking) }, onSubscription };
 				owner.warmRecipe = recipe;
 				scheduleBridgeWarm(owner, model, recipe);
 			}
@@ -2958,6 +3043,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 function failTurn(queryCtx: QueryContext, sessionKey: string, msg: string): void {
 	const planLimit = isPlanLimitMessage(msg);
 	const captureDenied = queryCtx.autoLearnCapture && queryCtx.resultError === CAPTURE_TOOL_ERROR;
+	const schemaRetry = omp.capsSchemaRetries && msg === SCHEMA_ERROR;
 	const stream = queryCtx.currentPiStream;
 	if (stream && queryCtx.turnOutput) {
 		// A plan-limit refusal is not assistant output, but Claude Code streams its
@@ -2965,9 +3051,10 @@ function failTurn(queryCtx: QueryContext, sessionKey: string, msg: string): void
 		// limit would end the turn instead of waiting for the reset. Drop the
 		// refusal's own text so the failed turn has no content, like Codex's; real
 		// partial work that is not part of the message stays in the transcript.
-		if (queryCtx.discardResponse) {
+		if (queryCtx.failedResponse === "schema_enforcement_failed") {
 			// Only the failed response is invalid. A queued steer may follow a complete reply.
 			queryCtx.turnOutput.content.splice(queryCtx.responseStart);
+			if (schemaRetry) markSchemaFailure(queryCtx.turnOutput);
 		} else if (planLimit || queryCtx.turnSawToolCall) {
 			queryCtx.turnOutput.content = queryCtx.turnOutput.content.filter(
 				(block) => block.type !== "toolCall" && !(planLimit && block.type === "text" && isPlanLimitRefusal(block.text, msg)),
@@ -2985,7 +3072,7 @@ function failTurn(queryCtx: QueryContext, sessionKey: string, msg: string): void
 	stream.end();
 	queryCtx.currentPiStream = null;
 	// OMP already receives the plan-limit error on the stream for display and retry.
-	if (!planLimit && !captureDenied) bridgeSession().ctx?.ui?.notify(msg.split("\n")[0], "error");
+	if (!planLimit && !captureDenied && !schemaRetry) bridgeSession().ctx?.ui?.notify(msg.split("\n")[0], "error");
 }
 
 const INCOMPLETE_STREAM = "Claude Code ended the stream before returning a terminal result";
@@ -3042,7 +3129,6 @@ async function promptAndWait(
 	});
 	const thinking = planThinking(model ?? {}, { reasoning: options.thinking });
 	const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
-	const extraArgs: Record<string, string | null> = { "strict-mcp-config": null, model: cliModel };
 
 	debug("askClaude:",
 		`mode=${mode} model=${modelId} cliModel=${cliModel} effort=${thinking.effort ?? (thinking.disabled ? "off" : "default")}`,
@@ -3065,7 +3151,8 @@ async function promptAndWait(
 			settingSources: ["user"] as SettingSource[],
 			settings: claudeSettings({ gitInstructions: true }),
 			systemPrompt: { type: "preset", preset: "claude_code", append },
-			extraArgs,
+			model: cliModel,
+			strictMcpConfig: true,
 			...thinkingOptions(thinking),
 			...(resumeSessionId ? { resume: resumeSessionId, forkSession: true } : {}),
 			persistSession: false,
