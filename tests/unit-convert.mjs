@@ -28,6 +28,23 @@ test("tool results preserve interleaved text and base64 images with matching san
 	});
 });
 
+test("compaction invalidates only later thinking that predates the rewrite", () => {
+	const modelId = "claude-opus-5-6";
+	const reply = timestamp => ({ role: "assistant", provider: "claude-bridge", model: modelId, timestamp, stopReason: "stop",
+		content: [{ type: "thinking", thinking: "plan", thinkingSignature: `sig-${timestamp}` }, { type: "text", text: "answer" }] });
+	const signatures = messages => convertPiMessages(messages, { modelId }).anthropicMessages
+		.flatMap(message => message.content).filter(block => block.type === "thinking").map(block => block.signature);
+	for (const marker of [
+		{ role: "toolResult", toolCallId: "file", content: "shortened", prunedAt: 1, compactedAt: 5 },
+		{ role: "user", content: "edited", historyRewriteAt: 2, shakeRewriteAt: 5 },
+		{ role: "developer", content: "updated", shakeRewriteAt: 5 },
+		{ ...reply(2), content: [{ type: "thinking", thinking: "hidden" }], shakeRewriteAt: 5 },
+	]) {
+		assert.deepEqual(signatures([reply(1), marker, reply(5), reply(6)]), ["sig-1", "sig-6"]);
+	}
+	assert.deepEqual(signatures([{ ...reply(1), shakeRewriteAt: 5 }, reply(4), reply(6)]), ["sig-1", "sig-6"]);
+});
+
 test("image-only tool results remain visible to the model", () => {
 	const { anthropicMessages } = convertResult([image]);
 	assert.deepEqual(anthropicMessages[1].content[0].content, [convertedImage]);
@@ -74,11 +91,16 @@ test("thinking-only unreplayable tail is dropped instead of emitting a placehold
 	assert.deepEqual(afterInvisible, [{ role: "user", content: "go" }]);
 });
 
-test("non-tail unreplayable thinking keeps its placeholder; tail with real text or tool call stays", () => {
+test("a non-tail reply with nothing replayable is dropped, or keeps a placeholder after a fallback; tail with real text or tool call stays", () => {
+	const thinking = { type: "thinking", thinking: "deep thoughts" };
+	const next = [{ role: "user", content: "next" }, { role: "assistant", content: [{ type: "text", text: "ok" }] }];
+	const { anthropicMessages: cutOff } = convertPiMessages([
+		{ role: "assistant", provider: "deepseek", stopReason: "aborted", content: [thinking] }, ...next,
+	]);
+	assert.deepEqual(cutOff.map((message) => message.role), ["user", "assistant"]);
+
 	const { anthropicMessages: middle } = convertPiMessages([
-		{ role: "assistant", provider: "deepseek", stopReason: "aborted", content: [{ type: "thinking", thinking: "deep thoughts" }] },
-		{ role: "user", content: "next" },
-		{ role: "assistant", content: [{ type: "text", text: "ok" }] },
+		{ role: "assistant", provider: "anthropic", stopReason: "stop", content: [{ type: "fallback", from: { model: "a" }, to: { model: "b" } }, thinking] }, ...next,
 	]);
 	assert.equal(middle.length, 3);
 	assert.equal(middle[0].content[0].text, "[incompatible content omitted]");
