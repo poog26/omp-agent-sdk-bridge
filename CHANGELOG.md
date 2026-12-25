@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.10] - 2026-12-25
+
 ### Added
 - `provider.disableRefusalFallback` and `provider.disableModelAccessFallback` stop Claude Code from switching models after a refusal, or when your account can't use the selected one. Both are off by default and apply to every Claude Code process the bridge starts. Suggested by [@rgeraskin](https://github.com/rgeraskin) in #54.
 
@@ -15,7 +17,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Send inline Claude Code settings over stdin (`settingsDelivery: "initialize"`) instead of the process command line. A custom `pathToClaudeCodeExecutable` now requires Claude Code 2.1.327 or newer (2.1.354+ for Opus/Sonnet 5.6).
 
 ### Fixed
-- Price and ledger each response by the model that served it, not the one selected, across conversations, one-shot calls, AskClaude and cache refreshes. Refused attempts are charged only when Anthropic bills them, and the bridge no longer refreshes the selected model's cache after another model answered. Reported by [@rgeraskin](https://github.com/rgeraskin) in #55.
 - Treat Opus 5.6 and Sonnet 5.6 as native 1M models with mandatory adaptive thinking: thinking `off` selects `low` effort with the summary hidden instead of sending `thinking: { type: "disabled" }`, and Opus 4.5 no longer receives adaptive thinking options.
 - Enforce a selected 200K window on native 1M models (`CLAUDE_CODE_DISABLE_1M_CONTEXT=1`) and honor an inherited `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` in the picker.
 - Forward OMP's `maxTokens` as a per-response output limit (`CLAUDE_CODE_MAX_OUTPUT_TOKENS`) across conversations, one-shot calls, and cache refreshes (keeping `maxTokens: 1` / `cacheReplay` / `prewarm` reserved for cache refresh).
@@ -35,6 +36,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Keep the replacement answer and report the serving model when Claude Code switches models. Discard declined tool calls before execution.
 - When a reply fails or is cancelled before any visible output, keep its prompt in the conversation as OMP's built-in Anthropic provider does, without a placeholder reply.
 - Thanks to [@felixtremblay](https://github.com/felixtremblay/omp-agent-sdk-bridge/commit/9dfff75) for the asides, retry, model-fallback and interrupted-reply fixes above.
+- Price and ledger each response by the model that served it, not the one selected, across conversations, one-shot calls, AskClaude and cache refreshes. Refused attempts are charged only when Anthropic bills them, and the bridge no longer refreshes the selected model's cache after another model answered. Reported by [@rgeraskin](https://github.com/rgeraskin) in #55.
 
 ## [0.11.9] - 2026-12-21
 
