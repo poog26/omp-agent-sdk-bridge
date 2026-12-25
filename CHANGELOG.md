@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- Let OMP's side requests (idle recaps, prompt suggestions, subagent completion probes, the first question of a `/btw`) reuse the main conversation's prompt cache instead of writing it all again. Their session now starts as a copy of Claude Code's own records for the main conversation, also while the main turn is running. It is still rebuilt from OMP's history when no matching records are available. The main session is only read.
+- In a saved session, run side requests in the directory of the main conversation's Claude session, when it has one. OMP doesn't send a directory with them, so the bridge used the one of the OMP process.
+
 ## [0.11.10] - 2026-12-25
 
 ### Added
