@@ -3,6 +3,7 @@
 // Conversation requests are also checked for cache misses within the cache lifetime.
 
 import { CACHE_SETTLE_MS, LARGE_CACHE_WRITE_TOKENS } from "./cache-settle.js";
+import { ResponseAttempts } from "./served-model.js";
 
 export type CallKind = "turn" | "turn-summary" | "one-shot" | "warm" | "askclaude" | "unattributed";
 /** How the bridge prepared Claude Code's session for a turn; "in-query" is a request after a tool result, "fork" a one-off copy of another session's conversation. */
@@ -39,6 +40,8 @@ export interface LedgerEntry extends CallTokens {
 	session?: string;
 	sync?: SyncPath;
 	aborted?: boolean;
+	/** A billed attempt that refused; another model continued the response. */
+	declined?: boolean;
 	miss?: Miss;
 	/** How long the bridge held the tool results that triggered this request (cache-settle.ts). */
 	heldMs?: number;
@@ -132,22 +135,30 @@ export function detectMiss(prev: PrevCall | undefined, cur: CallInfo, ttlSeconds
 	return { lost, cause: "unexplained: the prefix should have been cached", expected: false };
 }
 
+/** Who ran a request; a model is undefined when it is the requested one. */
+export interface CallServing {
+	model?: string;
+	/** Billed attempts that refused before the returned one. */
+	declined: { model?: string; tokens: CallTokens }[];
+}
+
 /**
  * Follows the requests of one Claude Code query from its stream events. A request runs
  * from message_start to message_stop; one cut off before message_stop (abort, error) is
  * still counted when the query ends.
  */
 export class QueryMeter {
-	private call: { startedAt: number; tokens: CallTokens } | undefined;
+	private call: { startedAt: number; tokens: CallTokens; attempts: ResponseAttempts } | undefined;
 	private calls = 0;
 	private turnCalls = 0;
 	/** What streamed for the SDK result's turn, not what streamed since query start. */
 	private observed: CallTokens = zeroTokens();
 
 	constructor(
-		private readonly onCall: (index: number, startedAt: number, tokens: CallTokens, aborted: boolean) => void,
+		private readonly onCall: (index: number, startedAt: number, tokens: CallTokens, aborted: boolean, serving: CallServing) => void,
 		/** A request's response started; its cache write is already known. */
 		private readonly onStart?: (startedAt: number, tokens: CallTokens) => void,
+		private readonly requested = "",
 	) {}
 
 	/** Feed every stream event of the query. */
@@ -156,10 +167,14 @@ export class QueryMeter {
 		const e = event as { type?: unknown; message?: { usage?: unknown }; usage?: unknown };
 		if (e.type === "message_start") {
 			if (this.call) this.finish(true);
-			this.call = { startedAt: Date.now(), tokens: tokensFromReport(e.message?.usage) };
+			this.call = { startedAt: Date.now(), tokens: tokensFromReport(e.message?.usage), attempts: new ResponseAttempts(this.requested) };
+			this.call.attempts.event(e);
 			this.onStart?.(this.call.startedAt, this.call.tokens);
+		} else if (e.type === "content_block_start") {
+			this.call?.attempts.event(e);
 		} else if (e.type === "message_delta" && this.call) {
 			tokensFromReport(e.usage, this.call.tokens);
+			this.call.attempts.event(e);
 		} else if (e.type === "message_stop" && this.call) {
 			this.finish(false);
 		}
@@ -194,11 +209,18 @@ export class QueryMeter {
 		const call = this.call!;
 		this.call = undefined;
 		this.turnCalls++;
-		this.observed.input += call.tokens.input;
-		this.observed.cacheRead += call.tokens.cacheRead;
-		this.observed.cacheWrite += call.tokens.cacheWrite;
-		this.observed.output += call.tokens.output;
-		this.onCall(this.calls++, call.startedAt, call.tokens, aborted);
+		const { model, declined } = call.attempts;
+		const refused = declined.map((attempt) => ({ ...attempt, tokens: tokensFromReport(attempt.report) }));
+		// The result may count refused attempts too, so none of them is an unexplained difference.
+		for (const tokens of [call.tokens, ...refused.map((attempt) => attempt.tokens)]) {
+			this.observed.input += tokens.input;
+			this.observed.cacheRead += tokens.cacheRead;
+			this.observed.cacheWrite += tokens.cacheWrite;
+			this.observed.output += tokens.output;
+		}
+		this.onCall(this.calls++, call.startedAt, call.tokens, aborted, {
+			model, declined: refused.filter((attempt) => attempt.billed).map(({ model, tokens }) => ({ model, tokens })),
+		});
 	}
 }
 

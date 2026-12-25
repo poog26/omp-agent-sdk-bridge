@@ -3646,4 +3646,109 @@ console.log("ok   shorter matching-prefix history rebuilds with prior messages i
 }
 console.log("ok   AskClaude ignores subagent stream_event stop/text and honors top-level assistant stop_reason");
 
+{
+	const configPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
+	const ledgerPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge", "usage-ledger.jsonl");
+	const original = readFileSync(configPath, "utf8");
+	const other = "claude-sonnet-5-6";
+	const switches = ["CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK"];
+	const sent = () => switches.map(name => queries.at(-1).options.env[name]);
+	const rows = async task => {
+		const before = readFileSync(ledgerPath, "utf8").trimEnd().split("\n").length;
+		const result = await task();
+		const added = readFileSync(ledgerPath, "utf8").trimEnd().split("\n").slice(before).map(JSON.parse);
+		return { result, added, brief: added.map(({ kind, model, input, output, declined }) => [kind, model, input, output, ...(declined ? ["declined"] : [])]) };
+	};
+	const event = ev => ({ type: "stream_event", event: ev });
+	const usage = (input_tokens, output_tokens, cache_creation_input_tokens = 0) => ({ input_tokens, output_tokens, cache_read_input_tokens: 0, cache_creation_input_tokens });
+	const reply = (id, served, final, blocks = [], stop_reason = "end_turn") => [
+		event({ type: "message_start", message: { id, model: served, usage: { ...final, iterations: undefined, output_tokens: 1 } } }),
+		...[...blocks, { type: "text", text: "" }].flatMap((content_block, index) => [
+			event({ type: "content_block_start", index, content_block }),
+			...(content_block.type === "text" ? [event({ type: "content_block_delta", index, delta: { type: "text_delta", text: `from ${id}` } })] : []),
+			event({ type: "content_block_stop", index }),
+		]),
+		event({ type: "message_delta", delta: { stop_reason }, usage: final }),
+		event({ type: "message_stop" }),
+	];
+	const switched = category => reply("switched", other, { ...usage(412, 264), iterations: [
+		{ type: "message", model: model.id, ...usage(535, 0) }, { type: "fallback_message", model: other, ...usage(412, 264) },
+	] }, [{ type: "fallback", from: { model: model.id }, to: { model: other }, trigger: { type: "refusal", category } }]);
+	const cost = (id, input, output) => {
+		const { cost } = registry.find("claude-bridge", id);
+		return (input * cost.input + output * cost.output) / 1e6;
+	};
+	const near = (actual, expected, label) => assert.ok(Math.abs(actual - expected) < 1e-9, `${label}: ${actual} !== ${expected}`);
+	assert.notEqual(cost(other, 412, 264), cost(model.id, 412, 264), "the two fixture models must differ in price");
+	const answer = cost(other, 412, 264);
+	const refusal = cost(model.id, 535, 0);
+	const total = { ...success("from switched"), usage: usage(412, 264) };
+	try {
+		const config = JSON.parse(original);
+		// Hiding the fallback model from the picker must not hide its price.
+		config.provider = { ...config.provider, excludeModels: ["sonnet"], disableRefusalFallback: true, disableModelAccessFallback: true };
+		writeFileSync(configPath, JSON.stringify(config));
+		const binding = await bind();
+		const provider = providerFor(binding);
+		assert.ok(!provider.models.some(({ id }) => id.includes("sonnet")));
+		const { options } = await hostBinding(binding, SessionManager.create(agentDir, join(agentDir, "journal-served-model")));
+		const turn = batch => rows(() => run(batch, context, options, provider));
+		const refresh = () => run([warmUsage, warmThinking], context, { ...options, maxTokens: 1 }, provider);
+
+		const first = await turn([...reply("first", model.id, usage(10, 5, 50_000)), { ...success("from first"), usage: usage(10, 5, 50_000) }]);
+		assert.equal(first.result.upstreamModel, undefined);
+		assert.deepEqual(first.brief, [["turn", model.id, 10, 5]]);
+		assert.deepEqual(sent(), ["1", "1"], "conversation turns carry both switches");
+		assert.equal((await refresh()).stopReason, "stop");
+		assert.deepEqual(sent(), ["1", "1"], "cache refreshes carry both switches");
+
+		for (const [category, expected, billed] of [["cyber", answer, []], ["bio", answer + refusal, [["turn", model.id, 535, 0, "declined"]]]]) {
+			const { result, added, brief } = await turn([...switched(category), total]);
+			assert.equal(result.stopReason, "stop", result.errorMessage);
+			assert.equal(result.upstreamModel, other);
+			near(result.usage.cost.total, expected, category);
+			assert.equal(result.usage.input, 412, "tokens and context size describe the returned attempt");
+			assert.deepEqual(brief, [...billed, ["turn", other, 412, 264]]);
+			assert.ok(added.every(row => !row.miss), "a model switch alone is not a cache miss");
+			const sentBefore = queries.length;
+			assert.match((await refresh()).errorMessage, /cache refresh/);
+			assert.equal(queries.length, sentBefore, "the requested model's cache is not refreshed after another model answered");
+		}
+		const back = await turn([...reply("back", model.id, usage(20, 6, 50_000)), { ...success("from back"), usage: usage(20, 6, 50_000) }]);
+		assert.deepEqual(back.brief, [["turn", model.id, 20, 6]]);
+		assert.equal(back.added[0].miss, undefined);
+		assert.equal((await refresh()).stopReason, "stop", "refreshes resume with the requested model");
+
+		const unknown = await turn([...reply("unknown", "claude-unreleased-9", usage(412, 264)), total]);
+		assert.equal(unknown.result.stopReason, "stop", unknown.result.errorMessage);
+		near(unknown.result.usage.cost.total, cost(model.id, 412, 264), "a model without a list price is priced as the requested one");
+
+		const oneShot = await rows(() => run([...switched("bio"), total], summaryContext, {}, provider));
+		assert.equal(oneShot.result.content[0].text, "from switched");
+		assert.equal(oneShot.result.upstreamModel, other);
+		near(oneShot.result.usage.cost.total, answer + refusal, "one-shot");
+		assert.deepEqual(oneShot.brief, [["one-shot", other, 412, 264], ["one-shot", model.id, 535, 0]]);
+		assert.deepEqual(sent(), ["1", "1"], "one-shot calls carry both switches");
+
+		await startBinding(binding, askContext);
+		const delegated = binding.extensions[0].tools.get("AskClaude").definition;
+		const ask = batch => rows(() => {
+			messages = batch;
+			return delegated.execute("served", { prompt: "check", model: model.id, isolated: true }, undefined, undefined, askContext);
+		});
+		const mixed = await ask([...reply("one", model.id, usage(30, 3), [], "end_turn"), ...reply("two", other, usage(40, 4)), { ...success("done"), usage: usage(70, 7) }]);
+		assert.equal(mixed.result.content[0].text, "done");
+		assert.deepEqual(mixed.brief.map(([kind, id, ...tokens]) => [kind, id.replace("[1m]", ""), ...tokens]), [["askclaude", model.id, 30, 3], ["askclaude", other, 40, 4]]);
+		const sticky = await ask([...reply("sticky", other, usage(40, 4)), { ...success("done"), usage: usage(41, 5) }]);
+		assert.deepEqual(sticky.brief, [["askclaude", other, 41, 5]], "one model keeps the SDK's own total");
+		assert.deepEqual(sent(), ["1", "1"], "AskClaude carries both switches");
+		assert.ok(switches.every(name => process.env[name] === undefined), "OMP's own environment is untouched");
+	} finally {
+		writeFileSync(configPath, original);
+	}
+	await run([success("defaults")], context, { sessionId: "fallback-defaults" });
+	assert.deepEqual(sent(), [undefined, undefined], "Claude Code's fallbacks stay on by default");
+}
+console.log("ok   replies, one-shots and AskClaude are priced and ledgered by the model that served them; fallback switches reach every child");
+
 auth.close();

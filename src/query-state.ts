@@ -113,7 +113,7 @@ export class QueryContext {
 			usage: emptyUsage(),
 			stopReason: "stop", timestamp: Date.now(),
 		};
-		this.replyUsage = new ReplyUsage();
+		this.replyUsage = new ReplyUsage(model.id);
 		this.failedResponse = undefined;
 		this.turnStarted = false;
 		this.responseStart = 0;

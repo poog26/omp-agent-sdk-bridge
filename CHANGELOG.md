@@ -6,12 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- `provider.disableRefusalFallback` and `provider.disableModelAccessFallback` stop Claude Code from switching models after a refusal, or when your account can't use the selected one. Both are off by default and apply to every Claude Code process the bridge starts. Suggested by [@rgeraskin](https://github.com/rgeraskin) in #54.
+
 ### Changed
 - When Hide Secrets blocks AskClaude, the message now says how to ask Claude anyway: tag a claude-bridge model with `^`, which runs it as an OMP subagent behind OMP’s secret filter. AskClaude itself stays blocked.
 - Updated development and CI to OMP 19.8.14 and Claude Agent SDK 0.3.358 (Claude Code 2.1.358).
 - Send inline Claude Code settings over stdin (`settingsDelivery: "initialize"`) instead of the process command line. A custom `pathToClaudeCodeExecutable` now requires Claude Code 2.1.327 or newer (2.1.354+ for Opus/Sonnet 5.6).
 
 ### Fixed
+- Price and ledger each response by the model that served it, not the one selected, across conversations, one-shot calls, AskClaude and cache refreshes. Refused attempts are charged only when Anthropic bills them, and the bridge no longer refreshes the selected model's cache after another model answered. Reported by [@rgeraskin](https://github.com/rgeraskin) in #55.
 - Treat Opus 5.6 and Sonnet 5.6 as native 1M models with mandatory adaptive thinking: thinking `off` selects `low` effort with the summary hidden instead of sending `thinking: { type: "disabled" }`, and Opus 4.5 no longer receives adaptive thinking options.
 - Enforce a selected 200K window on native 1M models (`CLAUDE_CODE_DISABLE_1M_CONTEXT=1`) and honor an inherited `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` in the picker.
 - Forward OMP's `maxTokens` as a per-response output limit (`CLAUDE_CODE_MAX_OUTPUT_TOKENS`) across conversations, one-shot calls, and cache refreshes (keeping `maxTokens: 1` / `cacheReplay` / `prewarm` reserved for cache refresh).

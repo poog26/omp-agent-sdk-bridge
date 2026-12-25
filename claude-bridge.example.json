@@ -2,6 +2,8 @@
   "provider": {
     "billing": "inherit",
     "allowExtraUsage": false,
+    "disableRefusalFallback": false,
+    "disableModelAccessFallback": false,
     "plan": "pro",
     "contextWindow": "auto",
     "longContextExtraUsage": false,

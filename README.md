@@ -142,6 +142,7 @@ Kept **out** of bridge turns by default, because OMP owns these:
 The bridge writes token counts to `~/.omp/agent/claude-bridge/usage-ledger.jsonl`. Conversation entries come from streamed requests. AskClaude, one-shots, and conversation turns supplied only as a result are recorded as SDK main-loop totals, not individual request counts.
 
 - **Cache misses.** Each conversation request is compared with the one before it in the same OMP session. If it lands inside the cache lifetime but writes again what the previous request had cached, it's logged as a miss with the likeliest cause: OMP's tool list changed, the system prompt changed (persona, skills, rules, project context), thinking settings changed, it was sent seconds after a large cache write that wasn't readable yet, the bridge rebuilt or rolled back the session, a partial cache hit on the first resume after a single-request start, or unexplained. Misses after `/compact` or `/tree`, and `/btw` follow-ups after the main conversation changed, are logged as expected. A miss of 20K tokens or more also raises a warning.
+- **Model switches.** Claude Code can answer on another model after a refusal, or when your account can't use the selected one. OMP then shows the model that answered, and the cost and ledger use that model's list price. A refused attempt adds its own cost, and a ledger row marked `declined`, only when [Anthropic bills it](https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/pricing). To stop the switches, set `provider.disableRefusalFallback` and `provider.disableModelAccessFallback`. They don't affect a `fallbackModel` list in your own Claude Code settings.
 - **Stream differences.** The bridge compares each SDK turn's main-loop total with the requests it saw in that turn. A substantial difference is logged as `unattributed`, not as proof that another request ran. The SDK's main-loop total excludes subagent and auxiliary calls; the ledger is not a complete account of Claude's usage.
 - **Footer cache status** is no longer supplied by the bridge. A separate OMP extension can display `cache N%` from normalized conversation usage across every provider; the bridge keeps its miss warnings, ledger and `/claude-usage` report without owning the footer.
 - **`/claude-usage [hours]`** (default 24) shows streamed request counts, SDK turn totals, differences, and the largest cache misses with their causes. `/claude-usage off` closes it.
@@ -179,6 +180,8 @@ Global: `~/.omp/agent/claude-bridge.json`. Project: `.omp/claude-bridge.json`, w
 | --- | --- | --- |
 | `billing` | `"inherit"` | `"inherit"`, `"subscription"` (Claude login only) or `"apiKey"`. |
 | `allowExtraUsage` | `false` | Keep going when a request is billed to Extra Usage. |
+| `disableRefusalFallback` | `false` | Show a refusal instead of letting Claude Code retry it on another model (`CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK`). |
+| `disableModelAccessFallback` | `false` | Fail when your account can't use the selected model instead of letting Claude Code pick another (`CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK`). |
 | `plan` | `"pro"` | `"max"` defaults Opus 4.6 to 1M. |
 | `longContextExtraUsage` | `false` | Metered 1M for Sonnet 4.6 / Opus 4.6 on Pro. |
 | `contextWindow` | `"auto"` | Default window: `"auto"` (measured per model), `"1m"`, `"200k"`. |

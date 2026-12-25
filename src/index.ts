@@ -40,6 +40,7 @@ import { planThinking, type ThinkingModel, type ThinkingPlan } from "./effort.js
 import { askClaudeToolPolicy, resolveAskClaudeMode, type AskClaudeMode } from "./askclaude-tools.js";
 import { jsonSchemaToZodSchema } from "./typebox-to-zod.js";
 import { applyClaudeUsage, emptyUsage, ReplyUsage } from "./usage.js";
+import { claudeModelId } from "./served-model.js";
 import { idleWarmWorthIt, MAX_IDLE_WARMING_AGE_MS, subscriptionWarmingAction, warmDelayMs } from "./cache-warming.js";
 import { cacheReadableAt } from "./cache-settle.js";
 import { buildUsageReport, recordUsageObservation } from "./usage-report.js";
@@ -162,6 +163,8 @@ interface ProviderBinding {
 	readonly settings: ProviderSettings;
 	readonly longContext: LongContextSettings;
 	readonly models: Array<ThinkingModel & { id: string; contextWindow: number }>;
+	/** List prices by catalog id, including models hidden from the picker: Claude Code can still answer on one. */
+	readonly prices: ReadonlyMap<string, Model<any>["cost"]>;
 }
 
 function longContextFor(settings: ProviderSettings): LongContextSettings {
@@ -185,6 +188,7 @@ function childEnv(runtime: ClaudeCodeRuntimeModel | undefined, maxOutputTokens?:
 	return ccChildEnv({
 		billing: settings.billing, clientApp: CLIENT_APP, promptCacheTtl: settings.promptCacheTtl,
 		disableOneMContext: runtime?.servedWindow === TWO_HUNDRED_K_CONTEXT, maxOutputTokens,
+		disableRefusalFallback: settings.disableRefusalFallback, disableModelAccessFallback: settings.disableModelAccessFallback,
 	});
 }
 
@@ -398,7 +402,7 @@ type NotifyDispatch = () => Promise<void>;
 const byProviderState = new WeakMap<object, BridgeSession>();
 
 function bridgeSession(): BridgeSession {
-	return bridgeScope.getStore() ?? (testSession ??= new BridgeSession({ settings: {}, longContext: longContextFor({}), models: [] }, true));
+	return bridgeScope.getStore() ?? (testSession ??= new BridgeSession({ settings: {}, longContext: longContextFor({}), models: [], prices: new Map() }, true));
 }
 
 interface SessionSlot { s: SessionState | null }
@@ -774,6 +778,7 @@ async function runCacheWarm(
 			} else if (message.type === "stream_event") {
 				const event = message.event;
 				if (event.type === "message_start" && event.message.usage) {
+					noteServedModel(output, event.message.model);
 					updateUsage(output, event.message.usage as unknown as Record<string, unknown>, model);
 					if (startedAt === undefined) {
 						startedAt = Date.now();
@@ -813,7 +818,7 @@ async function runCacheWarm(
 		if (startedAt !== undefined) {
 			const { input, output: generated, cacheRead, cacheWrite } = output.usage;
 			debug(`cache-warm: ${output.stopReason} cacheRead=${cacheRead} cacheWrite=${cacheWrite} output=${generated}`);
-			recordCall({ ts: startedAt, kind: "warm", model: model.id, session: recipe.sessionKey.slice(-8),
+			recordCall({ ts: startedAt, kind: "warm", model: output.upstreamModel ?? model.id, session: recipe.sessionKey.slice(-8),
 				input, output: generated, cacheRead, cacheWrite, ...(output.stopReason === "stop" ? {} : { aborted: true }) },
 				sameJournal && owner.warmRecipe === recipe ? recipe.sessionKey : undefined);
 		}
@@ -849,15 +854,19 @@ async function runOneShot(
 	const owner = bridgeSession();
 	const { settings: providerSettings } = owner.provider;
 	owner.stopQueries.add(onAbort);
-	const usage = new ReplyUsage();
+	const usage = new ReplyUsage(model.id);
 	const startedAt = Date.now();
 	let resultUsage: Record<string, unknown> | undefined;
 	const finishUsage = (output: AssistantMessage) => {
-		if (usage.total) output.usage = usage.total;
-		else if (resultUsage) updateUsage(output, resultUsage, model);
-		else return;
-		const { input, output: generated, cacheRead, cacheWrite } = output.usage;
-		recordCall({ ts: startedAt, kind: "one-shot", model: model.id, input, output: generated, cacheRead, cacheWrite });
+		if (usage.total) {
+			output.usage = usage.total;
+			if (usage.servedModel) output.upstreamModel = usage.servedModel;
+			for (const [served, tokens] of usage.byModel()) recordCall({ ts: startedAt, kind: "one-shot", model: served ?? model.id, ...tokens });
+		} else if (resultUsage) {
+			updateUsage(output, resultUsage, model);
+			const { input, output: generated, cacheRead, cacheWrite } = output.usage;
+			recordCall({ ts: startedAt, kind: "one-shot", model: model.id, input, output: generated, cacheRead, cacheWrite });
+		}
 	};
 
 	try {
@@ -912,14 +921,14 @@ async function runOneShot(
 		for await (const message of sdkQuery) {
 			if (wasAborted) break;
 			if (message.type === "stream_event" && !message.parent_tool_use_id) {
-				usage.observe(message, model, calculateCost);
+				usage.observe(message, servingModel(model), calculateCost);
 				if (message.event.type === "message_delta" && message.event.delta.stop_reason === "max_tokens") continued = true;
 			} else if (message.type === "assistant" && !message.parent_tool_use_id) {
 				if (message.error === "max_output_tokens") {
 					exhausted = true;
 					continue;
 				}
-				usage.observe(message, model, calculateCost);
+				usage.observe(message, servingModel(model), calculateCost);
 				assistantStop = message.message.stop_reason ?? assistantStop;
 				for (const block of message.message.content) {
 					if (block.type === "text") assistantText += block.text;
@@ -1493,8 +1502,19 @@ function buildMcpServers(tools: Tool[], queryCtx: QueryContext): Record<string, 
 
 // Prices with OMP's own calculator (the one every other model's footer uses), so the
 // catalog's long-context tiers and cache-write TTLs apply here too.
+/** Prices a response by the model that served it, or by the requested one when that model has no known price. */
+function servingModel(model: Model<any>): (served: string | undefined) => Model<any> {
+	return (served) => {
+		if (!served) return model;
+		const cost = bridgeSession().provider.prices.get(served);
+		if (cost) return { ...model, id: served, cost };
+		debug(`usage: no list price for served model ${served}; pricing it as ${model.id}`);
+		return model;
+	};
+}
+
 function updateUsage(output: AssistantMessage, usage: Record<string, unknown>, model: Model<any>): void {
-	applyClaudeUsage(output.usage, usage, model, calculateCost);
+	applyClaudeUsage(output.usage, usage, servingModel(model)(output.upstreamModel), calculateCost);
 	logUsage(output, model);
 }
 
@@ -1596,8 +1616,8 @@ function rejectCaptureTool(c: QueryContext): void {
 }
 
 function noteServedModel(output: AssistantMessage, id: string | undefined): void {
-	const served = id?.replace(/\[1m\]$/i, "").replace(/-20\d{6}$/, "");
-	if (!served?.startsWith("claude-")) return;
+	const served = claudeModelId(id);
+	if (!served) return;
 	if (served !== parseVariantId(output.model).baseId) output.upstreamModel = served;
 	else delete output.upstreamModel; // back on the requested model
 }
@@ -1776,7 +1796,7 @@ function processStreamEvent(
 		c.turnSawToolCall = false;
 		c.turnToolCallIds = [];
 		c.nextHandlerIdx = 0;
-		const usage = c.replyUsage.observe(message, model, calculateCost);
+		const usage = c.replyUsage.observe(message, servingModel(model), calculateCost);
 		if (usage) c.turnOutput.usage = usage;
 		return;
 	}
@@ -1791,6 +1811,7 @@ function processStreamEvent(
 		ensureTurnStarted(c);
 		if (event.content_block?.type === "fallback") {
 			applyFallback(c, event.content_block);
+			c.replyUsage.observe(message, servingModel(model), calculateCost);
 		} else if (event.content_block?.type === "text") {
 			c.turnBlocks.push({ type: "text", text: "", index: event.index });
 			c.currentPiStream!.push({ type: "text_start", contentIndex: c.turnBlocks.length - 1, partial: c.turnOutput });
@@ -1875,9 +1896,10 @@ function processStreamEvent(
 			c.streamedStop = true;
 			setTurnStop(c, event.delta.stop_reason);
 		}
-		const usage = c.replyUsage.observe(message, model, calculateCost);
+		const usage = c.replyUsage.observe(message, servingModel(model), calculateCost);
 		if (usage) {
 			c.turnOutput.usage = usage;
+			if (c.replyUsage.servedModel) c.turnOutput.upstreamModel = c.replyUsage.servedModel;
 			logUsage(c.turnOutput, model);
 		}
 		return;
@@ -1999,7 +2021,7 @@ function processAssistantMessage(message: Extract<SDKMessage, { type: "assistant
 		}
 	}
 	for (const block of c.turnBlocks.slice(firstBlock)) c.blockUuids.set(block, message.uuid);
-	const usage = c.replyUsage.observe(message, model, calculateCost);
+	const usage = c.replyUsage.observe(message, servingModel(model), calculateCost);
 	if (usage) output.usage = usage;
 
 	if (c.turnSawToolCall) finishToolBatch(c);
@@ -2041,6 +2063,11 @@ async function consumeQuery(
 		if (message.type === "system") {
 			if (message.subtype === "api_retry") reportRetry(queryCtx, message);
 			else if (message.subtype === "thinking_tokens") reportFrame(queryCtx, message, message.subtype);
+			else if (message.subtype === "model_refusal_fallback") {
+				debug(`fallback: ${message.original_model} -> ${message.fallback_model} (${message.direction}, ${message.scope ?? "session"}, category=${message.api_refusal_category ?? "none"})`);
+			} else if (message.subtype === "model_refusal_no_fallback") {
+				debug(`fallback: ${message.original_model} refused without a retry (category=${message.api_refusal_category ?? "none"})`);
+			}
 			if ((message as any).subtype === "init" && (message as any).session_id) {
 				capturedSessionId = (message as any).session_id;
 			}
@@ -2070,7 +2097,8 @@ async function consumeQuery(
 			logServedContextWindow("result", message, model);
 			const usage = meter.result(message.usage);
 			if (usage) {
-				recordCall({ ts: Date.now(), kind: usage.kind, model: model.id, ...usage.tokens });
+				const served = usage.kind === "turn-summary" ? queryCtx.turnOutput?.upstreamModel : undefined;
+				recordCall({ ts: Date.now(), kind: usage.kind, model: served ?? model.id, ...usage.tokens });
 				if (usage.kind === "turn-summary" && queryCtx.currentPiStream && queryCtx.turnOutput && !queryCtx.replyUsage.total) {
 					updateUsage(queryCtx.turnOutput, message.usage as unknown as Record<string, unknown>, model);
 				}
@@ -2709,17 +2737,20 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		mcpTools,
 		thinkingOptions(thinking),
 	);
-	const newTurnMeter = (sync: SyncPath) => new QueryMeter((index, startedAt, tokens, aborted) => {
+	const newTurnMeter = (sync: SyncPath) => new QueryMeter((index, startedAt, tokens, aborted, { model: served, declined }) => {
+		const call = { ts: startedAt, kind: "turn" as const, session: sessionKey.slice(-8), sync: index === 0 ? sync : "in-query" as const };
+		// A refused attempt left nothing for the next request to read, so it is only counted.
+		for (const attempt of declined) recordCall({ ...call, model: attempt.model ?? model.id, ...attempt.tokens, declined: true });
 		const heldMs = queryCtx.heldMs;
 		queryCtx.heldMs = 0;
 		recordCall(
-			{ ts: startedAt, kind: "turn", model: model.id, session: sessionKey.slice(-8), sync: index === 0 ? sync : "in-query", ...tokens, ...(aborted ? { aborted } : {}), ...(heldMs ? { heldMs } : {}) },
+			{ ...call, model: served ?? model.id, ...tokens, ...(aborted ? { aborted } : {}), ...(heldMs ? { heldMs } : {}) },
 			epoch === owner.epoch && !ephemeral ? sessionKey : undefined,
 			queryCtx.fingerprint,
 		);
 	}, (startedAt, tokens) => {
 		queryCtx.cacheReadableAt = Math.max(queryCtx.cacheReadableAt, cacheReadableAt(startedAt, tokens.cacheWrite));
-	});
+	}, model.id);
 	const turnMeter = newTurnMeter(syncResult.path);
 
 	debug("provider: fresh query",
@@ -2992,7 +3023,8 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 			teardown();
 			const mirror = slot.s;
 			const lastRequestMessage = queryCtx.lastRequestMessage ?? lastMsg;
-			if (canWarm && mirror?.completed && !mirror.needsRebuild && lastRequestMessage && warmRevision === owner.warmRevision) {
+			// Another model answered last: refreshing the requested one's cache would keep the wrong entry alive.
+			if (canWarm && !queryCtx.turnOutput?.upstreamModel && mirror?.completed && !mirror.needsRebuild && lastRequestMessage && warmRevision === owner.warmRevision) {
 				// Do not retain the child environment or live MCP handlers in a recipe.
 				const { env: _env, resume: _resume, sessionId: _id, mcpServers: _mcp, stderr: _stderr,
 					debug: _debug, debugFile: _file, extraArgs: _args, ...base } = queryOptions;
@@ -3179,6 +3211,8 @@ async function promptAndWait(
 	let limit: SDKRateLimitInfo | undefined;
 	let failure: string | undefined;
 	let forkedSessionId: string | undefined;
+	const usage = new ReplyUsage(modelId);
+	const unpriced = () => ({ cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } });
 
 	try {
 		bridgeSession().stopQueries.add(close);
@@ -3188,6 +3222,9 @@ async function promptAndWait(
 		for await (const message of sdkQuery) {
 			if (signal?.aborted) break;
 			sdkMessageCount++;
+			if ((message.type === "stream_event" || message.type === "assistant") && !message.parent_tool_use_id) {
+				usage.observe(message, unpriced, () => {});
+			}
 
 			switch (message.type) {
 				case "system":
@@ -3243,7 +3280,11 @@ async function promptAndWait(
 					const r = message as any;
 					if (r.usage) {
 						debug(`askClaude: result usage: in=${r.usage.input_tokens} out=${r.usage.output_tokens} cacheRead=${r.usage.cache_read_input_tokens ?? 0} cacheWrite=${r.usage.cache_creation_input_tokens ?? 0} turns=${r.num_turns ?? "?"}`);
-						recordCall({ ts: Date.now(), kind: "askclaude", model: cliModel, ...tokensFromReport(r.usage) });
+						const served = usage.byModel();
+						const [only] = served.keys();
+						// The SDK's total can't be split, so a run that switched models uses what its responses reported.
+						if (served.size < 2) recordCall({ ts: Date.now(), kind: "askclaude", model: only ?? cliModel, ...tokensFromReport(r.usage) });
+						else for (const [id, tokens] of served) recordCall({ ts: Date.now(), kind: "askclaude", model: id ?? cliModel, ...tokens });
 					}
 					if (exhausted && message.subtype === "success" && message.is_error) throw new Error("AskClaude reply was truncated");
 					if (isErrorResult(message)) failure ??= resultErrorText(message);
@@ -3315,13 +3356,15 @@ export default async function (pi: ExtensionAPI) {
 	debug(`load: ${CLIENT_APP} module=${moduleInstanceId}`);
 	const providerSettings: ProviderSettings = config.provider ?? {};
 	const longContext = longContextFor(providerSettings);
-	const models = buildModels(withSupplementalModels(await liveAnthropicCatalog()), providerSettings.excludeModels);
+	const catalog = withSupplementalModels(await liveAnthropicCatalog());
+	const models = buildModels(catalog, providerSettings.excludeModels);
+	const prices = new Map(buildModels(catalog, []).map((m) => [m.id, m.cost as Model<any>["cost"]]));
 	// Display the actual cache lifetime Claude Code is told to use on either tier.
 	const cacheSeconds = promptCacheSeconds(providerSettings.promptCacheTtl);
 	const registeredModels = buildVariantModels(models, longContext)
 		.map((m) => cacheSeconds ? { ...m, promptCache: { short: cacheSeconds, long: cacheSeconds } } : m);
 
-	const owner = new BridgeSession({ settings: providerSettings, longContext, models });
+	const owner = new BridgeSession({ settings: providerSettings, longContext, models, prices });
 	const clearSessions = (event: string) => bridgeScope.run(owner, () => {
 		owner.epoch++;
 		discardWarmRecipe(owner);
