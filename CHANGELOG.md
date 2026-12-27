@@ -6,6 +6,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- When a connection breaks in the middle of a tool call and Claude Code retries, stop OMP from running the unfinished call with truncated arguments.
+- When a connection breaks after a finished tool call, run that call and continue, instead of failing the turn with "Claude Code replaced a cut-off reply".
+- When another model takes over partway through a reply, stop OMP from running the declined tool calls, and end a text answer normally.
+- When a reply is retried, replaced or fails partway, stop OMP from showing text twice that Claude sent once, bringing back withdrawn text or thinking, and running a kept call twice. Text that the retry itself repeats still appears twice.
+- Keep the running Claude Code session when a tool call follows a model switch, instead of rebuilding it for the tool result.
+- When Claude Code retries a refused request on another model, price each refused request by its own refusal category, in conversations and one-shot calls. 0.11.10 could leave out a billed refusal, or count a placeholder output token for a refusal that wrote nothing and so charge one that is free. The placeholder also no longer appears in the ledger. README now names the case that still can't be priced, a switch made by the API within one response, and says which refused attempts get a ledger row.
+- Keep the running Claude Code session when a reply contains redacted thinking. Its tool results were reported to Claude as interrupted and sent again in a new session, and in an unsaved OMP session the turn failed.
+- Let OMP's side requests (idle recaps, prompt suggestions, subagent completion probes, the first question of a `/btw`) reuse the main conversation's prompt cache instead of writing it all again. Their session now starts as a copy of Claude Code's own records for the main conversation, also while the main turn is running. It is still rebuilt from OMP's history when no matching records are available. The main session is only read.
+- In a saved session, run side requests in the directory of the main conversation's Claude session, when it has one. OMP doesn't send a directory with them, so the bridge used the one of the OMP process.
+- With `--no-session`, a reply cut off by the output limit inside a tool call no longer ends the conversation. Claude Code is interrupted instead of closed, so OMP's request for smaller calls and your later prompts continue in the same unsaved conversation. Before, both failed with "this continuation needs a transcript".
+- Forward a subagent's own prompt block (agent definition, shared `context`, peer and completion instructions) to Claude. It was dropped silently, so subagents on bridge models never saw their own instructions. Prompt blocks that are still not forwarded are listed in the debug log by index, kind and length.
+- Recognize a subagent prompt that starts with OMP's default harness even when an extension hook removed its `<project-context>` block. The harness text was forwarded as custom text, and without a bound session prompt the subagent ran as a one-shot call without tools.
+- Forward OMP's internal URLs, the tools it runs as `bash` commands (`recall`, `retain`, `lsp`, …) and the `<memories>` block its memory backend recalled. Claude was told to use memory but not how, and did not see the facts recalled at the start of a session. Turn them off with `provider.forward.capabilities` and `provider.forward.memories`. The debug log's list of prompt blocks that are not forwarded now also has unknown sections of OMP's main prompt, and skips the blocks the bridge leaves out on purpose.
+- When OMP reopens a finished subagent it had parked, resume its Claude session instead of rebuilding it from OMP's history, so it can read what is still in the prompt cache. This works while OMP keeps running and reopens the subagent on the same thread, if the subagent's history is unchanged and its last run did not end with `yield`.
+- On OMP 19.5+, keep the idle cache refreshes of a parked subagent that has already come back once, for at most 30 minutes after its last turn. A subagent that finished for the first time is no longer refreshed, also before OMP parks it: most are never messaged again. Extra Usage in any conversation stops the refreshes of parked subagents.
+- On OMP 19.5+, keep the prompt cache alive while a saved conversation waits for a tool call longer than the 5-minute cache lifetime, such as a subagent blocked in `wait`. Before, the next request wrote the whole history again. The refreshes follow OMP's Cache Warming setting (`idle` or `streaming`) and stop when the tool returns, on an abort, after 30 minutes, or once they have cost as much as the miss would.
+- Time the bridge's own cache refreshes from the last request instead of the end of its reply. After a reply longer than about 30 seconds, an idle refresh came too late and wrote the whole prompt again.
+- Report a cache miss that follows a refresh which read the whole prompt but also wrote something new. Before, such a refresh did not count, and a later miss could go unreported.
+- When a connection breaks just as Claude starts a text or thinking block, keep the running Claude Code session for the next tool result. The bridge kept the empty block and OMP didn't, so the reply looked edited: the session was rebuilt, and in an unsaved session the result was lost and the turn failed.
+- Thanks to [@rgeraskin](https://github.com/rgeraskin) for these fixes (#64-#73).
+
 ## [0.11.10] - 2026-12-25
 
 ### Added

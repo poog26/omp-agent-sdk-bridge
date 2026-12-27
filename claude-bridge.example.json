@@ -11,8 +11,10 @@
     "forward": {
       "personality": true,
       "skills": true,
+      "capabilities": true,
       "projectContext": true,
-      "appendText": true
+      "appendText": true,
+      "memories": true
     },
     "claudeHooks": false,
     "claudeOutputStyle": false,

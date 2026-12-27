@@ -6,7 +6,7 @@ import { CACHE_SETTLE_MS, LARGE_CACHE_WRITE_TOKENS } from "./cache-settle.js";
 import { ResponseAttempts } from "./served-model.js";
 
 export type CallKind = "turn" | "turn-summary" | "one-shot" | "warm" | "askclaude" | "unattributed";
-/** How the bridge prepared Claude Code's session for a turn; "in-query" is a request after a tool result, "fork" a one-off copy of another session's conversation. */
+/** How the bridge prepared Claude Code's session for a turn; "in-query" is a request after a tool result, "fork" a copy of another session's conversation. */
 export type SyncPath = "reuse" | "extend" | "rebuild" | "fork" | "clean-start" | "in-query" | "continuation";
 
 export interface CallTokens {
@@ -164,7 +164,7 @@ export class QueryMeter {
 	/** Feed every stream event of the query. */
 	event(event: unknown): void {
 		if (!event || typeof event !== "object") return;
-		const e = event as { type?: unknown; message?: { usage?: unknown }; usage?: unknown };
+		const e = event as { type?: unknown; message?: { usage?: unknown }; delta?: { stop_reason?: unknown }; usage?: unknown };
 		if (e.type === "message_start") {
 			if (this.call) this.finish(true);
 			this.call = { startedAt: Date.now(), tokens: tokensFromReport(e.message?.usage), attempts: new ResponseAttempts(this.requested) };
@@ -173,7 +173,7 @@ export class QueryMeter {
 		} else if (e.type === "content_block_start") {
 			this.call?.attempts.event(e);
 		} else if (e.type === "message_delta" && this.call) {
-			tokensFromReport(e.usage, this.call.tokens);
+			tokensFromReport(this.call.attempts.reported(e.usage, e.delta), this.call.tokens);
 			this.call.attempts.event(e);
 		} else if (e.type === "message_stop" && this.call) {
 			this.finish(false);
@@ -344,4 +344,12 @@ export function formatReport(summary: LedgerSummary, hours: number, ledgerPath: 
 	}
 	lines.push(`  ledger: ${ledgerPath}`);
 	return lines;
+}
+
+/**
+ * Whether a cache refresh shows that the previous request's entry is still reusable: it read
+ * that prompt. What it wrote is new, such as the reply and the refresh's own short prompt.
+ */
+export function refreshKeptEntry(prev: PrevCall, { cacheRead }: { cacheRead: number }): boolean {
+	return prev.prompt - cacheRead < MIN_LOST_TOKENS;
 }
