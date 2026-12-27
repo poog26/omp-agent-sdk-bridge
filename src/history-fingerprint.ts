@@ -31,8 +31,18 @@ function canonicalObjectKeys(_key: string, value: unknown): unknown {
 	return ordered;
 }
 
+/** Blocks OMP leaves out of the replies it keeps, and Claude never gets back: `fallback` markers, and
+ * blocks a broken connection cut off before their first text. */
+function isUnkeptBlock(block: ContentBlock): boolean {
+	return block.type === "fallback" || (block.type === "text" && !block.text) ||
+		(block.type === "thinking" && !block.thinking && !block.thinkingSignature);
+}
+
 /** Hash outbound content, tool pairing, and metadata that affects replay. */
 export function messageFingerprint(message: Message): string {
+	if (message.role === "assistant" && message.content.some(isUnkeptBlock)) {
+		message = { ...message, content: message.content.filter((block) => !isUnkeptBlock(block)) };
+	}
 	if (message.role === "assistant" && message.content.some((block) => block.type === "redactedThinking")) {
 		// Kept apart from the rest, so replyMatches can tell a dropped block from a change to the others.
 		const rest = messageFingerprint({ ...message, content: message.content.filter((block) => block.type !== "redactedThinking") });
@@ -44,8 +54,6 @@ export function messageFingerprint(message: Message): string {
 	// OMP annotates retained blocks with display/timing metadata (e.g. tool-call
 	// intent/index, thinking duration stamped separately by stream wrappers).
 	// Hash only the fields that affect the next Claude request.
-	// OMP also drops `fallback` markers from the replies it keeps; Claude never gets them back.
-	if (message.role === "assistant") message = { ...message, content: message.content.filter((block) => block.type !== "fallback") };
 	const content = Array.isArray(message.content) ? message.content.map(outboundBlock) : message.content;
 	hash.update(JSON.stringify([message.role, content], canonicalObjectKeys));
 	if (message.role === "toolResult") hash.update(JSON.stringify([message.toolCallId, message.isError]));

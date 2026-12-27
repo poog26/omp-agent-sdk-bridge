@@ -231,6 +231,10 @@ function startQuery(args: Parameters<typeof query>[0], billing = bridgeSession()
 			if (epoch === owner.epoch && isExtraUsage(info) && !owner.provider.settings.allowExtraUsage) {
 				owner.warmBlocked = true;
 				discardWarmRecipe(owner);
+				// Nobody sees a closed subagent's refreshes, and they would be billed the same way.
+				for (const parked of parkedSessions.values()) {
+					if (!parked.provider.settings.allowExtraUsage) discardWarmRecipe(parked);
+				}
 			}
 			path ??= usageStatePath(env, args.options?.cwd);
 			const seenAt = Date.now();
@@ -765,6 +769,8 @@ async function bridgeWarmTick(owner: BridgeSession, model: Model<any>, recipe: W
 	// "streaming" covers active runs only, so not a settled conversation.
 	if (mode !== "idle" && !(mode === "streaming" && recipe.toolWait)) return debug(`cache-warm(bridge): OMP cache warming is ${String(mode)}`);
 	const { ctx } = owner;
+	// OMP never refreshes a settled subagent: most are not messaged again. One that came back is likely to return.
+	if (!recipe.toolWait && ctx?.agent?.kind === "sub" && !owner.revived) return debug("cache-warm(bridge): the subagent has finished");
 	// A new turn replaces a settled conversation's recipe, and a tool wait ends with OMP's run, even without the tool's result.
 	if (ctx && ctx.isIdle() === recipe.toolWait) return;
 	if (ctx?.model && (ctx.model.provider !== PROVIDER_ID || ctx.model.id !== recipe.model)) return debug("cache-warm(bridge): OMP moved to another model");
@@ -2689,12 +2695,18 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const forward = { ...forwardSettings(providerSettings.forward), tools: mcpTools.map((tool) => tool.name) };
 	const usesOutputStyle = Boolean(promptParts.personality && forward.personality !== false &&
 		!providerSettings.claudeOutputStyle && providerSettings.personaAs !== "append");
-	const projectedAppend = composeAppend(promptParts, usesOutputStyle ? { ...forward, personality: false } : forward);
+	const appendOptions = usesOutputStyle ? { ...forward, personality: false } : forward;
+	const projectedAppend = composeAppend(promptParts, appendOptions);
 	const planFingerprint = callFingerprint(
 		[projectedAppend, usesOutputStyle ? promptParts.personality : undefined],
 		mcpTools,
 		thinkingOptions(thinking),
 	);
+	// OMP can rebuild these parts mid-session, as when an MCP server connects late or a peer appears.
+	// The running query keeps the prompt it started with, so that is no reason to end it.
+	const systemKey = callFingerprint(
+		[composeAppend({ ...promptParts, capabilities: undefined, memories: undefined, subagentPrompt: undefined }, appendOptions),
+			usesOutputStyle ? promptParts.personality : undefined], [], undefined).system;
 	const runningPlan = resultCtx?.modelPlan;
 	if (runningPlan && !persistent && runningPlan.maxTokens !== maxTokens) {
 		throw new Error("claude-bridge: cannot change maxTokens in an unsaved tool round. Retry with the original limit.");
@@ -2712,7 +2724,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		runningPlan.thinking.disabled !== thinking.disabled ||
 		runningPlan.thinking.display !== thinking.display ||
 		(runningPlan.cwd !== undefined && runningPlan.cwd !== cwd) ||
-		(runningPlan.systemKey !== undefined && runningPlan.systemKey !== planFingerprint.system) ||
+		(runningPlan.systemKey !== undefined && runningPlan.systemKey !== systemKey) ||
 		(runningPlan.toolsKey !== undefined && runningPlan.toolsKey !== planFingerprint.tools)) ? resultCtx.retire : undefined;
 
 	// --- Tool result delivery ---
@@ -2786,7 +2798,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 
 	const memoryKey = !persistent && ctx?.sessionManager && !sideRequest && !autoLearnCapture
 		? createHash("sha256").update(JSON.stringify([
-			model.id, cwd, choice === "none", thinking.disabled, thinking.display, planFingerprint.system, context.tools, providerSettings,
+			model.id, cwd, choice === "none", thinking.disabled, thinking.display, systemKey, context.tools, providerSettings,
 		])).digest("hex") : undefined;
 	if (memoryKey) {
 		const start = trailingPromptStart(context.messages);
@@ -2841,7 +2853,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const queryCtx = new QueryContext();
 	queryCtx.sessionKey = sessionKey;
 	queryCtx.autoLearnCapture = autoLearnCapture;
-	queryCtx.modelPlan = { cliModel, thinking, maxTokens, cwd, systemKey: planFingerprint.system, toolsKey: planFingerprint.tools };
+	queryCtx.modelPlan = { cliModel, thinking, maxTokens, cwd, systemKey, toolsKey: planFingerprint.tools };
 	if (replacement) {
 		const mirror = slot.s;
 		if (mirror) slot.s = { ...mirror, needsRebuild: true, forceRotate: true, completed: false };

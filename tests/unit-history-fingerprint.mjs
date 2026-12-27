@@ -165,3 +165,16 @@ test("replyMatches accepts a reply without its redacted thinking, but no change 
 	assert.ok(!replyMatches(sent, undefined));
 	assert.ok(!replyMatches(undefined, sent));
 });
+
+test("blocks OMP never keeps do not change a reply's fingerprint", () => {
+	const unkept = [
+		{ type: "text", text: "" },
+		{ type: "thinking", thinking: "" },
+		{ type: "fallback", from: { model: "a" }, to: { model: "b" } },
+	];
+	for (const block of unkept) {
+		assert.equal(messageFingerprint({ ...baseAssistant, content: [block, ...baseAssistant.content] }), messageFingerprint(baseAssistant), block.type);
+	}
+	const signed = { type: "thinking", thinking: "", thinkingSignature: "sig_hidden" };
+	assert.notEqual(messageFingerprint({ ...baseAssistant, content: [signed, ...baseAssistant.content] }), messageFingerprint(baseAssistant));
+});

@@ -1749,26 +1749,37 @@ console.log("ok   disabled project and append text do not become harness section
 			await host.runner.emit({ type: "session_shutdown" });
 		}
 
-		// An unsaved conversation has no transcript to resume: a change Claude is never sent must not end it.
-		const unsaved = await withForward({ capabilities: false });
-		const provider = providerFor(unsaved);
-		const { runner, options } = await hostBinding(unsaved, SessionManager.inMemory(agentDir));
-		try {
-			messages = async function* (closed, input) {
-				yield success("first answer");
-				await input.next();
-				yield success("second answer");
-				await closed;
-			};
-			const first = await provider.streamSimple(model, { ...context, systemPrompt: [head("DOCS"), project] }, options).result();
-			assert.equal(first.content[0]?.text, "first answer", first.errorMessage);
-			const count = queries.length;
-			const second = await provider.streamSimple(model, { ...context, systemPrompt: [head("NEW DOCS"), project],
-				messages: [...context.messages, first, { role: "user", content: "follow-up", timestamp: 3 }] }, options).result();
-			assert.equal(second.content[0]?.text, "second answer", second.errorMessage);
-			assert.equal(queries.length, count, "the follow-up reuses the idle query");
-		} finally {
-			await runner.emit({ type: "session_shutdown" });
+		// An unsaved conversation has no transcript to resume: OMP updating its tool commands, or a
+		// change Claude is never sent, must not end it.
+		for (const forward of [{ capabilities: false }, {}]) {
+			const unsaved = await withForward(forward);
+			const provider = providerFor(unsaved);
+			const { runner, options } = await hostBinding(unsaved, SessionManager.inMemory(agentDir));
+			try {
+				let delivered;
+				messages = async function* (closed, input) {
+					yield success("first answer");
+					await input.next();
+					yield { type: "assistant", message: { content: [{ type: "tool_use", id: "toolu_docs", name: "mcp__custom-tools__read", input: {} }] } };
+					delivered = await withToolClient(queries.at(-1).options.mcpServers["custom-tools"], (client) =>
+						client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) }));
+					yield success("second answer");
+					await closed;
+				};
+				const send = (docs, messages) => provider.streamSimple(model, { ...context, systemPrompt: [head(docs), project], messages }, options).result();
+				const first = await send("DOCS", context.messages);
+				assert.equal(first.content[0]?.text, "first answer", first.errorMessage);
+				const count = queries.length;
+				const followUp = [...context.messages, first, { role: "user", content: "follow-up", timestamp: 3 }];
+				const call = await send("NEW DOCS", followUp);
+				assert.equal(call.stopReason, "toolUse", call.errorMessage);
+				const second = await send("NEWER DOCS", [...followUp, call, toolResult("toolu_docs", "docs result")]);
+				assert.equal(second.content[0]?.text, "second answer", second.errorMessage);
+				assert.equal(delivered.content[0]?.text, "docs result");
+				assert.equal(queries.length, count, "the prompt and the tool result reach the running query");
+			} finally {
+				await runner.emit({ type: "session_shutdown" });
+			}
 		}
 
 		const delegation = { ...askContext, getSystemPrompt: () => [head("DOCS"), project, recall],
@@ -3141,6 +3152,11 @@ if (!ompWarmsBridge) {
 				await turn(next.options);
 				return { ...next, slot: slots.at(-1), mirrorId: queries.at(-1).options.resume ?? queries.at(-1).options.sessionId };
 			};
+			const finished = await round(journal("finished"));
+			const settled = queries.length;
+			finished.slot.fire();
+			await new Promise((resolve) => schedule(resolve, 50));
+			assert.equal(queries.length, settled, "a subagent that finished for the first time is not refreshed");
 			const first = await round(manager);
 			await first.runner.emit({ type: "session_shutdown" });
 			assert.equal(first.slot.cancelled, true, "a subagent parked for the first time is not refreshed");
@@ -3185,6 +3201,14 @@ if (!ompWarmsBridge) {
 			await (await round(billed)).runner.emit({ type: "session_shutdown" });
 			await round(billed);
 			assert.equal(slots.length, unarmed, "Extra Usage still blocks refreshes after a revive");
+
+			const sibling = journal("sibling-overage");
+			await (await round(sibling)).runner.emit({ type: "session_shutdown" });
+			const parkedSibling = await round(sibling);
+			await parkedSibling.runner.emit({ type: "session_shutdown" });
+			assert.equal(parkedSibling.slot.cancelled, false);
+			assert.match((await run([overage, success("never")], context, host.options)).errorMessage, /Extra Usage/);
+			assert.equal(parkedSibling.slot.cancelled, true, "Extra Usage in another conversation stops a parked subagent's refreshes");
 
 			const shared = journal("replaced");
 			await (await round(shared)).runner.emit({ type: "session_shutdown" });
@@ -4306,6 +4330,39 @@ console.log("ok   redacted thinking that OMP drops does not interrupt a tool rou
 	});
 }
 console.log("ok   an unsaved session survives a tool call cut off by the output limit");
+
+// The connection breaks right after a block opens. The bridge keeps the empty block, OMP doesn't.
+for (const [kind, block] of [["thinking", { type: "thinking", thinking: "", signature: "" }], ["text", { type: "text", text: "" }]]) {
+	const { z } = await import("zod");
+	const event = (event) => ({ type: "stream_event", event });
+	const start = (id) => event({ type: "message_start", message: { id, usage: { input_tokens: 5 } } });
+	const before = queries.length;
+	let delivered;
+	await withSessionTool({
+		name: "fixture_broken", settings: { "retry.enabled": false }, parameters: z.object({}),
+		execute: async () => ({ content: [{ type: "text", text: "tool output" }], details: {} }),
+	}, async (session) => {
+		messages = async function* () {
+			yield start("lost");
+			yield event({ type: "content_block_start", index: 0, content_block: block });
+			yield start("retry");
+			yield event({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_broken", name: "mcp__custom-tools__fixture_broken", input: {} } });
+			yield event({ type: "content_block_stop", index: 0 });
+			yield event({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 9 } });
+			yield event({ type: "message_stop" });
+			delivered = await withToolClient(queries.at(-1).options.mcpServers["custom-tools"], (client) =>
+				client.callTool({ name: "fixture_broken", arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) }));
+			yield { type: "assistant", message: { content: [{ type: "text", text: "continued" }] } };
+			yield success("continued");
+		};
+		await session.prompt("Use the fixture.");
+		const answer = session.messages.findLast(({ role }) => role === "assistant");
+		assert.equal(answer.stopReason, "stop", `${kind}: ${answer.errorMessage}`);
+		assert.equal(delivered.content[0]?.text, "tool output", kind);
+		assert.equal(queries.length, before + 1, `${kind}: the waiting query gets the result`);
+	});
+}
+console.log("ok   a block cut off before its first text does not lose the next tool result");
 
 if (btwReads) {
 	const { btwPromptMessage, runBtwTurn } = await import("@oh-my-pi/pi-coding-agent/session/btw-turn");
