@@ -88,7 +88,9 @@ try {
 	check("later harness text cannot widen the rules section", slottedOff.includes("CONTRACT RULE") && !slottedOff.includes("agent://") && !slottedOff.includes("Tool Policy"),
 		JSON.stringify(slottedParts.skillsAndRules?.slice(-200)));
 	const slottedUnknown = droppedPromptBlocks(slotted.systemPrompt);
-	check("unknown sections are reported without their text", slottedUnknown.length === 1 && !slottedUnknown[0].includes("PRIVATE"), JSON.stringify(slottedUnknown));
+	// Older OMP (19.3.0) has no model instruction anchors and renders no such section.
+	const slottedSections = slotted.systemPrompt[0].includes("# PRIVATE HEADING") ? 1 : 0;
+	check("unknown sections are reported without their text", slottedUnknown.length === slottedSections && !slottedUnknown.join().includes("PRIVATE"), JSON.stringify(slottedUnknown));
 
 	// OMP's task tool renders this template and adds it after the default blocks (task/executor.ts).
 	// Not a static import: pi-utils reads PI_CODING_AGENT_DIR while loading, and it is set above.

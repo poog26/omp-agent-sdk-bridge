@@ -4124,6 +4124,8 @@ console.log("ok   redacted thinking that OMP drops does not interrupt a tool rou
 		assert.deepEqual(readdirSync(projects, { recursive: true }).sort(), files, "an unsaved session leaves no transcript");
 	};
 	const last = (session) => session.messages.findLast(({ role }) => role === "assistant");
+	// Older OMP asks again without limit, so the cases where it gives up would never end.
+	const ompGivesUp = Bun.semver.order((await import("@oh-my-pi/pi-utils")).VERSION, "19.8.13") >= 0;
 
 	for (const [label, blocks] of [
 		["text, then a cut call", [...text(0, "One."), ...call(1, "toolu_cut", '{"i":"Write it","path":"bi')]],
@@ -4183,7 +4185,7 @@ console.log("ok   redacted thinking that OMP drops does not interrupt a tool rou
 	});
 
 	// OMP gives up after a few capped replies in a row. The conversation must survive for the next prompt.
-	await cappedSession(async (session, ran, started) => {
+	if (ompGivesUp) await cappedSession(async (session, ran, started) => {
 		let replies = 0, prompt;
 		messages = async function* (_, input) {
 			for (;;) {
@@ -4234,7 +4236,7 @@ console.log("ok   redacted thinking that OMP drops does not interrupt a tool rou
 		assert.equal(started()[0].closed, true, "cancelling closes a child that never confirms the interrupt");
 	});
 	// Same, but OMP has given up and the user's next prompt, with its own signal, is the one cancelled.
-	await cappedSession(async (session, _ran, started) => {
+	if (ompGivesUp) await cappedSession(async (session, _ran, started) => {
 		let replies = 0;
 		messages = async function* (closed, input) {
 			for (;;) {
@@ -4259,7 +4261,7 @@ console.log("ok   redacted thinking that OMP drops does not interrupt a tool rou
 	});
 
 	// Claude Code's own retry can be billed to Extra Usage before the interrupt stops it.
-	for (const [label, caps] of [["OMP waits for the child", 1], ["OMP has given up", 4]]) await cappedSession(async (session, _ran, started) => {
+	for (const [label, caps] of [["OMP waits for the child", 1], ...(ompGivesUp ? [["OMP has given up", 4]] : [])]) await cappedSession(async (session, _ran, started) => {
 		const notices = [];
 		const ui = session.extensionRunner.getUIContext();
 		const notify = ui.notify;
