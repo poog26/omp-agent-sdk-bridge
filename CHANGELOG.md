@@ -6,6 +6,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- Updated development and CI to OMP 19.8.15.
+
 ### Fixed
 - When a connection breaks in the middle of a tool call and Claude Code retries, stop OMP from running the unfinished call with truncated arguments.
 - When a connection breaks after a finished tool call, run that call and continue, instead of failing the turn with "Claude Code replaced a cut-off reply".
