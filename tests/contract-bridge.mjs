@@ -5695,4 +5695,81 @@ console.log("ok   replies, one-shots and AskClaude are priced and ledgered by th
 	assert.doesNotMatch(changed, /CC-ONLY/, "a changed yield reply rebuilds");
 }
 console.log("ok   a message after a yield continues Claude Code's records; a user's abort keeps only answered rounds");
+{
+	// Claude Code keeps only the path of a large tool output in its records. The directory holding it
+	// stays while records point there, after their session file has moved to a new ID.
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const user = (content, timestamp) => ({ role: "user", content, timestamp });
+	const mirrorId = () => queries.at(-1).options.resume ?? queries.at(-1).options.sessionId;
+	const mirror = (id) => readFileSync(sessionPath(id, agentDir), "utf8");
+	const dir = (id) => sessionPath(id, agentDir).replace(/\.jsonl$/, "");
+	const send = async (history, opts) => {
+		messages = [success("ok")];
+		const result = await registered.streamSimple(model, { ...context, messages: [...history] }, opts).result();
+		assert.equal(result.stopReason, "stop", result.errorMessage);
+		await new Promise(setImmediate);
+		return result;
+	};
+	for (const stopped of [false, true]) {
+		const options = { sessionId: `spilled-${stopped}`, cwd: agentDir };
+		const side = { ...options, sessionId: `${options.sessionId}:side:conversation:btw:0`, parentSessionId: options.sessionId };
+		// A completed turn whose tool output Claude Code saved beside the session file.
+		const history = [user("read the big file", 1)];
+		history.push(await send(history, options));
+		const first = mirrorId();
+		const saved = join(dir(first), "tool-results", "out.txt");
+		mkdirSync(dirname(saved), { recursive: true });
+		writeFileSync(saved, "FULL OUTPUT");
+		writeFileSync(sessionPath(first, agentDir), [
+			{ type: "user", uuid: "u1", parentUuid: null, message: { role: "user", content: "read the big file" } },
+			{ type: "assistant", uuid: "a1", parentUuid: "u1", message: { role: "assistant", content: [{ type: "text", text: `Output saved to: ${saved}` }] } },
+		].map((r) => JSON.stringify({ sessionId: first, timestamp: "2026-11-06T10:00:00.000Z", ...r })).join("\n") + "\n");
+		history.push(user("go on", 2));
+		history.push(await send(history, options));
+		assert.equal(mirrorId(), first);
+
+		if (!stopped) {
+			// A /btw copy of the conversation points into its directory, and the rebuild keeps its ID.
+			await send([...history, user("aside?", 3)], side);
+			history[0] = user("read the big file, edited", 1);
+			history.push(user("after the edit", 4));
+			await send(history, options);
+			assert.equal(mirrorId(), first);
+			assert.ok(existsSync(saved), "the /btw copy keeps the saved file through a rebuild under the same ID");
+			continue;
+		}
+		// The next turn is stopped, so the conversation moves to a new ID.
+		const controller = new AbortController();
+		const waiting = Promise.withResolvers();
+		messages = async function* (closed) { waiting.resolve(); await closed; };
+		history.push(user("stop me", 3));
+		const interrupted = registered.streamSimple(model, { ...context, messages: [...history] }, { ...options, signal: controller.signal }).result();
+		await waiting.promise;
+		controller.abort("Interrupted by user");
+		assert.equal((await interrupted).stopReason, "aborted");
+		await new Promise(setImmediate);
+		history.push(user("and now?", 4));
+		history.push(await send(history, options));
+		const second = mirrorId();
+		assert.notEqual(second, first);
+		assert.equal(existsSync(sessionPath(first, agentDir)), false, "the replaced session file goes");
+		assert.ok(mirror(second).includes(saved), "the kept records point to the saved output");
+		assert.equal(readFileSync(saved, "utf8"), "FULL OUTPUT", "the saved output is still readable");
+
+		// A /btw copy points there too. A rewritten history rebuilds each from OMP's full results.
+		const aside = [...history, user("aside?", 5)];
+		aside.push(await send(aside, side));
+		const copy = mirrorId();
+		assert.ok(mirror(copy).includes(saved));
+		history[0] = user("read the big file, edited", 1);
+		history.push(user("after the edit", 6));
+		history.push(await send(history, options));
+		assert.ok(!mirror(mirrorId()).includes(saved));
+		assert.ok(existsSync(saved), "the /btw copy still points to it");
+		await send([user("read the big file, edited", 1), ...aside.slice(1), user("still there?", 7)], side);
+		assert.equal(existsSync(dir(first)), false, "gone once no records point there");
+	}
+}
+console.log("ok   a saved large output stays readable after the session moves to a new ID, while records point to it");
+
 auth.close();

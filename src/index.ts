@@ -18,7 +18,7 @@ import { clearStreamingPartialJson, getStreamingPartialJson, kStreamingLastParse
 import { createSession, deleteSession, getClaudeDir, repairToolPairing, type Session } from "cc-session-io";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { appendOpenPrompt, branchSession as _branchSession, extendCleanSession as _extendCleanSession, sessionFileBytes, sessionFileHasEntry, sessionPath, writeNewMirror, type ToolRound } from "./session-extend.js";
-import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from "fs";
 import { dirname, join, resolve } from "path";
 import { fileURLToPath } from "url";
 import { createHash, randomUUID } from "crypto";
@@ -1397,9 +1397,11 @@ function syncSharedSession(
 	// A cold owner never adopts an ID another process might still be writing.
 	const targetId = preserveId ? previousSessionId : undefined;
 	const configDir = getEnvValue(process.env, "CLAUDE_CONFIG_DIR");
+	const replacedRefs = targetId ? outputRefs(targetId, cwd) : [];
 	if (targetId) {
-		// Wipe prior jsonl + companion dir (no-op if nothing to wipe).
-		deleteSession(targetId, cwd, configDir);
+		// Wipe prior jsonl + companion dir (no-op if nothing to wipe). A /btw copy may point into the directory.
+		if (outputsInUse(targetId, cwd)) rmSync(sessionPath(targetId, cwd), { force: true });
+		else deleteSession(targetId, cwd, configDir);
 	}
 	const session = createSession({
 		projectPath: cwd,
@@ -1413,6 +1415,8 @@ function syncSharedSession(
 	verifyWrittenSession(session.jsonlPath, session.sessionId, session.messages.length, cwd);
 	slot.s = { sessionId: session.sessionId, cursor: priorMessages.length, cwd, history, cleanBytes: sessionFileBytes(session.sessionId, cwd), cleanCursor: priorMessages.length };
 	if (previousSessionId && !preserveId && !replaceActiveQuery) removeMirror(previousSessionId, cwd);
+	// Records converted from OMP's history hold every output in full.
+	releaseOutputs(replacedRefs, cwd);
 	if (previousSessionId === undefined) {
 		debug(`Case 2: first turn with ${priorMessages.length} prior messages → session ${session.sessionId.slice(0, 8)}, ${session.messages.length} records`);
 	} else if (preserveId) {
@@ -1500,18 +1504,56 @@ function extendCleanSession(
 	}
 }
 
+/**
+ * The sessions whose directories a mirror's records point into. Claude Code stores a large tool output
+ * in its session's directory and keeps only the path, which stays the same when the records move.
+ */
+function outputRefs(sessionId: string, cwd: string): string[] {
+	let records: string;
+	try {
+		records = readFileSync(sessionPath(sessionId, cwd), "utf8");
+	} catch {
+		return [];
+	}
+	const refs = records.matchAll(/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})[\\/]+tool-results[\\/]/g);
+	return [...new Set(Array.from(refs, (ref) => ref[1]))];
+}
+
+/** Whether another conversation's records point into this session's directory. */
+function outputsInUse(sessionId: string, cwd: string): boolean {
+	return existsSync(sessionPath(sessionId, cwd).replace(/\.jsonl$/, "")) && [...bridgeSession().sessions.values()]
+		.some((state) => state.sessionId !== sessionId && outputRefs(state.sessionId, state.cwd).includes(sessionId));
+}
+
+/** Delete the directories of replaced mirrors that no conversation's records need any more. */
+function releaseOutputs(sessionIds: readonly string[], cwd: string): void {
+	for (const sessionId of sessionIds) {
+		if (existsSync(sessionPath(sessionId, cwd)) || outputsInUse(sessionId, cwd)) continue;
+		try {
+			deleteSession(sessionId, cwd, getEnvValue(process.env, "CLAUDE_CONFIG_DIR"));
+		} catch {
+			debug(`could not remove the directory of mirror ${sessionId.slice(0, 8)}`);
+		}
+	}
+}
+
 /** Delete a bridge-owned mirror after its SDK consumer has settled. A closing Claude Code process can
- * still append to it, which creates the file again, so look twice more. */
+ * still append to it, which creates the file again, so look twice more. Its directory stays while
+ * other records point into it. */
 function removeMirror(sessionId: string, cwd: string): void {
 	const { sessions } = bridgeSession();
 	const configDir = getEnvValue(process.env, "CLAUDE_CONFIG_DIR");
+	const refs = outputRefs(sessionId, cwd);
+	// Decided once: a later look must not take the directory from records that left the map since.
+	const keepDirectory = outputsInUse(sessionId, cwd);
 	// Windows can keep the file busy briefly after the SDK closes the process.
 	const delays = [100, 300, 1000];
 	const again = [1000, 5000];
 	const attempt = (retry: number, check = 0): void => {
 		if ((retry > 0 || check > 0) && [...sessions.values()].some((state) => state.sessionId === sessionId)) return;
 		try {
-			deleteSession(sessionId, cwd, configDir);
+			if (keepDirectory) rmSync(sessionPath(sessionId, cwd), { force: true });
+			else deleteSession(sessionId, cwd, configDir);
 			if (check < again.length) setTimeout(() => attempt(0, check + 1), again[check]).unref();
 		} catch {
 			if (retry < delays.length) setTimeout(() => attempt(retry + 1, check), delays[retry]).unref();
@@ -1519,6 +1561,7 @@ function removeMirror(sessionId: string, cwd: string): void {
 		}
 	};
 	attempt(0);
+	releaseOutputs(refs, cwd);
 }
 
 /**
