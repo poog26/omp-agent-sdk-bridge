@@ -162,3 +162,11 @@ test("nextRateLimitStop ignores allowed Extra Usage and clears stale stops only 
 		"unqualified allowed clears stale stop",
 	);
 });
+
+test("learning a window's reset time later does not repeat its warning", () => {
+	const tracker = newRateLimitTracker();
+	const warning = { status: "allowed_warning", rateLimitType: "five_hour", utilization: 0.81 };
+	assert.ok(rateLimitNotice(warning, tracker, "claude-bridge"));
+	assert.equal(rateLimitNotice({ ...warning, resetsAt: inAnHour }, tracker, "claude-bridge"), null);
+	assert.ok(rateLimitNotice({ ...warning, resetsAt: inAnHour + 18_000 }, tracker, "claude-bridge"), "a new window still warns");
+});

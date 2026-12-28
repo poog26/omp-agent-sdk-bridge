@@ -191,6 +191,8 @@ export function ccChildEnv(opts: ChildEnvOptions = {}, parent: NodeJS.ProcessEnv
 		setEnvKey(env, "CLAUDE_CODE_PROMPT_CACHE_TTL", ttl);
 		setEnvKey(env, "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL", ttl);
 	}
+	// Claude Code cuts MCP tool descriptions at 4096 characters, and OMP's tools have longer ones.
+	if (!getEnvValue(env, "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH")) setEnvKey(env, "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH", "16384");
 	// NONESSENTIAL_TRAFFIC also stops Claude Code fetching the feature flag that turns on
 	// fine-grained tool streaming, so tool input (a write's content) would arrive in one
 	// piece after Claude finished generating it. An explicit "0" from the user still opts out.

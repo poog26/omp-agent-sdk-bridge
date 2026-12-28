@@ -70,7 +70,10 @@ export class QueryContext {
 	toolsDisabled = false;
 	/** The SDK child must close without waiting for tool results or another prompt. */
 	terminalTurn = false;
-	nextHandlerIdx = 0;
+	/** Calls of this batch whose MCP handler has started. */
+	claimedToolCallIds = new Set<string>();
+	/** Tool and input of each call in the batch OMP is running. */
+	toolCallKeys = new Map<string, string>();
 	deferredUserMessages: ContentBlockParam[][] = [];
 	/** Error text from a failed Claude Code result (is_error / non-success subtype). */
 	resultError: string | undefined = undefined;
@@ -131,7 +134,7 @@ export class QueryContext {
 		this.streamedStop = false;
 		this.replacementPrefix = undefined;
 		this.turnSawToolCall = false;
-		// turnToolCallIds and nextHandlerIdx are NOT reset — they persist across
+		// turnToolCallIds and claimedToolCallIds are NOT reset — they persist across
 		// tool-result delivery callbacks within the same assistant message.
 	}
 }

@@ -37,6 +37,8 @@ export interface OmpPromptParts {
 	personality?: string;
 	skillsAndRules?: string;
 	capabilities?: string;
+	/** Tool descriptions, when OMP moved them from the tool schemas into its prompt. */
+	toolCatalog?: string;
 	projectContext?: string;
 	appendText?: string;
 	memories?: string;
@@ -74,6 +76,9 @@ const RECALL_END = new RegExp(`\\n</memories>(?=\\s*$|${AFTER_RECALL})`);
 const CUT_RECALL_END = new RegExp(`…(?=${AFTER_RECALL})`);
 // The first line of OMP's real section; a rule may use the heading alone.
 const URLS_START = `\n${URLS_HEADING}\nMost FS/bash tools resolve these`;
+// OMP's `inlineToolDescriptors: on` renders the whole tool list here and strips it from the schemas.
+const CATALOG_START = "\n## functions\n\nnamespace functions {\n";
+const CATALOG_END = "\n} // namespace functions";
 
 // Every OMP section and block needs a decision: forwarded above, or left out here.
 // droppedPromptBlocks() reports the rest, so a new OMP capability is not lost silently.
@@ -199,13 +204,15 @@ function* unfencedLines(text: string, from: number): Generator<{ at: number; lin
 }
 
 /** The sections of OMP's Runtime, each starting with its "# " heading, and where Runtime ends. */
-function runtimeSections(head: string): { sections: string[]; end: number } {
+function runtimeSections(head: string): { sections: string[]; end: number; toolCatalog?: string } {
 	const runtime = findRuntimeStart(head) + 1;
 	const start = head.indexOf("\n", runtime) + 1;
 	if (runtime === 0 || start === 0) return { sections: [], end: head.length };
 	// Bodies of skills and rules may contain any heading or marker: scan after them.
 	// They may quote a closing tag too, and so may later text, so take the last one before the URLs.
-	const urlsAt = head.indexOf(URLS_START, runtime);
+	// A rule can quote OMP's own URL section, so the real one is the last before Tool Policy.
+	const policyAt = Math.max(...["§", "⁂"].map((mark) => head.lastIndexOf(`\n${mark} Tool Policy\n`)));
+	const urlsAt = head.lastIndexOf(URLS_START, policyAt > runtime ? policyAt : undefined);
 	let scanFrom = start;
 	for (const tag of SKILLS_CLOSING_TAGS) {
 		const opened = head.indexOf(`\n${tag.replace("/", "")}`, start - 1);
@@ -216,7 +223,13 @@ function runtimeSections(head: string): { sections: string[]; end: number } {
 	const starts = [start];
 	let end = head.length;
 	let inCommands = false;
+	// Every line of a description in the catalog is a comment, so its end marker is OMP's own.
+	const catalogAt = urlsAt === -1 ? -1 : head.indexOf(CATALOG_START, urlsAt);
+	const catalogClose = catalogAt === -1 || (policyAt > runtime && catalogAt > policyAt) ? -1 : head.indexOf(CATALOG_END, catalogAt);
+	const catalogEnd = catalogClose + CATALOG_END.length;
+	const toolCatalog = catalogClose === -1 ? undefined : head.slice(catalogAt, catalogEnd).trim();
 	for (const { at, line } of unfencedLines(head, scanFrom)) {
+		if (toolCatalog && at > catalogAt && at < catalogEnd) continue;
 		if (at === scanFrom && scanFrom > start) continue; // the rest of the closing tag's line
 		if (/^[§⁂] /.test(line)) {
 			end = at;
@@ -227,8 +240,11 @@ function runtimeSections(head: string): { sections: string[]; end: number } {
 		starts.push(at);
 		inCommands = line === COMMANDS_HEADING;
 	}
-	const sections = starts.map((at, i) => head.slice(at, starts[i + 1] ?? end).trim()).filter(Boolean);
-	return { sections, end };
+	const sections = starts.map((at, i) => {
+		const to = starts[i + 1] ?? end;
+		return (toolCatalog && at < catalogAt && catalogAt < to ? head.slice(at, catalogAt) + head.slice(catalogEnd, to) : head.slice(at, to)).trim();
+	}).filter(Boolean);
+	return { sections, end, toolCatalog };
 }
 
 function headingOf(section: string): string {
@@ -292,7 +308,8 @@ export function extractOmpPromptParts(systemPrompt: string[] | string | undefine
 			const beforeRuntime = runtimeAt === -1 ? head : head.slice(0, runtimeAt);
 			// PERSONALITY.md appears only before Runtime and may have its own Markdown headings.
 			parts.personality = sliceSection(beforeRuntime, "# Personality\n", SECTION_ENDS);
-			const { sections } = runtimeSections(head);
+			const { sections, toolCatalog } = runtimeSections(head);
+			if (toolCatalog) parts.toolCatalog = toolCatalog;
 			const pick = (heading: string) =>
 				sections.filter((section) => headingOf(section) === heading && section !== heading).join("\n\n") || undefined;
 			parts.skillsAndRules = pick(SKILLS_HEADING);
@@ -371,6 +388,10 @@ export function composeAppend(parts: OmpPromptParts, opts: ProjectionOptions = {
 		const commands = parts.capabilities.includes(COMMANDS_HEADING) && (!opts.tools || opts.tools.includes("bash"));
 		sections.push(parts.capabilities + (opts.tools?.length === 0 ? "" :
 			`\n\nTools named here without a prefix are \`${MCP_TOOL_PREFIX}<name>\`${commands ? `; the tool commands run inside \`${BASH_TOOL}\`` : ""}.`));
+	}
+	// Without it Claude would have tools with no descriptions, so no switch drops it.
+	if (parts.toolCatalog && opts.tools?.length !== 0) {
+		sections.push(`OMP's tool descriptions. Call each tool as \`${MCP_TOOL_PREFIX}<name>\`.\n\n${parts.toolCatalog}`);
 	}
 	if (opts.projectContext !== false && parts.projectContext) sections.push(parts.projectContext);
 	if (opts.appendText !== false && parts.appendText) sections.push(parts.appendText);

@@ -30,6 +30,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Report a cache miss that follows a refresh which read the whole prompt but also wrote something new. Before, such a refresh did not count, and a later miss could go unreported.
 - When a connection breaks just as Claude starts a text or thinking block, keep the running Claude Code session for the next tool result. The bridge kept the empty block and OMP didn't, so the reply looked edited: the session was rebuilt, and in an unsaved session the result was lost and the turn failed.
 - Thanks to [@rgeraskin](https://github.com/rgeraskin) for these fixes (#64-#73).
+- With `--no-session`, keep the conversation when several text replies in a row hit the output limit. It ended there, and every later prompt failed with "this continuation needs a transcript".
+- When the output limit cuts off a tool call in a saved session, stop OMP from showing text twice.
+- Give each tool call its own result when Claude Code starts parallel calls in another order, or skips one that a hook denied (`provider.claudeHooks`). Results were paired by position. Handlers of replaced calls are also released, and no longer take the next call's result.
+- After an interruption right behind a tool result, tell Claude to continue the task instead of sending a bare `[continue]`. Claude Code puts a "No response requested." reply of its own before that prompt, and Claude could repeat it and stop.
+- Use the login from `~/.claude/settings.json` (such as `apiKeyHelper`) for summaries, titles and other one-shot calls too. They failed with "Not logged in" while chat worked. Hooks from that file never run for them.
+- Send OMP's long tool descriptions whole. Claude Code cut them at 4,096 characters.
+- Keep an Auto-Learn capture limited to its two tools when OMP adds a reminder after the capture prompt.
+- Send no cache refresh when OMP's cache retention is `none` or a prompt is already queued, and end a refresh at hidden thinking.
+- Don't repeat a usage warning when Claude reports the window's reset time only later.
+- When rebuilding a session, send a placeholder for a failed tool result without output, which the API rejects when empty.
+- Forward a rule whole when it quotes OMP's `# Internal URLs` section.
+- With OMP's `inlineToolDescriptors: "on"`, always forward the tool descriptions it moves into the prompt, with a note on the tool names, instead of treating them as part of the internal URLs.
+- Leave no session file behind when Claude Code writes to a deleted one-off copy, or when an aside changes directory.
+- Several of these were found by [@felixtremblay](https://github.com/felixtremblay/omp-agent-sdk-bridge/commit/7946669), [@elidickinson](https://github.com/elidickinson/pi-claude-bridge), [@moriturus](https://github.com/moriturus/omp-claude-bridge) and [@podalanga](https://github.com/podalanga/omp-claude-bridge) in their versions of the bridge. Thank you!
 
 ## [0.11.10] - 2026-12-25
 
