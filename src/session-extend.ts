@@ -231,7 +231,7 @@ export function branchSession<M extends { role?: string }>(
 	}
 	const targetId = randomUUID();
 	try {
-		// The source's calls go on running there. Claude Code writes call-started ahead of its queued
+		// The copy runs none of the source's calls. Claude Code writes call-started ahead of its queued
 		// records, so the next reply's one can sit anywhere in these bytes, and a resume of the
 		// copy would report that call as interrupted.
 		if (!writeRecords(file.subarray(0, bytes), targetId, cwd, "wx", "call-started")) return undefined;
@@ -248,7 +248,7 @@ function writeRecords(bytes: Buffer, targetId: string, cwd: string, flag: "w" | 
 	if (end < 0) return false;
 	const lines = bytes.subarray(0, end).toString("utf-8").split("\n").filter(Boolean).flatMap((line) => {
 		const record = JSON.parse(line) as Record<string, unknown>;
-		if (record.type === omit) return [];
+		if (omit !== undefined && record.type === omit) return [];
 		if ("sessionId" in record) record.sessionId = targetId;
 		return [JSON.stringify(record)];
 	});

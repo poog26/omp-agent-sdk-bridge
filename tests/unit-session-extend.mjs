@@ -145,7 +145,9 @@ test("a rollback keeps CC's records through the newest tool round it has written
 });
 
 test("after an abort at a tool round, CC's records for the round are kept and OMP's results answer them", () => {
-	writeCc(roundText + JSON.stringify({ type: "user", sessionId: sid, uuid: "late", message: { role: "user", content: "[Request interrupted by user]" } }) + "\n");
+	// The rollback keeps a started call: unlike a side request's copy, it follows the run that made it.
+	const started = { type: "call-started", sessionId: sid, toolUseId: "toolu_a" };
+	writeCc(lines([...roundRecords.slice(0, 3), started, ...roundRecords.slice(3)]) + JSON.stringify({ type: "user", sessionId: sid, uuid: "late", message: { role: "user", content: "[Request interrupted by user]" } }) + "\n");
 	const messages = [
 		{ role: "user", content: "first question" },
 		{ role: "assistant", content: [{ type: "text", text: "first answer" }] },
@@ -159,9 +161,10 @@ test("after an abort at a tool round, CC's records for the round are kept and OM
 		sessionId: sid, cursor: 6, cleanCursor: 2, cleanBytes: Buffer.byteLength(ccText), needsRebuild: true, forceRotate: true,
 		toolRounds: [{ cursor: 4, toolUseIds: ["toolu_a", "toolu_b"] }, { cursor: 7, toolUseIds: ["toolu_unwritten"] }],
 	}, messages, cwd, (session, tail) => session.importMessages(convertPiMessages(tail).anthropicMessages));
-	assert.equal(result.keptRecords, ccRecords.length + 4);
+	assert.equal(result.keptRecords, ccRecords.length + 5);
 	const records = readFileSync(sessionPath(result.sessionId, cwd), "utf-8").trim().split("\n").map(JSON.parse);
-	assert.deepEqual(records.slice(0, result.keptRecords).map((r) => r.uuid), [...ccRecords, ...roundRecords.slice(0, 4)].map((r) => r.uuid));
+	assert.deepEqual(records.slice(0, result.keptRecords).map((r) => r.uuid ?? r.type),
+		[...ccRecords, ...roundRecords.slice(0, 3), started, roundRecords[3]].map((r) => r.uuid ?? r.type));
 	const [answer, ...rest] = records.slice(result.keptRecords);
 	assert.equal(answer.parentUuid, "t3");
 	assert.deepEqual(answer.message.content.map((b) => [b.tool_use_id, b.content, Boolean(b.is_error)]), [["toolu_a", "result a", false], ["toolu_b", "aborted", true]]);
