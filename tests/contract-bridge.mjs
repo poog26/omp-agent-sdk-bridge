@@ -27,8 +27,11 @@ let accountInfo = {};
 let eagerPrompt = false;
 function openPrompt({ resume, cwd }) {
 	const path = join(process.env.CLAUDE_CONFIG_DIR, "projects", normalizeProjectPath(cwd).replace(/[^a-zA-Z0-9]/g, "-"), `${resume}.jsonl`);
-	const last = JSON.parse(readFileSync(path, "utf8").trim().split("\n").at(-1));
+	const records = readFileSync(path, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+	const last = records.findLast(({ type }) => type === "user" || type === "assistant");
 	assert.equal(last.type, "user");
+	const checkpoint = records.findLast(({ type }) => type === "last-prompt");
+	assert.equal(checkpoint.leafUuid, last.uuid, "Claude Code resumes at the prompt, not at an older checkpoint");
 	return last.message.content;
 }
 const queries = [];
@@ -952,6 +955,11 @@ console.log("ok   a failed tool round reports the error once and retry reuses co
 		assert.ok(!("mcp-config" in options.extraArgs), name);
 		assert.ok(!readFileSync(sessionPath(options.resume, agentDir), "utf8").includes(JSON.stringify(tail.at(-1).content)), `${name}: sent once`);
 	}
+	// Claude Code drops its own placeholder for an empty reply, which leaves the question before it open.
+	await run([success("ok")], { ...context, messages: [...context.messages, { ...answered, content: [{ type: "text", text: "(no content)" }] }, { role: "user", content: "After nothing", timestamp: 5 }] },
+		{ sessionId: "empty-reply", cwd: agentDir });
+	assert.equal(queries.at(-1).options.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN, "1");
+	assert.equal(queries.at(-1).input[0].text, "After nothing");
 	const before = queries.length;
 	const invalid = await run([success("not sent")], { ...context, messages: [...context.messages, toolResult("unpaired", "orphan")] });
 	assert.match(invalid.errorMessage, /do not match the preceding tool calls/);
@@ -5286,6 +5294,36 @@ console.log("ok   /btw follow-ups with thinking and multiple text blocks reuse t
 	}
 }
 console.log("ok   /btw follow-ups keep Claude's session after a turn that used tools");
+{
+	// Claude Code records the system prompt of a session's first request and ignores another one on resume.
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const project = (text) => [`<project-context>${text}</project-context>`];
+	const recall = "<memories>\nRECALLED LATER\n</memories>";
+	const history = [];
+	const turn = async (systemPrompt, opts = {}) => {
+		history.push({ role: "user", content: `Question ${history.length}`, timestamp: history.length + 1 });
+		const reply = await run([assistant("Answer"), success("Answer")], { ...context, systemPrompt, messages: [...history] }, { sessionId: "changed-prompt", cwd: agentDir, ...opts });
+		assert.equal(reply.stopReason, "stop", reply.errorMessage);
+		history.push(reply);
+		const { options } = queries.at(-1);
+		const path = sessionPath(options.sessionId ?? options.resume, agentDir);
+		mkdirSync(dirname(path), { recursive: true });
+		if (!existsSync(path)) writeFileSync(path, "{}\n");
+		return options;
+	};
+	const first = await turn(project("OLD RULES"));
+	assert.equal((await turn(project("OLD RULES"))).systemPrompt.snapshot, undefined, "the recorded prompt still fits");
+	const later = await turn([...project("OLD RULES"), recall]);
+	assert.match(later.systemPrompt.append, /RECALLED LATER/);
+	assert.equal(later.systemPrompt.snapshot, undefined, "memories recalled later don't rewrite the cache");
+	const changed = await turn(project("NEW RULES"));
+	assert.equal(changed.resume, first.sessionId, "the session is kept");
+	assert.match(changed.systemPrompt.append, /NEW RULES/);
+	assert.equal(changed.systemPrompt.snapshot, false, "changed instructions reach Claude");
+	assert.equal((await turn(project("NEW RULES"))).systemPrompt.snapshot, false, "and stay in force");
+	assert.equal((await turn(project("OLD RULES"))).systemPrompt.snapshot, undefined, "the recorded prompt fits again");
+}
+console.log("ok   changed instructions replace the system prompt that Claude Code recorded");
 {
 	// A2-04: shorter matching-prefix history without needsRebuild rebuilds with priorMessages instead of dropping them.
 	const { sessionPath } = await import("../src/session-extend.ts");
