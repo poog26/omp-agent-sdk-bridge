@@ -69,6 +69,8 @@ export class QueryContext {
 	deliveredToolIds?: readonly string[];
 	rateLimitStop?: SDKRateLimitInfo;
 	autoLearnCapture = false;
+	/** No (further) refusal warning in this turn: it was shown, or the call is OMP's own. */
+	refusalWarningDone = false;
 	toolsDisabled = false;
 	/** The SDK child must close without waiting for tool results or another prompt. */
 	terminalTurn = false;

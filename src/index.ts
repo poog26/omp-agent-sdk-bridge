@@ -10,7 +10,7 @@ import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-c
 import * as ompSettings from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgImagesBlockImages } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { convertToLlm, replaceLlmImagesWithText } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { createSdkMcpServer, query, type AccountInfo, type McpSdkServerConfigWithInstance, type Query, type SDKAPIRetryMessage, type SDKMessage, type SDKRateLimitInfo, type SDKUserMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
+import { createSdkMcpServer, query, type AccountInfo, type McpSdkServerConfigWithInstance, type Query, type SDKAPIRetryMessage, type SDKMessage, type SDKModelRefusalFallbackMessage, type SDKRateLimitInfo, type SDKUserMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
 import type { Base64ImageSource, ContentBlockParam, MessageParam } from "@anthropic-ai/sdk/resources";
 import * as piTui from "@oh-my-pi/pi-tui";
 import { getAgentDir, parseStreamingJsonThrottled, VERSION as OMP_VERSION } from "@oh-my-pi/pi-utils";
@@ -1128,6 +1128,19 @@ function reportRateLimit(info: SDKRateLimitInfo | undefined, current?: SDKRateLi
 		else console.warn(message);
 	} else if (notice) ctx?.ui?.notify(notice.message, notice.level);
 	return nextRateLimitStop(current, info, Boolean(providerSettings.allowExtraUsage));
+}
+
+/** Warn, once per turn, that Claude Code retried a refused request on another model. */
+function warnRefusal(message: SDKModelRefusalFallbackMessage, turn: { refusalWarningDone: boolean }): void {
+	const { ctx, provider: { settings } } = bridgeSession();
+	// "local" is one of Claude Code's own side questions or subagents. OMP's subagents have no interface.
+	if (turn.refusalWarningDone || message.direction !== "retry" || message.scope === "local" ||
+		settings.disableRefusalFallback || ctx?.agent?.kind === "sub") return;
+	turn.refusalWarningDone = true;
+	const refused = claudeModelId(message.original_model) ?? message.original_model;
+	const retried = claudeModelId(message.fallback_model) ?? message.fallback_model;
+	const category = message.api_refusal_category ? ` (${message.api_refusal_category})` : "";
+	ctx?.ui?.notify(`Claude bridge: ${refused} refused a request${category}. Claude Code retried it on ${retried}.`, "warning");
 }
 
 // --- Usage ledger (usage-ledger.ts) ---
@@ -2417,6 +2430,7 @@ async function consumeQuery(
 			else if (message.subtype === "thinking_tokens") reportFrame(queryCtx, message, message.subtype);
 			else if (message.subtype === "model_refusal_fallback") {
 				queryCtx.replyUsage.retrying(message);
+				warnRefusal(message, queryCtx);
 				debug(`fallback: ${message.original_model} -> ${message.fallback_model} (${message.direction}, ${message.scope ?? "session"}, category=${message.api_refusal_category ?? "none"})`);
 			} else if (message.subtype === "model_refusal_no_fallback") {
 				debug(`fallback: ${message.original_model} refused without a retry (category=${message.api_refusal_category ?? "none"})`);
@@ -2985,6 +2999,8 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 					if (!active.activeQuery || active.aborted || !memory.idle) throw new Error("Session ended before dispatch");
 				}
 				memory.idle = false;
+				// A new prompt is a new turn; answering a capped tool call is not.
+				if (!capped) active.refusalWarningDone = false;
 				active.history = history;
 				claimCurrentPiStream(stream, "memory-follow-up", active);
 				active.resetTurnState(model);
@@ -3005,6 +3021,8 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const queryCtx = new QueryContext();
 	queryCtx.sessionKey = sessionKey;
 	queryCtx.autoLearnCapture = autoLearnCapture;
+	// A replacement query continues the turn, so it keeps what that turn already showed.
+	queryCtx.refusalWarningDone = sideRequest || autoLearnCapture || Boolean(replacement && resultCtx?.refusalWarningDone);
 	queryCtx.modelPlan = { cliModel, thinking, maxTokens, cwd, systemKey, toolsKey: planFingerprint.tools };
 	if (replacement) {
 		const mirror = slot.s;
@@ -3677,6 +3695,7 @@ async function promptAndWait(
 	let forkedSessionId: string | undefined;
 	const usage = new ReplyUsage(modelId);
 	const unpriced = () => ({ cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } });
+	const turn = { refusalWarningDone: false };
 
 	try {
 		bridgeSession().stopQueries.add(close);
@@ -3692,7 +3711,8 @@ async function promptAndWait(
 
 			switch (message.type) {
 				case "system":
-					if ((message as any).subtype === "init") forkedSessionId = (message as any).session_id;
+					if (message.subtype === "init") forkedSessionId = message.session_id;
+					else if (message.subtype === "model_refusal_fallback") warnRefusal(message, turn);
 					break;
 				case "stream_event": {
 					const event = (message as SDKMessage & { event: any }).event;
