@@ -355,6 +355,9 @@ interface SessionState {
 	// Claude Code's transcript entry for finalAssistant: a fork resumes up to it,
 	// so anything appended to the file after the turn stays out of the fork.
 	finalUuid?: string;
+	/** Earlier IDs of this conversation whose directories its records may point into. Only these are ever removed
+	 * for it: a path in the conversation's text proves nothing about who owns the directory. */
+	outputIds?: readonly string[];
 }
 
 type SdkOptions = NonNullable<Parameters<typeof query>[0]["options"]>;
@@ -1298,10 +1301,10 @@ function syncSharedSession(
 	const priorMessages = last?.role === "toolResult" || (replaceActiveQuery && last?.role !== "user" && last?.role !== "developer")
 		? messages : messages.slice(0, promptStart);
 	if (slot.s && slot.s.cwd !== cwd) {
-		const { sessionId, cwd: previousCwd } = slot.s;
+		const { sessionId, cwd: previousCwd, outputIds } = slot.s;
 		slot.s = null;
 		// Nothing else would delete an aside's own copy.
-		if (isSideConversation(key)) removeMirror(sessionId, previousCwd);
+		if (isSideConversation(key)) removeMirror(sessionId, previousCwd, outputIds);
 	}
 	if (slot.s && !replaceActiveQuery) {
 		const { textReplay, completed, needsRebuild } = slot.s;
@@ -1397,10 +1400,10 @@ function syncSharedSession(
 	// A cold owner never adopts an ID another process might still be writing.
 	const targetId = preserveId ? previousSessionId : undefined;
 	const configDir = getEnvValue(process.env, "CLAUDE_CONFIG_DIR");
-	const replacedRefs = targetId ? outputRefs(targetId, cwd) : [];
+	const replacedIds = slot.s?.outputIds;
 	if (targetId) {
 		// Wipe prior jsonl + companion dir (no-op if nothing to wipe). A /btw copy may point into the directory.
-		if (outputsInUse(targetId, cwd)) rmSync(sessionPath(targetId, cwd), { force: true });
+		if (outputsInUse(targetId)) rmSync(sessionPath(targetId, cwd), { force: true });
 		else deleteSession(targetId, cwd, configDir);
 	}
 	const session = createSession({
@@ -1414,9 +1417,9 @@ function syncSharedSession(
 	writeNewMirror(session);
 	verifyWrittenSession(session.jsonlPath, session.sessionId, session.messages.length, cwd);
 	slot.s = { sessionId: session.sessionId, cursor: priorMessages.length, cwd, history, cleanBytes: sessionFileBytes(session.sessionId, cwd), cleanCursor: priorMessages.length };
-	if (previousSessionId && !preserveId && !replaceActiveQuery) removeMirror(previousSessionId, cwd);
 	// Records converted from OMP's history hold every output in full.
-	releaseOutputs(replacedRefs, cwd);
+	if (previousSessionId && !preserveId && !replaceActiveQuery) removeMirror(previousSessionId, cwd, replacedIds);
+	else releaseOutputs(replacedIds, cwd);
 	if (previousSessionId === undefined) {
 		debug(`Case 2: first turn with ${priorMessages.length} prior messages → session ${session.sessionId.slice(0, 8)}, ${session.messages.length} records`);
 	} else if (preserveId) {
@@ -1469,6 +1472,7 @@ function branchMainSession(
 		verifyWrittenSession(sessionPath(result.sessionId, cwd), result.sessionId, result.totalRecords, cwd);
 		slot.s = { sessionId: result.sessionId, cursor: priorMessages.length, cwd, history, cleanBytes: result.cleanBytes, cleanCursor: priorMessages.length };
 		slot.s.recordedPrompt = main.recordedPrompt;
+		slot.s.outputIds = withOutputs(main.outputIds, main.sessionId, cwd);
 		debug(`syncResult: path=fork sessionId=${result.sessionId.slice(0, 8)} from=${main.sessionId.slice(0, 8)} kept=${result.keptRecords} records, converted ${result.convertedMessages} msgs`);
 		return { sessionId: result.sessionId, path: "fork" };
 	} catch {
@@ -1495,7 +1499,9 @@ function extendCleanSession(
 		verifyWrittenSession(sessionPath(result.sessionId, cwd), result.sessionId, result.totalRecords, cwd);
 		slot.s = { sessionId: result.sessionId, cursor: priorMessages.length, cwd, history, cleanBytes: result.cleanBytes, cleanCursor: priorMessages.length };
 		slot.s.recordedPrompt = state.recordedPrompt;
-		if (result.sessionId !== state.sessionId) removeMirror(state.sessionId, cwd);
+		const rotated = result.sessionId !== state.sessionId;
+		slot.s.outputIds = rotated ? withOutputs(state.outputIds, state.sessionId, cwd) : state.outputIds;
+		if (rotated) removeMirror(state.sessionId, cwd);
 		const { lastCalls, rolledBackSessions } = bridgeSession();
 		if (lastCalls.has(sessionKey) && (!state.completed || state.needsRebuild)) rolledBackSessions.set(sessionKey, result.convertedMessages);
 		debug(`syncResult: path=extend sessionId=${result.sessionId.slice(0, 8)} kept=${result.keptRecords} records, converted ${result.convertedMessages} msgs${result.sessionId !== state.sessionId ? ` (rotated from ${state.sessionId.slice(0, 8)})` : ""}`);
@@ -1506,31 +1512,20 @@ function extendCleanSession(
 	}
 }
 
-/**
- * The sessions whose directories a mirror's records point into. Claude Code stores a large tool output
- * in its session's directory and keeps only the path, which stays the same when the records move.
- */
-function outputRefs(sessionId: string, cwd: string): string[] {
-	let records: string;
-	try {
-		records = readFileSync(sessionPath(sessionId, cwd), "utf8");
-	} catch {
-		return [];
-	}
-	const refs = records.matchAll(/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})[\\/]+tool-results[\\/]/g);
-	return [...new Set(Array.from(refs, (ref) => ref[1]))];
+/** `ids` plus `sessionId`, if Claude Code saved anything beside that session: copied records may point to it. */
+function withOutputs(ids: readonly string[] | undefined, sessionId: string, cwd: string): readonly string[] | undefined {
+	return existsSync(sessionPath(sessionId, cwd).replace(/\.jsonl$/, "")) ? [...ids ?? [], sessionId] : ids;
 }
 
-/** Whether another conversation's records point into this session's directory. */
-function outputsInUse(sessionId: string, cwd: string): boolean {
-	return existsSync(sessionPath(sessionId, cwd).replace(/\.jsonl$/, "")) && [...bridgeSession().sessions.values()]
-		.some((state) => state.sessionId !== sessionId && outputRefs(state.sessionId, state.cwd).includes(sessionId));
+/** Whether another conversation's records may point into this session's directory. */
+function outputsInUse(sessionId: string): boolean {
+	return [...bridgeSession().sessions.values()].some((state) => state.outputIds?.includes(sessionId));
 }
 
 /** Delete the directories of replaced mirrors that no conversation's records need any more. */
-function releaseOutputs(sessionIds: readonly string[], cwd: string): void {
+function releaseOutputs(sessionIds: readonly string[] = [], cwd: string): void {
 	for (const sessionId of sessionIds) {
-		if (existsSync(sessionPath(sessionId, cwd)) || outputsInUse(sessionId, cwd)) continue;
+		if (existsSync(sessionPath(sessionId, cwd)) || outputsInUse(sessionId)) continue;
 		try {
 			deleteSession(sessionId, cwd, getEnvValue(process.env, "CLAUDE_CONFIG_DIR"));
 		} catch {
@@ -1541,13 +1536,12 @@ function releaseOutputs(sessionIds: readonly string[], cwd: string): void {
 
 /** Delete a bridge-owned mirror after its SDK consumer has settled. A closing Claude Code process can
  * still append to it, which creates the file again, so look twice more. Its directory stays while
- * other records point into it. */
-function removeMirror(sessionId: string, cwd: string): void {
+ * other records may point into it. `outputIds` are the dropped conversation's earlier directories. */
+function removeMirror(sessionId: string, cwd: string, outputIds?: readonly string[]): void {
 	const { sessions } = bridgeSession();
 	const configDir = getEnvValue(process.env, "CLAUDE_CONFIG_DIR");
-	const refs = outputRefs(sessionId, cwd);
 	// Decided once: a later look must not take the directory from records that left the map since.
-	const keepDirectory = outputsInUse(sessionId, cwd);
+	const keepDirectory = outputsInUse(sessionId);
 	// Windows can keep the file busy briefly after the SDK closes the process.
 	const delays = [100, 300, 1000];
 	const again = [1000, 5000];
@@ -1563,7 +1557,7 @@ function removeMirror(sessionId: string, cwd: string): void {
 		}
 	};
 	attempt(0);
-	releaseOutputs(refs, cwd);
+	releaseOutputs(outputIds, cwd);
 }
 
 /**
@@ -3217,7 +3211,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	if (freshSessionId) {
 		const previous = slot.s;
 		slot.s = { sessionId: freshSessionId, cursor: 0, cwd, history, cleanBytes: 0, cleanCursor: 0 };
-		if (!replacement && previous && previous.sessionId !== freshSessionId) removeMirror(previous.sessionId, previous.cwd);
+		if (!replacement && previous && previous.sessionId !== freshSessionId) removeMirror(previous.sessionId, previous.cwd, previous.outputIds);
 	}
 	if (persistent && slot.s) slot.s.recordedPrompt ??= recordedPrompt ?? promptKey;
 	const epoch = owner.epoch;
@@ -3263,8 +3257,9 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	} catch (error) {
 		// No query took ownership of a temporary mirror, so teardown never runs for it.
 		if (persistent && ephemeral && mirrorId) {
-			if (slot.s?.sessionId === mirrorId) slot.s = null;
-			removeMirror(mirrorId, cwd);
+			const dropped = slot.s?.sessionId === mirrorId ? slot.s : undefined;
+			if (dropped) slot.s = null;
+			removeMirror(mirrorId, cwd, dropped?.outputIds);
 		} else if (mirrorId && slot.s?.sessionId === mirrorId) {
 			// The prompt may already be in the file even if the SDK never started.
 			slot.s = { ...slot.s, needsRebuild: true, forceRotate: true, completed: false };
@@ -3360,8 +3355,9 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		queryCtx.promptStream = null;
 		queryCtx.pendingSteerUuids.clear();
 		if (persistent && mirrorId && !retired && ephemeral) {
-			if (slot.s?.sessionId === mirrorId) slot.s = null;
-			removeMirror(mirrorId, cwd);
+			const dropped = slot.s?.sessionId === mirrorId ? slot.s : undefined;
+			if (dropped) slot.s = null;
+			removeMirror(mirrorId, cwd, dropped?.outputIds);
 		}
 	};
 	queryCtx.retire = () => {
@@ -3536,7 +3532,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 			if (slot.s?.completed && slot.s.sessionId === queryCtx.mirrorSessionId && queryCtx.turnOutput) {
 				if (isInvisibleReply(queryCtx.turnOutput)) {
 					// Claude Code drops this reply on resume, so it is not a checkpoint or fork target.
-					slot.s = { sessionId: slot.s.sessionId, cursor: queryCtx.history.length, cwd, history: queryCtx.history, needsRebuild: true };
+					slot.s = { sessionId: slot.s.sessionId, cursor: queryCtx.history.length, cwd, history: queryCtx.history, needsRebuild: true, outputIds: slot.s.outputIds };
 				} else {
 					slot.s.finalAssistant = messageFingerprint(queryCtx.turnOutput);
 					slot.s.finalUuid = queryCtx.lastAssistantUuid;
@@ -3909,7 +3905,10 @@ export default async function (pi: ExtensionAPI) {
 		owner.activeQueryContexts.clear();
 		debug(`${event}: clearing ${owner.sessions.size} session mirror(s)`);
 		for (const [key, state] of owner.sessions) {
-			if (isSideConversation(key)) removeMirror(state.sessionId, state.cwd);
+			if (!isSideConversation(key)) continue;
+			// Out of the map first, so its own list doesn't keep its directories.
+			owner.sessions.delete(key);
+			removeMirror(state.sessionId, state.cwd, state.outputIds);
 		}
 		owner.sessions.clear();
 		owner.pendingToolRecoveries.clear();

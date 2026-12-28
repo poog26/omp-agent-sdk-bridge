@@ -5785,5 +5785,103 @@ console.log("ok   a message after a yield continues Claude Code's records; a use
 	}
 }
 console.log("ok   a saved large output stays readable after the session moves to a new ID, while records point to it");
+{
+	// Only the bridge's own earlier directories are removed. A path to another one, as in a subagent's
+	// report or a user's message, is just text.
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const cwd = process.env.PI_CODING_AGENT_DIR;
+	const user = (content, timestamp) => ({ role: "user", content, timestamp });
+	const mirrorId = () => queries.at(-1).options.resume ?? queries.at(-1).options.sessionId;
+	const dir = (id) => sessionPath(id, cwd).replace(/\.jsonl$/, "");
+	const send = async (history, options) => {
+		messages = [success("ok")];
+		const result = await registered.streamSimple(model, { ...context, messages: [...history] }, options).result();
+		assert.equal(result.stopReason, "stop", result.errorMessage);
+		await new Promise(setImmediate);
+		return result;
+	};
+	const stop = async (history, options) => {
+		const controller = new AbortController();
+		const waiting = Promise.withResolvers();
+		messages = async function* (closed) { waiting.resolve(); await closed; };
+		const result = registered.streamSimple(model, { ...context, messages: [...history] }, { ...options, signal: controller.signal }).result();
+		await waiting.promise;
+		controller.abort("Interrupted by user");
+		assert.equal((await result).stopReason, "aborted");
+		await new Promise(setImmediate);
+	};
+	const save = (id) => {
+		const path = join(dir(id), "tool-results", "out.txt");
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, "FULL OUTPUT");
+		return path;
+	};
+	// A conversation whose output Claude Code saved beside the session file, stopped and moved to a new ID.
+	const moved = async (options) => {
+		const history = [...answeredHistory("read the big file"), user("go on", 2)];
+		history.push(await send(history, options));
+		const first = mirrorId();
+		const saved = save(first);
+		appendFileSync(sessionPath(first, cwd), JSON.stringify({ type: "assistant", uuid: `saved-${first}`, sessionId: first,
+			timestamp: "2026-11-06T10:00:00.000Z", message: { role: "assistant", content: [{ type: "text", text: `Output saved to: ${saved}` }] } }) + "\n");
+		history.push(user("stop me", 3));
+		await stop(history, options);
+		history.push(user("and now?", 4));
+		history.push(await send(history, options));
+		assert.notEqual(mirrorId(), first);
+		return { history, first, saved };
+	};
+	const compacted = [...answeredHistory("summary of the work so far"), user("continue", 9)];
+
+	// A subagent's saved output, and a directory the bridge never made: the main conversation only mentions them.
+	const child = await hostBinding(await bind(), SessionManager.create(cwd, join(agentDir, "journal-owned-child")),
+		{ kind: "sub", id: "Owner", name: "reviewer", depth: 1, parentId: "Main" });
+	const childSide = await moved({ ...child.options, cwd });
+	const foreign = save("11111111-2222-4333-8444-555555555555");
+	const main = { sessionId: "owned-main", cwd };
+	await send([...answeredHistory(`the report names ${childSide.saved}, and see ${foreign}`), user("go on", 2)], main);
+	await send(compacted, main);
+	assert.ok(existsSync(childSide.saved), "another conversation's saved output survives");
+	assert.ok(existsSync(foreign), "a directory that is only mentioned survives");
+
+	// Stopped again, then compacted: the rebuild moves to a third ID and nothing points to the first.
+	const twice = { sessionId: "owned-twice", cwd };
+	const { history, first } = await moved(twice);
+	history.push(user("stop again", 5));
+	await stop(history, twice);
+	assert.ok(existsSync(dir(first)));
+	await send(compacted, twice);
+	assert.equal(existsSync(dir(first)), false, "the first directory goes with the last records that pointed there");
+
+	// A one-off side request holds its copy while the conversation is compacted.
+	const held = { sessionId: "owned-held", cwd };
+	const source = await moved(held);
+	const release = Promise.withResolvers();
+	const running = Promise.withResolvers();
+	messages = async function* () { running.resolve(); await release.promise; yield success("aside"); };
+	const aside = registered.streamSimple(model, { ...context, messages: [...source.history, user("aside?", 5)] },
+		{ ...held, sessionId: "owned-held:side:one", parentSessionId: held.sessionId }).result();
+	await running.promise;
+	await send(compacted, held);
+	assert.ok(existsSync(source.saved), "the running copy keeps it");
+	release.resolve();
+	assert.equal((await aside).stopReason, "stop");
+	await new Promise(setImmediate);
+	assert.equal(existsSync(dir(source.first)), false, "and it goes when the copy does");
+
+	// A /btw copy lasts until the OMP session is closed or switched.
+	const closing = await hostBinding(await bind(), SessionManager.create(cwd, join(agentDir, "journal-owned-closing")),
+		{ kind: "sub", id: "Closing", name: "reviewer", depth: 1, parentId: "Main" });
+	const own = { ...closing.options, cwd };
+	const kept = await moved(own);
+	await send([...kept.history, user("aside?", 5)],
+		{ ...own, sessionId: `${own.sessionId}:side:conversation:btw:0`, parentSessionId: own.sessionId });
+	await send(compacted, own);
+	assert.ok(existsSync(kept.saved), "the /btw copy keeps it");
+	await closing.runner.emit({ type: "session_shutdown" });
+	assert.equal(existsSync(dir(kept.first)), false, "gone with the copy");
+	await child.runner.emit({ type: "session_shutdown" });
+}
+console.log("ok   only the bridge's own earlier directories are removed, once no conversation may point there");
 
 auth.close();
