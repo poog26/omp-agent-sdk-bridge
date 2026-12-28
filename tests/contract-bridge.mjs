@@ -5881,6 +5881,26 @@ console.log("ok   a saved large output stays readable after the session moves to
 	await closing.runner.emit({ type: "session_shutdown" });
 	assert.equal(existsSync(dir(kept.first)), false, "gone with the copy");
 	await child.runner.emit({ type: "session_shutdown" });
+
+	// Another model's turn makes the session file grow under its ID. Then the subagent is closed and reopened.
+	const manager = SessionManager.create(cwd, join(agentDir, "journal-owned-grown"));
+	const identity = { kind: "sub", id: "Grown", name: "reviewer", depth: 1, parentId: "Main" };
+	const opened = await hostBinding(await bind(), manager, identity);
+	const mine = { ...opened.options, cwd };
+	const grown = await moved(mine);
+	const second = mirrorId();
+	await send([...grown.history, user("aside?", 5)],
+		{ ...mine, sessionId: `${mine.sessionId}:side:conversation:btw:0`, parentSessionId: mine.sessionId });
+	grown.history.push(user("to another model", 6), { ...grown.history.at(-1), content: [{ type: "text", text: "ANOTHER MODEL" }] }, user("back", 8));
+	grown.history.push(await send(grown.history, mine));
+	assert.equal(mirrorId(), second, "the session file grew in place");
+	await opened.runner.emit({ type: "session_shutdown" });
+	assert.ok(existsSync(grown.saved), "the parked conversation still lists it when its side copy goes");
+	const reopened = await hostBinding(await bind(), manager, identity);
+	await send([...grown.history, user("revived", 9)], { ...reopened.options, cwd });
+	assert.equal(mirrorId(), second);
+	assert.ok(existsSync(grown.saved));
+	await reopened.runner.emit({ type: "session_shutdown" });
 }
 console.log("ok   only the bridge's own earlier directories are removed, once no conversation may point there");
 
