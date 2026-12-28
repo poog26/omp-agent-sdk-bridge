@@ -72,6 +72,10 @@ export class QueryContext {
 	terminalTurn = false;
 	/** Calls of this batch whose MCP handler has started. */
 	claimedToolCallIds = new Set<string>();
+	/** OMP's history up to this query's prompt, before any tool round. */
+	openedAt = 0;
+	/** Visible text of the replies in this query's finished tool rounds. */
+	roundTexts: string[] = [];
 	/** Tool and input of each call in the batch OMP is running. */
 	toolCallKeys = new Map<string, string>();
 	deferredUserMessages: ContentBlockParam[][] = [];
