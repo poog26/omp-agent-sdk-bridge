@@ -5614,5 +5614,85 @@ console.log("ok   AskClaude ignores subagent stream_event stop/text and honors t
 	assert.deepEqual(sent(), [undefined, undefined], "Claude Code's fallbacks stay on by default");
 }
 console.log("ok   replies, one-shots and AskClaude are priced and ledgered by the model that served them; fallback switches reach every child");
-
+{
+	// OMP aborts the run after an accepted yield. The run is over, not interrupted: the next message
+	// continues Claude Code's records, the yield call included. A user's abort keeps them only
+	// through the last answered tool round.
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const { TERMINAL_TOOL_RESULT_ABORT_REASON } = await import("@oh-my-pi/pi-agent-core/agent-loop");
+	const user = (content, timestamp) => ({ role: "user", content, timestamp });
+	const followUp = async (name, { reason, readFirst, rewrite = (reply) => reply }) => {
+		const options = { sessionId: `stopped-${name}`, cwd: agentDir };
+		const [readId, lastId] = [`toolu_read_${name}`, `toolu_last_${name}`];
+		const history = [user("do the task", 1)];
+		const released = Promise.withResolvers();
+		messages = async function* (closed) {
+			if (readFirst) {
+				yield* responseFrames(`read-${name}`, [callBlock(readId)], "tool_use");
+				await released.promise;
+			}
+			yield* responseFrames(`last-${name}`, [callBlock(lastId)], "tool_use");
+			await closed;
+		};
+		const controller = new AbortController();
+		const step = () => registered.streamSimple(model, { ...context, messages: [...history] }, { ...options, signal: controller.signal }).result();
+		let reply = await step();
+		if (readFirst) {
+			history.push(reply, toolResult(readId, "NOTE BODY"));
+			const pending = step();
+			await Bun.sleep(20);
+			released.resolve();
+			reply = await pending;
+		}
+		assert.equal(reply.stopReason, "toolUse", reply.errorMessage);
+		const oldId = queries.at(-1).options.sessionId;
+		const attachment = (note) => ({ type: "attachment", attachment: { type: "date", content: note } });
+		const answered = (id, content) => ({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content }] } });
+		const called = (id) => ({ type: "assistant", message: { role: "assistant", content: [callBlock(id)] } });
+		const records = [
+			{ type: "user", message: { role: "user", content: "do the task" } },
+			attachment("CC-ONLY START"),
+			...(readFirst ? [called(readId), answered(readId, "NOTE BODY"), attachment("CC-ONLY AFTER READ")] : []),
+			called(lastId),
+			answered(lastId, "Operation aborted"),
+		];
+		mkdirSync(dirname(sessionPath(oldId, agentDir)), { recursive: true });
+		writeFileSync(sessionPath(oldId, agentDir), records.map((r, i) => JSON.stringify({ sessionId: oldId, uuid: `${name}-${i}`,
+			parentUuid: i ? `${name}-${i - 1}` : null, timestamp: "2026-11-06T10:00:00.000Z", ...r })).join("\n") + "\n");
+		controller.abort(reason);
+		await new Promise(setImmediate);
+		history.push(rewrite(reply), toolResult(lastId, "SUBMITTED"), user("and now?", 4));
+		let text;
+		messages = async function* () {
+			text = readFileSync(sessionPath(queries.at(-1).options.resume, agentDir), "utf8");
+			yield success("next answer");
+		};
+		const answer = await registered.streamSimple(model, { ...context, messages: history }, options).result();
+		assert.equal(answer.stopReason, "stop", answer.errorMessage);
+		await new Promise(setImmediate);
+		assert.notEqual(queries.at(-1).options.resume, oldId, `${name}: the stopped process may still be writing the old file`);
+		const blocks = text.trim().split("\n").map(JSON.parse).flatMap((r) => Array.isArray(r.message?.content) ? r.message.content : []);
+		for (const id of readFirst ? [readId, lastId] : [lastId]) {
+			assert.equal(blocks.filter((b) => b.type === "tool_use" && b.id === id).length, 1, `${name}: one call for ${id}`);
+			const results = blocks.filter((b) => b.type === "tool_result" && b.tool_use_id === id);
+			assert.equal(results.length, 1, `${name}: one result for ${id}`);
+			assert.doesNotMatch(JSON.stringify(results[0].content), /Operation aborted/, `${name}: OMP's result`);
+		}
+		return text;
+	};
+	for (const readFirst of [false, true]) {
+		const text = await followUp(`yield-${readFirst}`, { reason: TERMINAL_TOOL_RESULT_ABORT_REASON, readFirst });
+		assert.match(text, /CC-ONLY START/, "the message after a yield continues the session");
+		if (readFirst) assert.match(text, /CC-ONLY AFTER READ/, "up to the yield call");
+	}
+	assert.doesNotMatch(await followUp("esc", { reason: "Interrupted by user", readFirst: false }), /CC-ONLY/,
+		"a user's abort does not keep an unanswered round");
+	const escaped = await followUp("esc-read", { reason: "Interrupted by user", readFirst: true });
+	assert.match(escaped, /CC-ONLY START/, "a first turn keeps its answered rounds too");
+	assert.doesNotMatch(escaped, /CC-ONLY AFTER READ/);
+	const changed = await followUp("yield-changed", { reason: TERMINAL_TOOL_RESULT_ABORT_REASON, readFirst: true,
+		rewrite: (reply) => ({ ...reply, content: reply.content.map((b) => ({ ...b, arguments: { path: "other" } })) }) });
+	assert.doesNotMatch(changed, /CC-ONLY/, "a changed yield reply rebuilds");
+}
+console.log("ok   a message after a yield continues Claude Code's records; a user's abort keeps only answered rounds");
 auth.close();

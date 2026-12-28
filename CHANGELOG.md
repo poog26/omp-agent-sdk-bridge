@@ -6,6 +6,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- Continue a subagent's Claude session when you message it after its first `yield`, instead of rebuilding it from OMP's history and writing most of it to the prompt cache again. A first turn stopped by Esc or a failure after answered tool calls now keeps Claude Code's records too.
+
 ## [0.11.12] - 2026-12-28
 
 ### Fixed

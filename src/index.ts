@@ -1538,6 +1538,25 @@ function recordToolRound(slot: SessionSlot, queryCtx: QueryContext, messages: Co
 	slot.s = { ...state, toolRounds: [...(state.toolRounds ?? []), { cursor, toolUseIds, end }] };
 }
 
+// The reason OMP gives the abort that follows an accepted `yield`: the run is over, not interrupted.
+const TERMINAL_RESULT_ABORT = Symbol.for("pi-agent-core.terminal-tool-result");
+
+/**
+ * Note the tool round OMP ended the run on. Its results never come back to the query: the next request
+ * brings them from OMP, to follow Claude Code's records of the calls.
+ */
+function recordFinalRound(slot: SessionSlot, queryCtx: QueryContext): void {
+	const state = slot.s;
+	if (!state || state.sessionId !== queryCtx.mirrorSessionId || state.needsRebuild || state.completed) return;
+	if (state.cleanBytes === undefined || queryCtx.turnToolCallIds.length === 0) return;
+	// As after delivered results: the next request must still hold this history and this reply.
+	const cursor = queryCtx.history.length;
+	slot.s = {
+		...state, cursor, history: queryCtx.history, finalAssistant: queryCtx.toolAssistant,
+		toolRounds: [...(state.toolRounds ?? []), { cursor: cursor + 1, toolUseIds: [...queryCtx.turnToolCallIds] }],
+	};
+}
+
 // @internal
 export const __test = {
 	getSharedSession(key: string = DEFAULT_SESSION_KEY) {
@@ -3307,6 +3326,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const onAbort = () => {
 		wasAborted = true;
 		abortCtx.aborted = true;
+		if (turnSignal?.reason === TERMINAL_RESULT_ABORT) recordFinalRound(slot, abortCtx);
 		abortCtx.endToolWait?.();
 		abortCtx.cancelCacheHold?.();
 		promptStream.fail(new Error("Operation aborted"));
