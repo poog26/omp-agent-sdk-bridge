@@ -63,6 +63,8 @@ export class QueryContext {
 	pendingToolCalls = new Map<string, PendingToolCall>();
 	pendingResults = new Map<string, McpResult>();
 	turnToolCallIds: string[] = [];
+	awaitingHook = false;
+	resumeAfterTools?: () => void;
 	/** The tool round feeding this OMP stream, kept even after message_start. */
 	deliveredToolIds?: readonly string[];
 	rateLimitStop?: SDKRateLimitInfo;
@@ -75,7 +77,7 @@ export class QueryContext {
 	/** OMP's history up to this query's prompt, before any tool round. */
 	openedAt = 0;
 	/** Visible text of the replies in this query's finished tool rounds. */
-	roundTexts: string[] = [];
+	roundText = "";
 	/** Tool and input of each call in the batch OMP is running. */
 	toolCallKeys = new Map<string, string>();
 	deferredUserMessages: ContentBlockParam[][] = [];

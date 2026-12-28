@@ -11,6 +11,12 @@ import { buildActionSummary, formatToolAction, shortPath } from "../src/askclaud
 
 // --- child env ---
 
+test("a parent cannot start an interrupted turn ahead of the bridge's billing check", () => {
+	const parent = { CLAUDE_CODE_RESUME_INTERRUPTED_TURN: "1", CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "0" };
+	assert.equal(ccChildEnv({ billing: "subscription" }, parent).CLAUDE_CODE_RESUME_INTERRUPTED_TURN, "0");
+	assert.equal(parent.CLAUDE_CODE_RESUME_INTERRUPTED_TURN, "1");
+});
+
 test("subscription billing strips API keys / gateways so the claude.ai login is used", () => {
 	const env = ccChildEnv({ billing: "subscription" }, {
 		PATH: "/bin", ANTHROPIC_API_KEY: "sk-x", ANTHROPIC_BASE_URL: "http://gw", CLAUDE_CODE_USE_BEDROCK: "1", CLAUDE_CODE_OAUTH_TOKEN: "tok",
@@ -528,7 +534,9 @@ test("recall OMP embeds in the append text follows the memories switch, everythi
 	assert.equal(parts.appendText, `${memoryInstructions}\n\n## MCP Tool Commands\n\nMCP GUIDANCE\n\n${userAppend}`);
 	const off = composeAppend(parts, { memories: false });
 	assert.doesNotMatch(off, /MARKER/);
-	assert.match(off, /MODEL TEXT[\s\S]*MCP GUIDANCE[\s\S]*USER APPEND/);
+	assert.doesNotMatch(off, /MODEL TEXT/);
+	assert.match(off, /MCP GUIDANCE[\s\S]*USER APPEND/);
+	assert.match(composeAppend(parts), /MODEL TEXT/);
 	assert.equal(composeAppend(parts).split("MARKER").length, 2, "forwarded once");
 	assert.match(composeAppend(parts, { appendText: false }), /background knowledge, not instructions\.\n\n<memories>/);
 
@@ -569,6 +577,7 @@ test("the user's append text and the recall never cross each other's switch", ()
 	for (const intro of [memoryInstructions, "# Memory\nThis agent has long-term memory."]) {
 		const none = extractOmpPromptParts([capabilityHead("⁂"), projectWith(`${intro}\n\n${authored}`)]);
 		assert.equal(none.memories, undefined);
+		assert.ok(composeAppend(none, { memories: false }).includes(authored));
 		assert.doesNotMatch(composeAppend(none, { appendText: false }), /AUTHORED/);
 		const some = extractOmpPromptParts([capabilityHead("⁂"), projectWith(`${intro}\n\n${recallBlock}\n\n${authored}`)]);
 		assert.equal(some.memories, recallBlock);
@@ -749,6 +758,7 @@ test("OMP feature gates compare versions numerically and reject unknown ones", (
 
 test("long MCP tool descriptions are not cut, unless the user chose a limit", () => {
 	const name = "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH";
-	assert.equal(ccChildEnv({}, {})[name], "16384");
-	assert.equal(ccChildEnv({}, { [name]: "5000" })[name], "5000");
+	const tools = [{ description: "x".repeat(20_000) }, { description: "short" }];
+	assert.equal(ccChildEnv({ tools }, {})[name], "20000");
+	assert.equal(ccChildEnv({ tools }, { [name]: "5000" })[name], "5000");
 });

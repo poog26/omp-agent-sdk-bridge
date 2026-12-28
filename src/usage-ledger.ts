@@ -53,6 +53,7 @@ export interface PrevCall {
 	endedAt: number;
 	prompt: number;
 	cacheWrite?: number;
+	ttlSeconds?: number;
 	model: string;
 	fingerprint?: Fingerprint;
 	/** How its query's session was synced; "in-query" for a later request of that query. */

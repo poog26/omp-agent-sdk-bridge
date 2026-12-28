@@ -293,20 +293,26 @@ const NO_TEXT = new Set(["", "(no content)", "[Empty text removed]"]);
  * would come after a "No response requested." that Claude Code adds itself to close such a transcript.
  * Returns false, with the file unchanged, when the prompt has to go over stdin.
  */
-export function appendOpenPrompt(sessionId: string, cwd: string, prompt: ContentBlockParam[]): boolean {
-	const text = prompt.filter((block) => block.type === "text").at(-1);
-	if (text?.type === "text" && NOT_A_PROMPT.test(text.text)) return false;
-	try {
-		const session = openSession({ sessionId, projectPath: cwd, claudeDir: getEnvValue(process.env, "CLAUDE_CONFIG_DIR") });
-		const last = session.messages.filter(({ type, message }) => type === "user" ||
-			message.content.some((block) => block.type === "tool_use" || (block.type === "text" && !NO_TEXT.has(block.text.trim())))).at(-1);
-		if (last?.type !== "user") return false;
+export function appendOpenPrompt(sessionId: string, cwd: string, prompt: ContentBlockParam[], prior: Parameters<typeof convertPiMessages>[0][number] | undefined): boolean {
+	// Ordinary follow-ups have a visible answer. Don't parse the transcript again.
+	if (prior?.role === "assistant" && prior.content.some((block) => block.type === "toolCall" ||
+		(block.type === "text" && !NO_TEXT.has(block.text.trim())))) return false;
+	if (prompt.some((block) => block.type === "text" && NOT_A_PROMPT.test(block.text))) return false;
+	const session = openSession({ sessionId, projectPath: cwd, claudeDir: getEnvValue(process.env, "CLAUDE_CONFIG_DIR") });
+	const messages = session.messages;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const { type, message } = messages[i];
+		if (type === "assistant") {
+			if (message.content.some((block) => block.type === "tool_use" ||
+				(block.type === "text" && !NO_TEXT.has(block.text.trim())))) return false;
+			continue;
+		}
 		const leafUuid = session.addUserMessage(prompt as Parameters<Session["addUserMessage"]>[0]);
-		// Claude Code resumes at the newest of these checkpoints. An older one on another branch would hide the prompt.
+		// An older checkpoint on another branch would hide the prompt.
 		session.dangerousAppendRecord({ type: "last-prompt", lastPrompt: "", leafUuid, sessionId });
+		// A failed write may have touched the transcript. Never resend blindly on stdin.
 		session.save();
 		return true;
-	} catch {
-		return false;
 	}
+	return false;
 }

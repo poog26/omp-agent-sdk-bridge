@@ -116,5 +116,7 @@ export function jsonSchemaToZodSchema(schema: unknown): z.ZodTypeAny {
 		const value = root[key] ?? doc[key];
 		if (value !== undefined) rootMeta[key] = value;
 	}
-	return z.object(shape).meta(rootMeta);
+	// Preserve extra arguments for handler pairing. OMP validates the original
+	// input; stripping keys here can make distinct parallel calls identical.
+	return z.looseObject(shape).meta(rootMeta);
 }

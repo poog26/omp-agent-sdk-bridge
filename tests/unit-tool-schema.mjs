@@ -60,6 +60,7 @@ test("every call reaches the handler, so OMP validates it and the toolCallId pai
 	}
 	assert.equal(calls.length, 3);
 	assert.deepEqual(calls[1], { chain: "not an array" });
+	assert.deepEqual(calls[2], { chain: [], mode: "slow", extra: 1 }, "pair calls before OMP validates extra fields");
 });
 
 test("a root union of object branches is merged into one object", async () => {
