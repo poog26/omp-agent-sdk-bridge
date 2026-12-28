@@ -19,15 +19,13 @@ export function promptCacheSeconds(ttl: PromptCacheTtl = "5m"): number | undefin
 //   diverge from OMP's history, which every rebuild is made from.
 // - CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1: no update checks or telemetry from the
 //   child. Set here, never on OMP's own process.env, so it can't leak into OMP's bash.
-// - CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS=1: a resumed session ending at a tool
-//   result reads to CC as an interrupted turn, and CC may insert "Continue from where you
-//   left off." ahead of OMP's prompt. OMP supplies every prompt.
-//   A turn whose prompt the bridge wrote into the transcript overrides this (continueOpenTurn).
+// - Never start an interrupted turn before the bridge sends stdin (which can be
+//   gated on a billing check). Only continueOpenTurn opts in for an inline prompt.
 const CC_CHILD_ENV = {
 	ENABLE_CLAUDEAI_MCP_SERVERS: "false",
 	DISABLE_AUTO_COMPACT: "1",
 	CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-	CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "1",
+	CLAUDE_CODE_RESUME_INTERRUPTED_TURN: "0",
 } as const;
 
 // Set by Claude Code on its own children. When OMP itself was started from inside a
@@ -92,6 +90,7 @@ export interface ChildEnvOptions {
 	/** Hold native 1M models to the 200K window selected for this query. */
 	disableOneMContext?: boolean;
 	maxOutputTokens?: number;
+	tools?: readonly { description: string }[];
 	/** Return a refusal instead of retrying it on another model. */
 	disableRefusalFallback?: boolean;
 	/** Fail when the account can't use the requested model instead of switching. */
@@ -193,7 +192,11 @@ export function ccChildEnv(opts: ChildEnvOptions = {}, parent: NodeJS.ProcessEnv
 		setEnvKey(env, "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL", ttl);
 	}
 	// Claude Code cuts MCP tool descriptions at 4096 characters, and OMP's tools have longer ones.
-	if (!getEnvValue(env, "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH")) setEnvKey(env, "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH", "16384");
+	if (!getEnvValue(env, "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH")) {
+		let limit = 16384;
+		for (const tool of opts.tools ?? []) limit = Math.max(limit, tool.description.length);
+		setEnvKey(env, "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH", String(limit));
+	}
 	// NONESSENTIAL_TRAFFIC also stops Claude Code fetching the feature flag that turns on
 	// fine-grained tool streaming, so tool input (a write's content) would arrive in one
 	// piece after Claude finished generating it. An explicit "0" from the user still opts out.

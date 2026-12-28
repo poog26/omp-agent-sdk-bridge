@@ -6,7 +6,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as fs from "node:fs";
-import { normalizeProjectPath } from "cc-session-io";
+import { getSessionPath, normalizeProjectPath } from "cc-session-io";
 import { mock, spyOn } from "bun:test";
 import { createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -26,7 +26,7 @@ let messages = [];
 let accountInfo = {};
 let eagerPrompt = false;
 function openPrompt({ resume, cwd }) {
-	const path = join(process.env.CLAUDE_CONFIG_DIR, "projects", normalizeProjectPath(cwd).replace(/[^a-zA-Z0-9]/g, "-"), `${resume}.jsonl`);
+	const path = getSessionPath(resume, normalizeProjectPath(cwd), process.env.CLAUDE_CONFIG_DIR);
 	const records = readFileSync(path, "utf8").trim().split("\n").map((line) => JSON.parse(line));
 	const last = records.findLast(({ type }) => type === "user" || type === "assistant");
 	assert.equal(last.type, "user");
@@ -917,13 +917,12 @@ console.log("ok   a failed tool round reports the error once and retry reuses co
 			const history = [...context.messages, call, toolResult(id, "RECORDED RESULT")];
 			if (trailingSteer) history.push({ role: "user", content: "COLD STEER", timestamp: 4 });
 			const before = queries.length;
-			let overStdin = false;
+			let stdin;
 			const reply = await run(async function* (_, input) {
-				void input.next().then(({ done }) => { overStdin = !done; }, () => {});
-				await Bun.sleep(5);
-				assert.equal(overStdin, false, "the prompt in the transcript is not sent again over stdin");
+				stdin = input.next();
 				yield success("Read the result");
 			}, { ...context, messages: history }, opts);
+			assert.equal((await stdin).done, true, "the prompt in the transcript is not sent again over stdin");
 			assert.equal(reply.content[0]?.text, "Read the result");
 			assert.equal(queries.length, before + 1);
 			const resumed = queries.at(-1);
@@ -1777,7 +1776,7 @@ console.log("ok   disabled project and append text do not become harness section
 	const recall = "<memories>\nRecalled facts\n\n- RECALL FIXTURE\n</memories>";
 	const head = (docs) => `You are omp's trusted coding assistant.\n\n⁂ Runtime\n# Internal URLs\n- agent://peers\n\n# Tool Commands\n${docs}\n\n⁂ Tool Policy\nharness`;
 	const project = "<project-context>PROJECT FIXTURE</project-context>\n\n<critical>\n- x\n</critical>\n\n" +
-		`# Memory\nThis agent has long-term memory.\n\n${recall}`;
+		`# Memory\nThis agent has long-term memory.\n\n<mental_models>\nPRIVATE MODEL\n</mental_models>\n\n${recall}`;
 	try {
 		// Capabilities are on by default and don't bring disabled project text along.
 		const enabled = providerFor(await withForward({ projectContext: false, appendText: false }));
@@ -1844,7 +1843,7 @@ console.log("ok   disabled project and append text do not become harness section
 		assert.equal(answer.content[0].text, "delegated");
 		append = queries.at(-1).options.systemPrompt.append;
 		assert.match(append, /PROJECT FIXTURE/);
-		assert.doesNotMatch(append, /RECALL FIXTURE|DOCS|agent:\/\/peers/);
+		assert.doesNotMatch(append, /RECALL FIXTURE|PRIVATE MODEL|DOCS|agent:\/\/peers/);
 	} finally {
 		writeFileSync(configPath, original);
 		await startBinding(parent, askContext);
@@ -3286,6 +3285,17 @@ if (!ompWarmsBridge) {
 			assert.match((await run([overage, success("never")], context, host.options)).errorMessage, /Extra Usage/);
 			assert.equal(parkedSibling.slot.cancelled, true, "Extra Usage in another conversation stops a parked subagent's refreshes");
 
+			const background = journal("background-overage");
+			await (await round(background)).runner.emit({ type: "session_shutdown" });
+			const parked = await round(background);
+			await parked.runner.emit({ type: "session_shutdown" });
+			const alerts = [];
+			await startBinding(binding, { model, ui: { notify: (text) => alerts.push(text) } });
+			messages = [overage, success("never")];
+			parked.slot.fire();
+			await settle(() => alerts.some((text) => /background subagent.*Extra Usage/.test(text)));
+			assert.equal(queries.at(-1).closed, true);
+
 			const shared = journal("replaced");
 			await (await round(shared)).runner.emit({ type: "session_shutdown" });
 			const holder = await round(shared);
@@ -4484,6 +4494,67 @@ console.log("ok   a capped reply keeps its blocks in place, each once");
 }
 console.log("ok   handlers of replaced calls are released and don't take the next call's result");
 
+{
+	const opts = { sessionId: "advisor-tool-round", cwd: agentDir };
+	const advisor = { ...context, systemPrompt: ["Give advice through the read tool."] };
+	messages = async function* () {
+		yield toolRequest("advisor_read");
+		const result = await withToolClient(queries.at(-1).options.mcpServers["custom-tools"], (client) =>
+			client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) }));
+		yield success(result.content[0].text);
+	};
+	const call = await registered.streamSimple(model, advisor, opts).result();
+	assert.equal(call.stopReason, "toolUse", call.errorMessage);
+	const answer = await registered.streamSimple(model, { ...advisor, messages: [...advisor.messages, call, toolResult("advisor_read", "advice")] }, opts).result();
+	assert.equal(answer.content[0]?.text, "advice", answer.errorMessage);
+}
+{
+	const path = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
+	const original = readFileSync(path, "utf8");
+	try {
+		writeFileSync(path, JSON.stringify({ ...JSON.parse(original), provider: { claudeHooks: true } }));
+		const hooked = providerFor(await bind());
+		const reply = await run([toolRequest("blocked"), assistant("Denied."), success("Denied.")], context,
+			{ sessionId: "denied-only", cwd: agentDir }, hooked);
+		assert.equal(reply.stopReason, "stop", reply.errorMessage);
+		assert.deepEqual(reply.content.map((block) => block.text), ["Denied."]);
+		const allowed = { sessionId: "hook-approved", cwd: agentDir };
+		messages = async function* () {
+			yield toolRequest("approved");
+			const result = await withToolClient(queries.at(-1).options.mcpServers["custom-tools"], (client) =>
+				client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) }));
+			yield success(result.content[0].text);
+		};
+		const call = await hooked.streamSimple(model, context, allowed).result();
+		assert.equal(call.stopReason, "toolUse", call.errorMessage);
+		const answer = await hooked.streamSimple(model, { ...context, messages: [...context.messages, call, toolResult("approved", "allowed")] }, allowed).result();
+		assert.equal(answer.content[0]?.text, "allowed", answer.errorMessage);
+	} finally {
+		writeFileSync(path, original);
+	}
+}
+{
+	const opts = { sessionId: "split-tool-reply", cwd: agentDir };
+	const history = [...context.messages];
+	messages = async function* () {
+		yield toolRequest("split_a");
+		yield toolRequest("split_b");
+		const results = await withToolClient(queries.at(-1).options.mcpServers["custom-tools"], async (client) => {
+			const read = () => client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) });
+			return [(await read()).content[0].text, (await read()).content[0].text];
+		});
+		yield success(results.join(","));
+	};
+	for (const id of ["split_a", "split_b"]) {
+		const call = await registered.streamSimple(model, { ...context, messages: [...history] }, opts).result();
+		assert.equal(call.content[0]?.id, id, call.errorMessage);
+		history.push(call, toolResult(id, id));
+		await new Promise(setImmediate);
+	}
+	const answer = await registered.streamSimple(model, { ...context, messages: history }, opts).result();
+	assert.equal(answer.content[0]?.text, "split_a,split_b", answer.errorMessage);
+}
+
 // Claude Code can start calls in another order, or leave one out that a hook denied.
 {
 	const ctx = { ...context, tools: ["read", "write"].map((name) => ({ name, description: name,
@@ -4493,6 +4564,7 @@ console.log("ok   handlers of replaced calls are released and don't take the nex
 	for (const [label, starts] of [
 		["reversed", [["write", "c"], ["read", "b"], ["read", "a"]]],
 		["first call denied", [["read", "b"], ["write", "c"]]],
+		["late handler", [["read", "a"], ["read", "b"], ["write", "c"]]],
 	]) for (const early of [true, false]) {
 		const got = {};
 		const opts = { sessionId: `order-${label}-${early}`, cwd: agentDir };
@@ -4502,6 +4574,10 @@ console.log("ok   handlers of replaced calls are released and don't take the nex
 			yield* frames;
 			if (!early) await delivered.promise; // OMP's results are there before the handlers start
 			await withToolClient(queries.at(-1).options.mcpServers["custom-tools"], async (client) => {
+				if (label === "late handler") {
+					const stale = await client.callTool({ name: "read", arguments: { path: "old" } }, undefined, { signal: AbortSignal.timeout(2000) });
+					assert.equal(stale.isError, true, "a stale handler cannot claim a live result");
+				}
 				await Promise.all(starts.map(async ([name, path]) => { got[path] = await text(client, name, path); }));
 			});
 			yield success("Finished.");
@@ -5312,10 +5388,12 @@ console.log("ok   /btw follow-ups keep Claude's session after a turn that used t
 		return options;
 	};
 	const first = await turn(project("OLD RULES"));
+	assert.equal(first.verbatimPrompts, true, "provider input is not a Claude Code slash command or file mention");
 	assert.equal((await turn(project("OLD RULES"))).systemPrompt.snapshot, undefined, "the recorded prompt still fits");
 	const later = await turn([...project("OLD RULES"), recall]);
 	assert.match(later.systemPrompt.append, /RECALLED LATER/);
-	assert.equal(later.systemPrompt.snapshot, undefined, "memories recalled later don't rewrite the cache");
+	assert.equal(later.systemPrompt.snapshot, false, "Claude Code must not replace new recall with the recorded prompt");
+	assert.equal((await turn([...project("OLD RULES"), recall])).systemPrompt.snapshot, false, "the snapshot still predates recall");
 	const changed = await turn(project("NEW RULES"));
 	assert.equal(changed.resume, first.sessionId, "the session is kept");
 	assert.match(changed.systemPrompt.append, /NEW RULES/);

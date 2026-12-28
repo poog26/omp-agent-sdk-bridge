@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- Apply updated recall, tool instructions and subagent context when resuming a saved conversation. A changed system prompt can cause a cache write.
+- Reject stale tool handlers instead of returning another call's result. Keep distinct MCP inputs separate even when they contain extra fields.
+- Prevent inherited automatic resume from starting a turn before the billing check. Report a failed transcript write rather than risk sending the prompt twice.
+- Stop rescanning previous tool rounds on every tool result to prepare `/btw` follow-ups.
+- Keep mental models out of AskClaude and prompts with memory forwarding disabled. Deliver provider prompts and steers without Claude Code expanding file mentions or slash commands.
+- Warn when a closed subagent's background refresh incurs Extra Usage.
+- Keep tools available to agents with custom prompts, size the description limit to the tool list unless explicitly set, and preserve replies that arrive between tool rounds.
+- Avoid assuming a one-hour cache lifetime for miss warnings when Claude Code chooses the lifetime.
+
 ## [0.11.11] - 2026-12-28
 
 ### Changed

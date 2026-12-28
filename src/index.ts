@@ -183,10 +183,11 @@ function runtimeForModel(model: { id: string }, { models, longContext }: Provide
 	return resolveRuntime(model.id, longContext, catalogWindow);
 }
 
-function childEnv(runtime: ClaudeCodeRuntimeModel | undefined, maxOutputTokens?: number): NodeJS.ProcessEnv {
+function childEnv(runtime: ClaudeCodeRuntimeModel | undefined, maxOutputTokens?: number, tools?: readonly Tool[]): NodeJS.ProcessEnv {
 	const { settings } = bridgeSession().provider;
 	return ccChildEnv({
 		billing: settings.billing, clientApp: CLIENT_APP, promptCacheTtl: settings.promptCacheTtl,
+		tools,
 		disableOneMContext: runtime?.servedWindow === TWO_HUNDRED_K_CONTEXT, maxOutputTokens,
 		disableRefusalFallback: settings.disableRefusalFallback, disableModelAccessFallback: settings.disableModelAccessFallback,
 	});
@@ -215,7 +216,9 @@ function startQuery(args: Parameters<typeof query>[0], billing = bridgeSession()
 	// Send inline settings over stdin, not the process command line.
 	const sdkQuery = query({
 		prompt: billing === "inherit" ? input : gated(),
-		options: { ...args.options, settingsDelivery: "initialize" },
+		// OMP already composed these messages, including steers. Never dispatch
+		// a slash command or expand an @file a second time in Claude Code.
+		options: { ...args.options, settingsDelivery: "initialize", verbatimPrompts: true },
 	});
 	let account: Promise<AccountInfo | undefined> | undefined;
 	const accountInfo = () => account ??= sdkQuery.accountInfo().catch(() => undefined);
@@ -322,6 +325,8 @@ interface SessionState {
 	cwd: string;
 	history: readonly string[];
 	finalAssistant?: string;
+	/** Claude Code keeps the first system prompt on disk, even after a snapshot:false turn. */
+	recordedPrompt?: string;
 	/** How OMP may replay a finished /btw turn: its visible text alone, right after the question at `at`. */
 	textReplay?: { at: number; replies: readonly string[] };
 	// Force the next syncSharedSession call down the REBUILD path. Set when
@@ -415,6 +420,8 @@ const parkedSessions = new Map<string, BridgeSession>();
 const MAX_PARKED_SESSIONS = 64;
 /** How many times a main conversation was left: its subagents may be closed only later. */
 let mainDepartures = 0;
+// A parked subagent has released its UI, but its refresh may still incur a charge.
+let mainSession: BridgeSession | undefined;
 // The host invokes the binding's hook in this scope. Replacing the payload
 // cannot change which runner executes the hook.
 const bindingScope = new AsyncLocalStorage<{ owner?: BridgeSession }>();
@@ -856,7 +863,7 @@ async function runCacheWarm(
 			prompt: "Prompt-cache refresh sent automatically by the OMP bridge. No reply is needed.",
 			options: {
 				...recipe.options,
-				env: childEnv(runtimeForModel(model, owner.provider), recipe.maxTokens),
+				env: childEnv(runtimeForModel(model, owner.provider), recipe.maxTokens, recipe.mcpTools),
 				mcpServers: buildMcpServers(recipe.mcpTools, toolContext),
 				hooks: denyToolHooks,
 				resume: recipe.mirror.sessionId,
@@ -995,7 +1002,6 @@ async function runOneShot(
 				env: childEnv(runtime, maxTokens),
 				tools: [],
 				includePartialMessages: true,
-				verbatimPrompts: true,
 				strictMcpConfig: true,
 				// The user's settings can hold the login (apiKeyHelper, env). Their hooks have no place here.
 				settingSources: ["user"] as SettingSource[],
@@ -1114,8 +1120,13 @@ function reportRateLimit(info: SDKRateLimitInfo | undefined, current?: SDKRateLi
 	if (!info) return current;
 	debug(`rate_limit_event: status=${info.status} window=${info.rateLimitType ?? "-"} resetsAt=${info.resetsAt ?? "-"} utilization=${info.utilization ?? "-"} overage=${isExtraUsage(info)}`);
 	const { ctx, rateLimitTracker, provider: { settings: providerSettings } } = bridgeSession();
-	const notice = rateLimitNotice(info, rateLimitTracker, ctx?.model?.provider);
-	if (notice) ctx?.ui?.notify(notice.message, notice.level);
+	const parkedCharge = !ctx && bridgeSession().closed && isExtraUsage(info);
+	const notice = rateLimitNotice(info, rateLimitTracker, parkedCharge ? PROVIDER_ID : ctx?.model?.provider);
+	if (notice && parkedCharge) {
+		const message = `Claude bridge: background subagent cache refresh — ${notice.message}`;
+		if (mainSession?.ctx?.ui) mainSession.ctx.ui.notify(message, notice.level);
+		else console.warn(message);
+	} else if (notice) ctx?.ui?.notify(notice.message, notice.level);
 	return nextRateLimitStop(current, info, Boolean(providerSettings.allowExtraUsage));
 }
 
@@ -1140,12 +1151,12 @@ function callFingerprint(system: unknown, tools: Tool[], thinking: unknown): Fin
 }
 
 /** Ledger an observation; conversation requests also get cache-miss diagnostics. */
-function recordCall(entry: LedgerEntry, sessionKey?: string, fingerprint?: Fingerprint): void {
+function recordCall(entry: LedgerEntry, sessionKey?: string, fingerprint?: Fingerprint, ttlSeconds?: number): void {
 	const { ctx, lastCalls, rewrittenSessions, rolledBackSessions, provider: { settings: providerSettings } } = bridgeSession();
 	if (sessionKey !== undefined) {
 		const prev = lastCalls.get(sessionKey);
-		// "default" leaves the lifetime to Claude Code, which uses 1h on a plan.
-		const ttl = promptCacheSeconds(providerSettings.promptCacheTtl) ?? 3600;
+		// When Claude Code chooses the lifetime, don't warn beyond a known write.
+		const ttl = promptCacheSeconds(providerSettings.promptCacheTtl) ?? prev?.ttlSeconds ?? 300;
 		const historyRewritten = entry.kind === "turn" ? rewrittenSessions.get(sessionKey) : undefined;
 		if (historyRewritten !== undefined) rewrittenSessions.delete(sessionKey);
 		const rolledBack = entry.kind === "turn" ? rolledBackSessions.get(sessionKey) : undefined;
@@ -1154,7 +1165,8 @@ function recordCall(entry: LedgerEntry, sessionKey?: string, fingerprint?: Finge
 		if (miss) entry.miss = miss;
 		if (entry.kind !== "warm") {
 			lastCalls.delete(sessionKey);
-			lastCalls.set(sessionKey, { startedAt: entry.ts, endedAt: Date.now(), prompt: promptTokens(entry), cacheWrite: entry.cacheWrite, model: entry.model, fingerprint, sync: entry.sync });
+			lastCalls.set(sessionKey, { startedAt: entry.ts, endedAt: Date.now(), prompt: promptTokens(entry), cacheWrite: entry.cacheWrite,
+				ttlSeconds: entry.cacheWrite ? ttlSeconds : prev?.ttlSeconds, model: entry.model, fingerprint, sync: entry.sync });
 			if (lastCalls.size > 128) {
 				const oldest = lastCalls.keys().next().value!;
 				lastCalls.delete(oldest);
@@ -1388,7 +1400,6 @@ function syncSharedSession(
 	if (targetId) {
 		// Wipe prior jsonl + companion dir (no-op if nothing to wipe).
 		deleteSession(targetId, cwd, configDir);
-		recordedPrompts.delete(targetId);
 	}
 	const session = createSession({
 		projectPath: cwd,
@@ -1451,7 +1462,7 @@ function branchMainSession(
 		if (!result) return undefined;
 		verifyWrittenSession(sessionPath(result.sessionId, cwd), result.sessionId, result.totalRecords, cwd);
 		slot.s = { sessionId: result.sessionId, cursor: priorMessages.length, cwd, history, cleanBytes: result.cleanBytes, cleanCursor: priorMessages.length };
-		recordedPrompts.set(result.sessionId, recordedPrompts.get(main.sessionId));
+		slot.s.recordedPrompt = main.recordedPrompt;
 		debug(`syncResult: path=fork sessionId=${result.sessionId.slice(0, 8)} from=${main.sessionId.slice(0, 8)} kept=${result.keptRecords} records, converted ${result.convertedMessages} msgs`);
 		return { sessionId: result.sessionId, path: "fork" };
 	} catch {
@@ -1477,10 +1488,8 @@ function extendCleanSession(
 		if (!result) return undefined;
 		verifyWrittenSession(sessionPath(result.sessionId, cwd), result.sessionId, result.totalRecords, cwd);
 		slot.s = { sessionId: result.sessionId, cursor: priorMessages.length, cwd, history, cleanBytes: result.cleanBytes, cleanCursor: priorMessages.length };
-		if (result.sessionId !== state.sessionId) {
-			recordedPrompts.set(result.sessionId, recordedPrompts.get(state.sessionId));
-			removeMirror(state.sessionId, cwd);
-		}
+		slot.s.recordedPrompt = state.recordedPrompt;
+		if (result.sessionId !== state.sessionId) removeMirror(state.sessionId, cwd);
 		const { lastCalls, rolledBackSessions } = bridgeSession();
 		if (lastCalls.has(sessionKey) && (!state.completed || state.needsRebuild)) rolledBackSessions.set(sessionKey, result.convertedMessages);
 		debug(`syncResult: path=extend sessionId=${result.sessionId.slice(0, 8)} kept=${result.keptRecords} records, converted ${result.convertedMessages} msgs${result.sessionId !== state.sessionId ? ` (rotated from ${state.sessionId.slice(0, 8)})` : ""}`);
@@ -1491,17 +1500,10 @@ function extendCleanSession(
 	}
 }
 
-/**
- * The instructions each mirror's first request was made with. Claude Code records that system prompt in the
- * transcript and ignores a different one on resume.
- */
-const recordedPrompts = new Map<string, string | undefined>();
-
 /** Delete a bridge-owned mirror after its SDK consumer has settled. A closing Claude Code process can
  * still append to it, which creates the file again, so look twice more. */
 function removeMirror(sessionId: string, cwd: string): void {
 	const { sessions } = bridgeSession();
-	recordedPrompts.delete(sessionId);
 	const configDir = getEnvValue(process.env, "CLAUDE_CONFIG_DIR");
 	// Windows can keep the file busy briefly after the SDK closes the process.
 	const delays = [100, 300, 1000];
@@ -1649,15 +1651,22 @@ const callKey = (name: string, input: unknown) => JSON.stringify([name, input ??
  * order or leave one out (a hook denied it), so match by tool and input. Equal calls are interchangeable.
  */
 function claimToolCall(c: QueryContext, name: string, input: unknown): string | undefined {
-	const open = c.turnToolCallIds.filter((id) => !c.claimedToolCallIds.has(id));
-	// Once the batch has ended, its reply can already be replaced by the next one.
-	const keyOf = (id: string) => {
-		const block = c.turnOutput?.content.find((b) => b.type === "toolCall" && b.id === id);
-		return c.toolCallKeys.get(id) ?? (block?.type === "toolCall" ? callKey(block.name, block.arguments) : undefined);
-	};
-	const key = callKey(name, mapToolArgs(name, input as Record<string, unknown> | undefined));
-	const sameTool = JSON.stringify([name]).slice(0, -1) + ",";
-	const id = open.find((id) => keyOf(id) === key) ?? open.find((id) => keyOf(id)?.startsWith(sameTool)) ?? open[0];
+	// These are MCP arguments, not native Claude Code aliases. A late handler for
+	// a withdrawn call must never consume a different call's result.
+	const key = callKey(name, input);
+	// A non-streamed batch can arrive one call per message, with the SDK
+	// starting the handlers only after it has emitted the whole batch.
+	for (const pending of c.pendingResults.keys()) {
+		if (c.toolCallKeys.get(pending) === key) return pending;
+	}
+	const id = c.turnToolCallIds.find((candidate) => {
+		if (c.claimedToolCallIds.has(candidate)) return false;
+		const saved = c.toolCallKeys.get(candidate);
+		if (saved !== undefined) return saved === key;
+		// A handler can start before finishToolBatch stores the keys.
+		const block = c.turnOutput?.content.find((b) => b.type === "toolCall" && b.id === candidate);
+		return block?.type === "toolCall" && callKey(block.name, block.arguments) === key;
+	});
 	if (id) c.claimedToolCallIds.add(id);
 	return id;
 }
@@ -1691,9 +1700,15 @@ function buildMcpServers(tools: Tool[], queryCtx: QueryContext): Record<string, 
 			}
 			const toolCallId = claimToolCall(queryCtx, tool.name, input);
 			if (!toolCallId) return WITHDRAWN_TOOL_CALL;
+			if (queryCtx.awaitingHook) {
+				queryCtx.awaitingHook = false;
+				finishToolBatch(queryCtx);
+			}
 			if (queryCtx.pendingResults.has(toolCallId)) {
 				const result = queryCtx.pendingResults.get(toolCallId)!;
 				queryCtx.pendingResults.delete(toolCallId);
+				queryCtx.toolCallKeys.delete(toolCallId);
+				if (queryCtx.turnToolCallIds.includes(toolCallId)) queryCtx.claimedToolCallIds.add(toolCallId);
 				debug(`mcp handler: ${tool.name} [${toolCallId}] → resolved from queue (${queryCtx.pendingResults.size} remaining)`);
 				return result;
 			}
@@ -1871,9 +1886,11 @@ function withdrawToolCalls(c: QueryContext, withdrawn: readonly string[]): void 
 	for (const id of withdrawn) {
 		c.pendingToolCalls.get(id)?.resolve(WITHDRAWN_TOOL_CALL);
 		c.pendingToolCalls.delete(id);
+		c.claimedToolCallIds.delete(id);
+		c.toolCallKeys.delete(id);
+		c.pendingResults.delete(id);
 	}
-	const kept = (id: string) => !withdrawn.includes(id);
-	c.turnToolCallIds = c.turnToolCallIds.filter(kept);
+	c.turnToolCallIds = withdrawn === c.turnToolCallIds ? [] : c.turnToolCallIds.filter((id) => !withdrawn.includes(id));
 	if (!c.turnToolCallIds.length) c.turnSawToolCall = false;
 }
 
@@ -1962,9 +1979,22 @@ function finishToolBatch(c: QueryContext): void {
 		else if (output.stopReason !== "length") c.resultError ??= "Claude Code returned incomplete or invalid tool arguments";
 		return;
 	}
+	// A PreToolUse hook can deny the only call. In that case the SDK never
+	// invokes its handler and continues directly with Claude's reply.
+	if (bridgeSession().provider.settings.claudeHooks && c.turnToolCallIds.length === 1 &&
+		!c.claimedToolCallIds.has(c.turnToolCallIds[0])) {
+		c.awaitingHook = true;
+		return;
+	}
 	output.stopReason = "toolUse";
 	c.toolAssistant = messageFingerprint(output);
-	c.toolCallKeys = new Map(c.turnBlocks.flatMap((block) => block.type === "toolCall" ? [[block.id, callKey(block.name, block.arguments)]] : []));
+	if (c.openedAt) {
+		c.roundText += visibleText(output);
+		if (c.roundText && !c.roundText.endsWith("\n\n")) c.roundText += "\n\n";
+	}
+	for (const block of c.turnBlocks) {
+		if (block.type === "toolCall") c.toolCallKeys.set(block.id, callKey(block.name, block.arguments));
+	}
 	const stream = c.currentPiStream!;
 	c.currentPiStream = null;
 	stream.push({ type: "done", reason: "toolUse", message: output });
@@ -2085,6 +2115,8 @@ function processStreamEvent(
 		c.streamedStop = false;
 		c.replacementPrefix = undefined;
 		withdrawToolCalls(c, c.turnToolCallIds);
+		c.pendingResults.clear();
+		c.toolCallKeys.clear();
 		c.turnSawToolCall = false;
 		const usage = c.replyUsage.observe(message, servingModel(model), calculateCost);
 		if (usage) c.turnOutput.usage = usage;
@@ -2258,7 +2290,19 @@ function processAssistantMessage(message: Extract<SDKMessage, { type: "assistant
 			block.type !== "toolCall" && (index < c.responseStart || !isProtectedThinking(block)));
 	}
 	c.streamResponseId = assistantMsg.id;
-	withdrawToolCalls(c, c.turnToolCallIds);
+	if (c.deliveredToolIds === c.turnToolCallIds && assistantMsg.content.some((block) => block.type === "tool_use")) {
+		// The preceding call was delivered, not withdrawn. Keep any queued
+		// result available to its handler until the next response starts.
+		for (const id of c.turnToolCallIds) {
+			c.claimedToolCallIds.delete(id);
+			if (!c.pendingResults.has(id)) c.toolCallKeys.delete(id);
+		}
+		c.turnToolCallIds = [];
+	} else {
+		withdrawToolCalls(c, c.turnToolCallIds);
+		c.pendingResults.clear();
+		c.toolCallKeys.clear();
+	}
 	const firstBlock = c.turnBlocks.length;
 	for (const block of assistantMsg.content) {
 		if (block.type === "fallback") {
@@ -2342,6 +2386,22 @@ async function consumeQuery(
 
 	for await (const message of sdkQuery) {
 		if (wasAborted() || queryCtx.extraUsageBlocked) break;
+		const nextReply = (message.type === "stream_event" && !message.parent_tool_use_id && message.event.type === "message_start") ||
+			(message.type === "assistant" && !message.parent_tool_use_id && !message.error) ||
+			(message.type === "result" && !isErrorResult(message));
+		if (nextReply && queryCtx.awaitingHook) {
+			queryCtx.awaitingHook = false;
+			withdrawBlocks(queryCtx, (block) => block.type !== "toolCall");
+			withdrawToolCalls(queryCtx, queryCtx.turnToolCallIds);
+			queryCtx.turnOutput!.stopReason = "stop";
+			queryCtx.streamedResponse = false;
+		}
+		// A denied batch or a second unframed call can arrive without an MCP
+		// handler blocking the iterator. Don't drop it between OMP streams.
+		if (nextReply && !queryCtx.currentPiStream && queryCtx.turnToolCallIds.length && !memory?.interrupted && !memory?.idle) {
+			await new Promise<void>((resolve) => { queryCtx.resumeAfterTools = resolve; });
+			if (wasAborted() || !queryCtx.activeQuery) break;
+		}
 		// Every request's usage, whether or not an OMP stream is open to show it.
 		if (message.type === "stream_event") {
 			if (message.parent_tool_use_id) continue;
@@ -2635,6 +2695,8 @@ async function deliverToolResults(c: QueryContext, results: McpResult[], steer: 
 			debug(`WARNING: tool result without toolCallId, cannot match`);
 		}
 	}
+	c.resumeAfterTools?.();
+	c.resumeAfterTools = undefined;
 	if (c.pendingToolCalls.size > 0) {
 		debug(`WARNING: ${c.pendingToolCalls.size} MCP handlers still waiting after delivering ${results.length} results`);
 		bridgeSession().ctx?.ui?.notify(`Claude bridge: ${c.pendingToolCalls.size} tool handler(s) still waiting — provider may be stuck`, "warning");
@@ -2730,7 +2792,9 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const isAgent = sessionPrompt && (sessionPrompt.length > 0 || requestPrompt?.length === 0)
 		? requestPrompt?.length === sessionPrompt.length && sessionPrompt.every((block, i) => block === requestPrompt[i])
 		: hasAgentPrompt;
-	if (sideRequest ? !persistent : !isAgent) {
+	// An advisor or other custom agent can have its own prompt and tool loop.
+	const needsTools = choice !== "none" && !!context.tools?.length;
+	if (sideRequest ? !persistent : !isAgent && !needsTools) {
 		if (unsupportedChoice) throw new Error("claude-bridge: the Agent SDK cannot enforce a required or named tool choice.");
 		if (dispatch) await dispatch();
 		void runOneShot(model, context, options, stream, maxTokens);
@@ -2863,7 +2927,6 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		if (slot.s && slot.s.sessionId === resultCtx.mirrorSessionId) slot.s = { ...slot.s, cursor: history.length, history };
 		recordToolRound(slot, resultCtx, context.messages, allResults);
 		resultCtx.history = history;
-		resultCtx.roundTexts = context.messages.slice(resultCtx.openedAt).flatMap((message) => message.role === "assistant" ? [visibleText(message)] : []);
 		resultCtx.lastRequestMessage = lastMsg;
 		return stream;
 	}
@@ -2926,7 +2989,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 				claimCurrentPiStream(stream, "memory-follow-up", active);
 				active.resetTurnState(model);
 				active.deliveredToolIds = undefined;
-				active.turnToolCallIds = [];
+				withdrawToolCalls(active, active.turnToolCallIds);
 				active.setSignal?.(options?.signal);
 				active.trace = traceHooks(options);
 				void active.promptStream!.push(userMessage(content)).catch(() => {});
@@ -2963,7 +3026,6 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	queryCtx.deliveredToolIds = resultIds ? [...resultIds] : undefined;
 	queryCtx.historyRewriteAt = historyRewriteAt;
 	queryCtx.history = history;
-	queryCtx.openedAt = history.length;
 
 	// OMP's Auto-Learn capture names the main conversation as its promptCacheKey.
 	const cacheKey = (options as { promptCacheKey?: string } | undefined)?.promptCacheKey;
@@ -2975,7 +3037,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	let syncResult: SyncResult;
 	let env: NodeJS.ProcessEnv;
 	try {
-		env = childEnv(runtime, maxTokens);
+		env = childEnv(runtime, maxTokens, mcpTools);
 		if (persistent) {
 			const prior = snapshot ? withoutSignedThinking(context.messages, snapshot.unsignedFrom) : context.messages;
 			syncResult = syncSharedSession(prior, cwd, customToolNameToSdk, cliModel, sessionKey, replacement !== undefined, history, forkSource,
@@ -2995,7 +3057,8 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	if (forkSource && !fork && !autoLearnCapture) discardWarmRecipe(owner);
 	// Private captures and one-off side requests must not retain their mirrors.
 	// A continued side conversation (/btw follow-ups) keeps its own.
-	const sideConversation = sideRequest && isSideConversation(sessionKey);
+	const sideConversation = isSideConversation(sessionKey);
+	if (sideConversation) queryCtx.openedAt = history.length;
 	const ephemeral = autoLearnCapture || (sideRequest && !sideConversation) || fork === true;
 	const warmRevision = owner.warmRevision;
 	// --session-id is allowed with --resume only for a fork, which needs its own ID.
@@ -3035,12 +3098,16 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	// With the persona delivered as the output style, don't append it a second time.
 	const systemPromptAppend = composeAppend(promptParts, personaStyle ? { ...forward, personality: false } : forward);
 
-	// Changed instructions must reach Claude, so stop using the recorded prompt. Not for parts that OMP adds on its
-	// own mid-session (see systemKey): each change writes the whole conversation to the cache again.
-	const promptMirror = resumeSessionId ?? freshSessionId;
-	const recordedPrompt = resumeSessionId ? recordedPrompts.get(resumeSessionId) : undefined;
-	const promptChanged = recordedPrompt !== undefined && recordedPrompt !== systemKey;
-	if (persistent && promptMirror && recordedPrompt === undefined) recordedPrompts.set(promptMirror, systemKey);
+	// Unlike a running tool round, a new SDK query can apply the entire current
+	// prompt. A fork inherits its source's snapshot, not the new session's.
+	queryCtx.fingerprint = callFingerprint(
+		[systemPromptAppend, personaStyle ? promptParts.personality : undefined],
+		mcpTools,
+		thinkingOptions(thinking),
+	);
+	const promptKey = `${cliModel}:${queryCtx.fingerprint.system}`;
+	const recordedPrompt = fork ? forkSource?.recordedPrompt : resumeSessionId ? slot.s?.recordedPrompt : undefined;
+	const promptChanged = resumeSessionId && recordedPrompt !== undefined && recordedPrompt !== promptKey;
 	if (promptChanged) debug("provider: OMP's instructions changed since the recorded system prompt");
 
 	const strictMcpConfigEnabled = noTools || sideRequest || autoLearnCapture || providerSettings.strictMcpConfig !== false;
@@ -3088,13 +3155,9 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		slot.s = { sessionId: freshSessionId, cursor: 0, cwd, history, cleanBytes: 0, cleanCursor: 0 };
 		if (!replacement && previous && previous.sessionId !== freshSessionId) removeMirror(previous.sessionId, previous.cwd);
 	}
+	if (persistent && slot.s) slot.s.recordedPrompt ??= recordedPrompt ?? promptKey;
 	const epoch = owner.epoch;
 	// Each request Claude Code makes for this turn goes to the usage ledger.
-	queryCtx.fingerprint = callFingerprint(
-		[systemPromptAppend, personaStyle ? promptParts.personality : undefined],
-		mcpTools,
-		thinkingOptions(thinking),
-	);
 	const newTurnMeter = (sync: SyncPath) => new QueryMeter((index, startedAt, tokens, aborted, { model: served, declined }) => {
 		const call = { ts: startedAt, kind: "turn" as const, session: sessionKey.slice(-8), sync: index === 0 ? sync : "in-query" as const };
 		// A refused attempt left nothing for the next request to read, so it is only counted.
@@ -3105,6 +3168,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 			{ ...call, model: served ?? model.id, ...tokens, ...(aborted ? { aborted } : {}), ...(heldMs ? { heldMs } : {}) },
 			epoch === owner.epoch && !ephemeral ? sessionKey : undefined,
 			queryCtx.fingerprint,
+			queryCtx.turnOutput?.usage.cttl?.ephemeral1h ? 3600 : 300,
 		);
 	}, (startedAt, tokens) => {
 		queryCtx.cacheTouchedAt = startedAt;
@@ -3129,7 +3193,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		// With explicit billing, no prompt may leave before the account is checked. An executable of the user's
 		// own can be too old to continue the turn.
 		const inline = resumeSessionId && !fork && (providerSettings.billing ?? "inherit") === "inherit" && !claudeExecutable &&
-			appendOpenPrompt(resumeSessionId, cwd, openingPrompt);
+			appendOpenPrompt(resumeSessionId, cwd, openingPrompt, slot.s ? context.messages[slot.s.cursor - 1] : undefined);
 		if (!inline) void promptStream.push(userMessage(openingPrompt)).catch(() => {});
 		started = startQuery({ prompt: promptStream.stream, options: inline ? continueOpenTurn(queryOptions, env) : queryOptions });
 	} catch (error) {
@@ -3137,6 +3201,9 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		if (persistent && ephemeral && mirrorId) {
 			if (slot.s?.sessionId === mirrorId) slot.s = null;
 			removeMirror(mirrorId, cwd);
+		} else if (mirrorId && slot.s?.sessionId === mirrorId) {
+			// The prompt may already be in the file even if the SDK never started.
+			slot.s = { ...slot.s, needsRebuild: true, forceRotate: true, completed: false };
 		}
 		throw error;
 	}
@@ -3221,6 +3288,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		queryCtx.pendingToolCalls.clear();
 		queryCtx.pendingResults.clear();
 		queryCtx.activeQuery = null;
+		queryCtx.resumeAfterTools?.();
 		queryCtx.memory?.interrupted?.resolve();
 		promptStream.end();
 		queryCtx.retire = undefined;
@@ -3247,6 +3315,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		abortCtx.deferredUserMessages = [];
 		for (const pending of abortCtx.pendingToolCalls.values()) { pending.resolve({ content: [{ type: "text", text: "Operation aborted" }] }); }
 		abortCtx.pendingToolCalls.clear();
+		abortCtx.resumeAfterTools?.();
 		abortCtx.pendingResults.clear();
 		requestAbort();
 	};
@@ -3345,7 +3414,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 						queryCtx.streamedStop = false;
 						queryCtx.replacementPrefix = undefined;
 						queryCtx.turnSawToolCall = false;
-						queryCtx.turnToolCallIds = [];
+						withdrawToolCalls(queryCtx, queryCtx.turnToolCallIds);
 						queryCtx.terminalTurn = false;
 						queryCtx.turnOutput.stopReason = "stop";
 					} else {
@@ -3408,12 +3477,11 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 					slot.s.finalUuid = queryCtx.lastAssistantUuid;
 				}
 				slot.s.textReplay = undefined;
-				if (!isInvisibleReply(queryCtx.turnOutput) && isSideConversation(sessionKey)) {
+				if (sideConversation && !isInvisibleReply(queryCtx.turnOutput)) {
 					// OMP joins the rounds of a /btw turn into one text (runEphemeralTurn), and may save it trimmed.
 					const { turnOutput, openedAt } = queryCtx;
-					const text = [...queryCtx.roundTexts, visibleText(turnOutput)]
-						.reduce((all, round) => all + (all && !all.endsWith("\n\n") ? "\n\n" : "") + round);
-					slot.s.textReplay = { at: openedAt, replies: [text, text.trim()].filter(Boolean)
+					const text = queryCtx.roundText + visibleText(turnOutput);
+					slot.s.textReplay = { at: openedAt, replies: [...new Set([text, text.trim()])].filter(Boolean)
 						.map((replay) => messageFingerprint({ ...turnOutput, content: [{ type: "text", text: replay }] })) };
 				}
 			}
@@ -3570,7 +3638,6 @@ async function promptAndWait(
 			cwd,
 			env: childEnv(runtime),
 			tools: policy.tools,
-			verbatimPrompts: true,
 			permissionMode: policy.permissionMode,
 			...(policy.permissionMode === "bypassPermissions" ? { allowDangerouslySkipPermissions: true } : {}),
 			...(policy.allowedTools ? { allowedTools: policy.allowedTools } : {}),
@@ -3804,6 +3871,7 @@ export default async function (pi: ExtensionAPI) {
 		owner.ctx = ctx;
 		owner.closed = false;
 		owner.startedAtDeparture = mainDepartures;
+		if (ctx.agent?.kind !== "sub") mainSession = owner;
 		takeParkedSession(owner, ctx.sessionManager?.getSessionId?.());
 		// Default billing leaves Claude Code's auth untouched; say so when the environment
 		// would route it somewhere other than the user's Claude login.
@@ -3823,6 +3891,7 @@ export default async function (pi: ExtensionAPI) {
 	pi.on("session_switch", (event) => clearSessions(`session_switch:${event.reason}`));
 	pi.on("session_branch", () => clearSessions("session_branch"));
 	pi.on("session_shutdown", (_event, ctx) => {
+		if (mainSession === owner) mainSession = undefined;
 		owner.closed = true;
 		parkSession(owner, ctx.sessionManager?.getSessionId?.(), () => clearSessions("session_shutdown"));
 		owner.ctx = undefined;
