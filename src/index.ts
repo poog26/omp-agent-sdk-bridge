@@ -2964,7 +2964,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	}
 	pendingToolRecoveries.delete(sessionKey);
 	// A new prompt starts a turn. Tool results continue one, even in a new or replacement query.
-	if (lastMsgRole === "user" && !replacement) owner.refusalWarned.delete(sessionKey);
+	if (lastMsgRole === "user" && (!replacement || resultCtx?.aborted)) owner.refusalWarned.delete(sessionKey);
 
 	const memoryKey = !persistent && ctx?.sessionManager && !sideRequest && !autoLearnCapture
 		? createHash("sha256").update(JSON.stringify([

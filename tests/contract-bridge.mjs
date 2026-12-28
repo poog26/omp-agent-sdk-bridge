@@ -5740,6 +5740,24 @@ console.log("ok   replies, one-shots and AskClaude are priced and ledgered by th
 	assert.equal(queries.length, started + 2, "compaction replaced the query");
 	assert.deepEqual(shown, [notice()], "once per turn across a compaction");
 
+	// Aborted while a tool ran: the next prompt can replace the query before it has closed.
+	shown.length = 0;
+	started = queries.length;
+	messages = async function* (closed) {
+		if (queries.length > started + 1) return yield* answer();
+		yield fallback();
+		yield toolRequest("toolu_aborted");
+		await closed;
+	};
+	const stop = new AbortController();
+	const interrupted = await main.provider.streamSimple(model, context, { ...main.options, signal: stop.signal }).result();
+	assert.equal(interrupted.stopReason, "toolUse", interrupted.errorMessage);
+	stop.abort();
+	const afterAbort = await main.provider.streamSimple(model, { ...context, tools: [...context.tools, { ...context.tools[0], name: "extra" }],
+		messages: [...context.messages, interrupted, toolResult("toolu_aborted", "read"), { role: "user", content: "next", timestamp: 2 }] }, main.options).result();
+	assert.equal(afterAbort.stopReason, "stop", afterAbort.errorMessage);
+	assert.deepEqual(shown, [notice(), notice()], "a prompt after an abort is a new turn, also when it replaces the query");
+
 	// Without a saved transcript one query serves several turns.
 	const unsaved = await host("unsaved", { manager: SessionManager.inMemory(agentDir) });
 	const unstarted = queries.length;
