@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.12] - 2026-12-28
+
 ### Fixed
 - Apply updated recall, tool instructions and subagent context when resuming a saved conversation. A changed system prompt can cause a cache write.
 - Reject stale tool handlers instead of returning another call's result. Keep distinct MCP inputs separate even when they contain extra fields.
