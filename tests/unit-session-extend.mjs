@@ -270,6 +270,22 @@ test("a branch of a running query keeps CC's results of the newest round and wha
 	assert.deepEqual(rest[0].message.content, [{ type: "text", text: "half an ans" }], "OMP's streamed text follows");
 });
 
+// Claude Code writes call-started at once and queues other records, so the next
+// reply's one can precede this round's results and the attachments after them.
+test("a branch leaves out a started call of the next reply wherever CC wrote it", () => {
+	const started = { type: "call-started", sessionId: sid, toolUseId: "toolu_next" };
+	for (const [name, source] of [
+		["before the round's records", [started, ...roundRecords, ...resultRecords]],
+		["before the first result", [...roundRecords, started, ...resultRecords]],
+		["between the results", [...roundRecords, resultRecords[0], started, ...resultRecords.slice(1)]],
+		["before the attachments after them", [...roundRecords, ...resultRecords.slice(0, 2), started, resultRecords[2]]],
+	]) {
+		writeCc(lines(source));
+		const records = branchRecords(branchSession(running, roundMessages, cwd, importMessages));
+		assert.deepEqual(records.map((r) => r.uuid ?? r.type), [...ccRecords, ...roundRecords, ...resultRecords].map((r) => r.uuid), `started ${name}`);
+	}
+});
+
 test("a branch converts the newest round's results when CC has not written them all or a steer came with them", () => {
 	for (const [state, extra] of [
 		[running, lines(resultRecords.slice(0, 1))],
