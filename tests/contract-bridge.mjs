@@ -5621,7 +5621,7 @@ console.log("ok   replies, one-shots and AskClaude are priced and ledgered by th
 	const { sessionPath } = await import("../src/session-extend.ts");
 	const { TERMINAL_TOOL_RESULT_ABORT_REASON } = await import("@oh-my-pi/pi-agent-core/agent-loop");
 	const user = (content, timestamp) => ({ role: "user", content, timestamp });
-	const followUp = async (name, { reason, readFirst, rewrite = (reply) => reply }) => {
+	const followUp = async (name, { reason, readFirst, aside, rewrite = (reply) => reply }) => {
 		const options = { sessionId: `stopped-${name}`, cwd: agentDir };
 		const [readId, lastId] = [`toolu_read_${name}`, `toolu_last_${name}`];
 		const history = [user("do the task", 1)];
@@ -5640,7 +5640,6 @@ console.log("ok   replies, one-shots and AskClaude are priced and ledgered by th
 		if (readFirst) {
 			history.push(reply, toolResult(readId, "NOTE BODY"));
 			const pending = step();
-			await Bun.sleep(20);
 			released.resolve();
 			reply = await pending;
 		}
@@ -5661,6 +5660,18 @@ console.log("ok   replies, one-shots and AskClaude are priced and ledgered by th
 			parentUuid: i ? `${name}-${i - 1}` : null, timestamp: "2026-11-06T10:00:00.000Z", ...r })).join("\n") + "\n");
 		controller.abort(reason);
 		await new Promise(setImmediate);
+		if (aside) {
+			let copy;
+			messages = async function* () {
+				copy = readFileSync(sessionPath(queries.at(-1).options.resume, agentDir), "utf8");
+				yield success("aside");
+			};
+			const other = { ...reply, stopReason: "stop", content: [{ type: "text", text: "ANOTHER REPLY" }] };
+			await registered.streamSimple(model, { ...context, messages: [...history, other, user("aside?", 4)] },
+				{ ...options, sessionId: `${options.sessionId}:side:one`, parentSessionId: options.sessionId }).result();
+			await new Promise(setImmediate);
+			return { copy, lastId };
+		}
 		history.push(rewrite(reply), toolResult(lastId, "SUBMITTED"), user("and now?", 4));
 		let text;
 		messages = async function* () {
@@ -5693,6 +5704,9 @@ console.log("ok   replies, one-shots and AskClaude are priced and ledgered by th
 	const changed = await followUp("yield-changed", { reason: TERMINAL_TOOL_RESULT_ABORT_REASON, readFirst: true,
 		rewrite: (reply) => ({ ...reply, content: reply.content.map((b) => ({ ...b, arguments: { path: "other" } })) }) });
 	assert.doesNotMatch(changed, /CC-ONLY/, "a changed yield reply rebuilds");
+	const { copy, lastId } = await followUp("yield-aside", { reason: TERMINAL_TOOL_RESULT_ABORT_REASON, readFirst: true, aside: true });
+	assert.match(copy, /ANOTHER REPLY/, "a side request's copy holds the reply in OMP's history");
+	assert.ok(!copy.includes(lastId), "not the call Claude Code recorded in its place");
 }
 console.log("ok   a message after a yield continues Claude Code's records; a user's abort keeps only answered rounds");
 {
