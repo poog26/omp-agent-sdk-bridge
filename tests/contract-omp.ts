@@ -92,6 +92,27 @@ try {
 	const slottedSections = slotted.systemPrompt[0].includes("# PRIVATE HEADING") ? 1 : 0;
 	check("unknown sections are reported without their text", slottedUnknown.length === slottedSections && !slottedUnknown.join().includes("PRIVATE"), JSON.stringify(slottedUnknown));
 
+	// A rule can quote OMP's own prompt, and stays whole.
+	const quoting = "BEFORE\n\n# Internal URLs\nMost FS/bash tools resolve these; quoted by a rule\n\nAFTER";
+	const quoted = extractOmpPromptParts((await buildSystemPrompt({
+		cwd: agentDir, toolNames: ["read", "bash"], contextFiles: [], skills: [],
+		alwaysApplyRules: [{ name: "r", path: join(agentDir, "r.md"), content: quoting }],
+	} as any)).systemPrompt);
+	check("a rule that quotes OMP's URL section is forwarded whole", !!quoted.skillsAndRules?.includes(quoting) &&
+		!quoted.capabilities?.includes("quoted by a rule") && !!quoted.capabilities?.includes("agent://"), JSON.stringify(quoted.skillsAndRules?.slice(-200)));
+
+	// inlineToolDescriptors: OMP moves the tool descriptions from the schemas into its prompt.
+	const catalogued = (await buildSystemPrompt({
+		cwd: agentDir, toolNames: ["fixture"], contextFiles: [], skills: [], inlineToolDescriptors: true, nativeTools: true,
+		tools: new Map([["fixture", { label: "Fixture", description: "CONTRACT TOOL DESCRIPTION\n# Tool Commands\n} // namespace functions", parameters: { type: "object", properties: {} } }]]),
+	} as any)).systemPrompt;
+	const catalog = extractOmpPromptParts(catalogued);
+	const cataloguedOff = composeAppend(catalog, { capabilities: false }) ?? "";
+	check("inlined tool descriptions reach Claude whatever the switches say", cataloguedOff.includes("CONTRACT TOOL DESCRIPTION") &&
+		cataloguedOff.includes("type fixture =") && !cataloguedOff.includes("agent://") && !cataloguedOff.includes("Tool Policy"), JSON.stringify(cataloguedOff.slice(-300)));
+	check("and are not forwarded twice", (composeAppend(catalog) ?? "").split("CONTRACT TOOL DESCRIPTION").length === 2 && droppedPromptBlocks(catalogued).length === 0,
+		JSON.stringify(droppedPromptBlocks(catalogued)));
+
 	// OMP's task tool renders this template and adds it after the default blocks (task/executor.ts).
 	// Not a static import: pi-utils reads PI_CODING_AGENT_DIR while loading, and it is set above.
 	const { prompt } = await import("@oh-my-pi/pi-utils");

@@ -118,3 +118,8 @@ test("a non-tail reply with nothing replayable is dropped, or keeps a placeholde
 	]);
 	assert.equal(withTool[0].content[0].type, "tool_use");
 });
+
+test("a failed tool result without output is not sent empty, which the API rejects", () => {
+	assert.equal(convertResult([], true).anthropicMessages[1].content[0].content, "Command failed with no output");
+	assert.equal(convertResult([]).anthropicMessages[1].content[0].content, "");
+});

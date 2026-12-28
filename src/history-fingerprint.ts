@@ -22,7 +22,7 @@ function outboundBlock(block: ContentBlock): unknown {
 }
 
 // Tool inputs are JSON objects: key order does not change the call, but array order does.
-function canonicalObjectKeys(_key: string, value: unknown): unknown {
+export function canonicalObjectKeys(_key: string, value: unknown): unknown {
 	if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
 	const keys = Object.keys(value);
 	if (keys.every((key, i) => i === 0 || keys[i - 1] <= key)) return value;

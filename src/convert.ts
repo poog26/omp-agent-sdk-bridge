@@ -202,7 +202,7 @@ export function convertPiMessages(
 				if (afterAssistant === anthropicMessages.length) anthropicMessages.push(userMessage);
 				else anthropicMessages.splice(afterAssistant, 0, userMessage);
 			}
-			toolResults.push({ type: "tool_result", tool_use_id: replayId(msg.toolCallId), content: content || "", is_error: msg.isError });
+			toolResults.push({ type: "tool_result", tool_use_id: replayId(msg.toolCallId), content: content || (msg.isError ? "Command failed with no output" : ""), is_error: msg.isError });
 		}
 	}
 

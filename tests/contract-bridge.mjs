@@ -912,7 +912,7 @@ console.log("ok   a failed tool round reports the error once and retry reuses co
 			const mirror = readFileSync(sessionPath(resumed.options.resume, opts.cwd), "utf8");
 			assert.match(mirror, /RECORDED RESULT/);
 			assert.doesNotMatch(mirror, /no tool result recorded/);
-			assert.equal(resumed.input[0].text, trailingSteer ? "COLD STEER" : "[continue]");
+			assert.equal(resumed.input[0].text, trailingSteer ? "COLD STEER" : "The tool results above are complete. Continue the task from them.");
 		}
 	}
 	const before = queries.length;
@@ -957,7 +957,8 @@ console.log("ok   plan-limit retries use their own typed reset; credit requireme
 			streamEvent({ type: "message_stop" }),
 		]);
 		assert.equal(answer.stopReason, expected);
-		assert.ok(!answer.content.some((block) => block.type === "toolCall"));
+		// OMP never runs a call of a "length" reply. It must know about it, to ask for a smaller one.
+		assert.equal(answer.content.some((block) => block.type === "toolCall"), expected === "length");
 		assert.equal(queries.at(-1).closed, true);
 		if (expected === "error") assert.match(answer.errorMessage, /invalid tool arguments/);
 	}
@@ -1108,6 +1109,11 @@ console.log("ok   one-off and unrelated keyed side requests reject tool attempts
 		messages: [capture],
 		tools: [...context.tools, ...["learn", "manage_skill"].map((name) => ({ ...context.tools[0], name }))],
 	};
+	// OMP can add a reminder of its own after the capture prompt.
+	await run([success("Done.")], { ...captureContext, messages: [capture, { role: "developer", content: [reminder], timestamp: 2 }] }, { sessionId: "capture-reminder" });
+	assert.deepEqual(queries.at(-1).options.allowedTools, ["mcp__custom-tools__learn", "mcp__custom-tools__manage_skill"], "a later reminder keeps the capture's tool limit");
+	const pictured = await promptFor({ ...capture, content: [...capture.content, { type: "image", data: "aW1hZ2U=", mimeType: "image/png" }] }, "capture-image");
+	assert.match(pictured[0].text, /exactly "Done\."/, "with an image too");
 	const use = (name, id) => ({ type: "tool_use", id, name: `mcp__custom-tools__${name}`, input: {} });
 	const request = (...blocks) => ({ type: "assistant", message: { content: blocks } });
 	const captureOptions = (sessionId) => ({ sessionId, cwd: agentDir });
@@ -1178,7 +1184,7 @@ console.log("ok   one-off and unrelated keyed side requests reject tool attempts
 	const cold = await expectDenied([toolRequest("toolu_capture_cold_read")],
 		{ ...captureContext, messages: history }, captureOptions("capture-cold-denial"));
 	assert.ok(cold.options.resume, "a cold tool-result tail rebuilds with the capture policy");
-	assert.equal(cold.input[0].text, "[continue]");
+	assert.match(cold.input[0].text, /Continue the task/);
 
 	const rewriteOptions = captureOptions("capture-rewrite-denial");
 	const rewriteId = "toolu_capture_rewrite_learn";
@@ -1361,6 +1367,9 @@ assert.match(oneShot.errorMessage, /Extra Usage/);
 assert.deepEqual(queries.at(-1).delivered, ["rate_limit_event"]);
 assert.equal(queries.at(-1).closed, true);
 console.log("ok   one-shot Extra Usage stops before subsequent response messages");
+assert.deepEqual(queries.at(-1).options.settingSources, ["user"], "a login from the user's settings also works for one-shot calls");
+assert.equal(queries.at(-1).options.settings.disableAllHooks, true, "without running the user's hooks");
+console.log("ok   one-shot calls use the user's login settings, not their hooks");
 
 {
 	const literal = "/fixture @notes.txt";
@@ -2391,6 +2400,15 @@ console.log("ok   an abort cancels a cache hold immediately");
 	const oneOffMirror = queries.at(-1).options.resume;
 	assert.ok(oneOffMirror, "the one-off also imports its own history");
 	assert.equal(existsSync(sessionPath(oneOffMirror, cwd)), false, "a one-off side request drops its mirror");
+
+	// A closing Claude Code process can still write, which creates the file again.
+	writeFileSync(sessionPath(oneOffMirror, cwd), "{}\n");
+	for (let i = 0; i < 150 && existsSync(sessionPath(oneOffMirror, cwd)); i++) await Bun.sleep(20);
+	assert.equal(existsSync(sessionPath(oneOffMirror, cwd)), false, "a late write does not leave the mirror behind");
+
+	const asideMirror = queries.findLast(({ options }) => existsSync(sessionPath(options.resume ?? "none", cwd))).options.resume;
+	await run([assistant("A4"), success("A4")], { ...context, messages: [...main, sideNote(150), user("Q4", 160)] }, { ...btw, cwd: agentDir });
+	assert.equal(existsSync(sessionPath(asideMirror, cwd)), false, "an aside that moves to another directory drops its old mirror");
 }
 console.log("ok   /btw follow-ups resume their mirror until the main conversation changes; one-off side requests drop theirs");
 
@@ -2647,7 +2665,7 @@ const warmThinking = { type: "stream_event", event: {
 		const textDelta = { type: "stream_event", event: {
 			type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "never publish" },
 		} };
-		for (const [cutoff, preceding, output] of [[warmThinking, [], 1], [textDelta, [updatedUsage], 3]]) {
+		for (const [cutoff, preceding, output] of [[warmThinking, [], 1], [textDelta, [updatedUsage], 3], [{ type: "system", subtype: "thinking_tokens" }, [], 1]]) {
 			const refreshed = await replay(async function* () {
 				yield warmUsage;
 				yield* preceding;
@@ -2673,7 +2691,7 @@ const warmThinking = { type: "stream_event", event: {
 			assert.equal(child.options.strictMcpConfig, true);
 		}
 		const ledger = readFileSync(join(cwd, "claude-bridge", "usage-ledger.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
-		assert.deepEqual(ledger.filter(row => row.kind === "warm").slice(-2).map(row => [row.cacheRead, row.cacheWrite, row.output]), [[5000, 0, 1], [5000, 0, 3]]);
+		assert.deepEqual(ledger.filter(row => row.kind === "warm").slice(-3).map(row => [row.cacheRead, row.cacheWrite, row.output]), [[5000, 0, 1], [5000, 0, 3], [5000, 0, 1]]);
 
 		const early = await replay([warmUsage, overage, warmThinking, success("never read")]);
 		assert.match(early.errorMessage, /Extra Usage/);
@@ -2833,7 +2851,7 @@ realWarmer: {
 		], context, opts);
 		assert.equal(truncatedTool.stopReason, "length");
 		assert.equal(truncatedTool.usage.output, 32);
-		assert.deepEqual(truncatedTool.content, []);
+		assert.deepEqual(truncatedTool.content.map(({ type, id }) => [type, id]), [["toolCall", "cut"]], "OMP sees the cut call, and asks for a smaller one");
 		const id = "toolu_before_continuation";
 		const call = await run(async function* () {
 			const server = queries.at(-1).options.mcpServers["custom-tools"];
@@ -3139,6 +3157,19 @@ if (!ompWarmsBridge) {
 		offSlot.fire();
 		await new Promise((resolve) => schedule(resolve, 50));
 		assert.equal(queries.length, offBefore, "cache warming off sends nothing");
+
+		// Nor does a refresh go out without cache retention, or right before a prompt that is already queued.
+		for (const [name, settings, queued] of [["retention", { "providers.cacheRetention": "none" }, false], ["queued", {}, true]]) {
+			const quietHost = await hostBinding(await bind(), SessionManager.create(agentDir, join(agentDir, `journal-bridge-warmer-${name}`)),
+				undefined, Settings.isolated({ "secrets.enabled": false, ...settings }));
+			runners.push(quietHost.runner);
+			quietHost.runner.initialize({}, { isIdle: () => true, getModel: () => priced, getSystemPrompt: () => context.systemPrompt, hasPendingMessages: () => queued });
+			await turn(quietHost.options);
+			const count = queries.length;
+			slots.at(-1).fire();
+			await new Promise((resolve) => schedule(resolve, 50));
+			assert.equal(queries.length, count, `${name}: no refresh`);
+		}
 
 		// A finished subagent is parked with its session. Most are never messaged again, so only
 		// one that already came back once keeps its refreshes while parked.
@@ -4330,6 +4361,118 @@ console.log("ok   redacted thinking that OMP drops does not interrupt a tool rou
 	});
 }
 console.log("ok   an unsaved session survives a tool call cut off by the output limit");
+
+// Text replies that keep hitting the output limit end the reply, not the unsaved conversation.
+await (async () => {
+	const { z } = await import("zod");
+	const event = (event) => ({ type: "stream_event", event });
+	const before = queries.length;
+	await withSessionTool({
+		name: "fixture_long", settings: { "retry.enabled": false }, parameters: z.object({}),
+		execute: async () => ({ content: [], details: {} }),
+	}, async (session) => {
+		messages = async function* (_, input) {
+			yield event({ type: "message_start", message: { id: "long", usage: { input_tokens: 5 } } });
+			yield event({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+			yield event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Part one." } });
+			yield event({ type: "content_block_stop", index: 0 });
+			yield event({ type: "message_delta", delta: { stop_reason: "max_tokens" }, usage: { output_tokens: 32 } });
+			yield event({ type: "message_stop" });
+			yield { type: "assistant", error: "max_output_tokens", message: { content: [{ type: "text", text: "API Error: output limit" }] } };
+			yield { ...success("API Error: output limit"), is_error: true };
+			await input.next();
+			yield success("Still here.");
+		};
+		await session.prompt("Write a lot.");
+		const long = session.messages.findLast(({ role }) => role === "assistant");
+		assert.equal(long.stopReason, "length", long.errorMessage);
+		assert.deepEqual(long.content.map(({ text }) => text), ["Part one."]);
+		await session.prompt("Go on.");
+		const next = session.messages.findLast(({ role }) => role === "assistant");
+		assert.equal(next.content[0]?.text, "Still here.", next.errorMessage);
+		assert.equal(queries.length, before + 1, "the same query continues");
+	});
+})();
+console.log("ok   an unsaved conversation survives text replies that hit the output limit");
+
+// A saved reply with a finished call between texts and a cut call: OMP shows each text once.
+{
+	const frames = responseFrames("shift", [
+		{ type: "text", text: "One. " }, { type: "tool_use", id: "toolu_whole", name: "mcp__custom-tools__read", input: {} },
+		{ type: "text", text: "Two. " }, { type: "tool_use", id: "toolu_cut", name: "mcp__custom-tools__read", input: { path: "big" } },
+	], "max_tokens");
+	messages = frames;
+	const apiKey = await registry.getApiKey(model);
+	const reply = await streamSimple(model, context, { apiKey, sessionId: "capped-shift", cwd: agentDir }).result();
+	assert.equal(reply.stopReason, "length", reply.errorMessage);
+	assert.deepEqual(reply.content.map((block) => block.text ?? block.id), ["One. ", "toolu_whole", "Two. ", "toolu_cut"]);
+}
+console.log("ok   a capped reply keeps its blocks in place, each once");
+
+// A retry replaces a finished call whose handler is already waiting, or starts late.
+{
+	const callTool = () => withToolClient(queries.at(-1).options.mcpServers["custom-tools"], (client) =>
+		client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) }));
+	const call = (id) => ({ type: "tool_use", id, name: "mcp__custom-tools__read", input: {} });
+	const opts = { sessionId: "withdrawn-handlers", cwd: agentDir };
+	let waiting, late, kept;
+	messages = async function* () {
+		yield* responseFrames("lost", [call("toolu_lost"), { type: "text", text: "Partial" }]);
+		waiting = callTool();
+		await Bun.sleep(20);
+		const [start, ...rest] = responseFrames("retry", [call("toolu_kept")], "tool_use");
+		yield start;
+		waiting = (await waiting).isError;
+		late = (await callTool()).isError;
+		yield* rest;
+		kept = await callTool();
+		yield success("Finished.");
+	};
+	const reply = await registered.streamSimple(model, context, opts).result();
+	assert.equal(reply.stopReason, "toolUse", reply.errorMessage);
+	assert.deepEqual(reply.content.filter(({ type }) => type === "toolCall").map(({ id }) => id), ["toolu_kept"]);
+	const answer = await registered.streamSimple(model, { ...context, messages: [...context.messages, reply, toolResult("toolu_kept", "kept output")] }, opts).result();
+	assert.equal(answer.stopReason, "stop", answer.errorMessage);
+	assert.equal(waiting, true, "a handler that waits for a replaced call is released");
+	assert.equal(late, true, "one that starts late is told the same");
+	assert.equal(kept.content[0]?.text, "kept output", "and the kept call still gets its own result");
+}
+console.log("ok   handlers of replaced calls are released and don't take the next call's result");
+
+// Claude Code can start calls in another order, or leave one out that a hook denied.
+{
+	const ctx = { ...context, tools: ["read", "write"].map((name) => ({ name, description: name,
+		parameters: { type: "object", properties: { path: { type: "string" } } } })) };
+	const call = (id, name, path) => ({ type: "tool_use", id, name: `mcp__custom-tools__${name}`, input: { path } });
+	const text = async (client, name, path) => (await client.callTool({ name, arguments: { path } }, undefined, { signal: AbortSignal.timeout(2000) })).content[0].text;
+	for (const [label, starts] of [
+		["reversed", [["write", "c"], ["read", "b"], ["read", "a"]]],
+		["first call denied", [["read", "b"], ["write", "c"]]],
+	]) for (const early of [true, false]) {
+		const got = {};
+		const opts = { sessionId: `order-${label}-${early}`, cwd: agentDir };
+		const delivered = Promise.withResolvers();
+		messages = async function* () {
+			const frames = responseFrames("batch", [call("t_a", "read", "a"), call("t_b", "read", "b"), call("t_c", "write", "c")], "tool_use");
+			yield* frames;
+			if (!early) await delivered.promise; // OMP's results are there before the handlers start
+			await withToolClient(queries.at(-1).options.mcpServers["custom-tools"], async (client) => {
+				await Promise.all(starts.map(async ([name, path]) => { got[path] = await text(client, name, path); }));
+			});
+			yield success("Finished.");
+		};
+		const reply = await registered.streamSimple(model, ctx, opts).result();
+		assert.equal(reply.stopReason, "toolUse", reply.errorMessage);
+		if (early) await Bun.sleep(30);
+		const next = registered.streamSimple(model, { ...ctx, messages: [...ctx.messages, reply,
+			...["a", "b", "c"].map((x) => toolResult(`t_${x}`, `result ${x}`))] }, opts).result();
+		await Bun.sleep(10);
+		delivered.resolve();
+		assert.equal((await next).stopReason, "stop");
+		assert.deepEqual(got, Object.fromEntries(starts.map(([, path]) => [path, `result ${path}`])), `${label}, ${early ? "handlers" : "results"} first`);
+	}
+}
+console.log("ok   each tool call gets its own result, whatever order Claude Code starts them in");
 
 // The connection breaks right after a block opens. The bridge keeps the empty block, OMP doesn't.
 for (const [kind, block] of [["thinking", { type: "thinking", thinking: "", signature: "" }], ["text", { type: "text", text: "" }]]) {

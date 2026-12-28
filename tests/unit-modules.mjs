@@ -84,6 +84,7 @@ const DOCUMENTED_CHILD_ENV = new Set([
 	"CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS", "CLAUDE_AGENT_SDK_CLIENT_APP", "CLAUDE_CODE_DISABLE_1M_CONTEXT",
 	"CLAUDE_CODE_MAX_OUTPUT_TOKENS", "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK",
 	"CLAUDE_CODE_PROMPT_CACHE_TTL", "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL", "CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING",
+	"CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH",
 ]);
 
 test("the bridge sets only Claude Code variables that Anthropic documents", () => {
@@ -744,4 +745,10 @@ test("persona style: cache hit refreshes mtime so active persona survives LRU pr
 test("OMP feature gates compare versions numerically and reject unknown ones", () => {
 	for (const version of ["18.15.0", "19.3.0", "19.7.12", "19.8.1", "unknown"]) assert.equal(ompFeatures(version).runsBtwReads, false, version);
 	for (const version of ["19.8.2", "19.8.14", "19.9.0", "19.10.0-beta.1", "20.0.0"]) assert.equal(ompFeatures(version).runsBtwReads, true, version);
+});
+
+test("long MCP tool descriptions are not cut, unless the user chose a limit", () => {
+	const name = "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH";
+	assert.equal(ccChildEnv({}, {})[name], "16384");
+	assert.equal(ccChildEnv({}, { [name]: "5000" })[name], "5000");
 });

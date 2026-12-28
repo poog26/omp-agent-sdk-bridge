@@ -81,6 +81,8 @@ export function rateLimitNotice(
 	}
 	const key = info.rateLimitType ?? "";
 	let state = tracker.windows.get(key);
+	// The first event of a window can lack its reset time. Learning it later is not a new window.
+	if (state && state.resetsAt === undefined) state.resetsAt = info.resetsAt;
 	if (!state || (info.resetsAt !== undefined && info.resetsAt !== state.resetsAt)) {
 		state = { resetsAt: info.resetsAt, lastWarnStep: null, extraUsageNotified: false };
 		tracker.windows.set(key, state);
