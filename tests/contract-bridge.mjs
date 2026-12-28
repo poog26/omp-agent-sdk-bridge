@@ -5697,7 +5697,9 @@ console.log("ok   replies, one-shots and AskClaude are priced and ledgered by th
 		};
 		const call = await main.provider.streamSimple(model, context, main.options).result();
 		assert.equal(call.stopReason, "toolUse", call.errorMessage);
-		const next = main.provider.streamSimple(model, { ...context, tools, messages: [...context.messages, call, toolResult("toolu_refusal", "read")] }, main.options);
+		// A message the user sends while the tool runs is part of the same turn.
+		const steer = label === "the same query" ? [] : [{ role: "user", content: "steer", timestamp: 2 }];
+		const next = main.provider.streamSimple(model, { ...context, tools, messages: [...context.messages, call, toolResult("toolu_refusal", "read"), ...steer] }, main.options);
 		release();
 		assert.equal((await next.result()).stopReason, "stop");
 		await new Promise(setImmediate);
@@ -5705,9 +5707,42 @@ console.log("ok   replies, one-shots and AskClaude are priced and ledgered by th
 		assert.deepEqual(shown, [notice()], `once per turn across tool rounds in ${label}`);
 	}
 
+	// The output limit cuts a call off and ends the query; OMP's answer to the call continues the turn.
+	const cutCall = responseFrames("cut", [callBlock("toolu_cut", { path: "big" }, "read")], "max_tokens");
+	shown.length = 0;
+	messages = [fallback(), ...cutCall];
+	const cut = await main.provider.streamSimple(model, context, main.options).result();
+	assert.equal(cut.stopReason, "length", cut.errorMessage);
+	await new Promise(setImmediate);
+	const answeredCut = [...context.messages, cut, toolResult("toolu_cut", "read")];
+	messages = answer();
+	const resumed = await main.provider.streamSimple(model, { ...context, messages: answeredCut }, main.options).result();
+	assert.equal(resumed.stopReason, "stop", resumed.errorMessage);
+	assert.deepEqual(shown, [notice()], "once per turn across an output-limit cut");
+
+	// Compaction during a tool round retires the waiting query before the results arrive.
+	shown.length = 0;
+	let started = queries.length;
+	messages = async function* (closed) {
+		if (queries.length > started + 1) return yield* answer();
+		yield fallback();
+		yield toolRequest("toolu_compacted");
+		await closed;
+	};
+	const before = await main.provider.streamSimple(model, context, main.options).result();
+	assert.equal(before.stopReason, "toolUse", before.errorMessage);
+	for (const handler of main.binding.extensions[0].handlers.get("session_compact")) {
+		await handler({ type: "session_compact", fromExtension: false }, main.askCtx);
+	}
+	const compacted = { role: "user", content: "summary", attribution: "agent", historyRewriteAt: 2, timestamp: 3 };
+	const after = await main.provider.streamSimple(model, { ...context, messages: [compacted, before, toolResult("toolu_compacted", "read")] }, main.options).result();
+	assert.equal(after.stopReason, "stop", after.errorMessage);
+	assert.equal(queries.length, started + 2, "compaction replaced the query");
+	assert.deepEqual(shown, [notice()], "once per turn across a compaction");
+
 	// Without a saved transcript one query serves several turns.
 	const unsaved = await host("unsaved", { manager: SessionManager.inMemory(agentDir) });
-	const before = queries.length;
+	const unstarted = queries.length;
 	shown.length = 0;
 	messages = async function* (closed, input) {
 		yield* answer();
@@ -5718,8 +5753,28 @@ console.log("ok   replies, one-shots and AskClaude are priced and ledgered by th
 	const first = await unsaved.provider.streamSimple(model, context, unsaved.options).result();
 	const second = await unsaved.provider.streamSimple(model, { ...context, messages: [...context.messages, first, { role: "user", content: "next", timestamp: 2 }] }, unsaved.options).result();
 	assert.equal(second.stopReason, "stop", second.errorMessage);
-	assert.equal(queries.length, before + 1, "the follow-up reused the query");
+	assert.equal(queries.length, unstarted + 1, "the follow-up reused the query");
 	assert.deepEqual(shown, [notice(), notice()], "each turn of a reused query is warned");
+
+	// OMP gives up after capped calls; the next prompt arrives together with the unanswered result.
+	const gaveUp = await host("gave-up", { manager: SessionManager.inMemory(agentDir) });
+	started = queries.length;
+	shown.length = 0;
+	messages = async function* (_, input) {
+		const child = queries.at(-1);
+		yield fallback();
+		yield* cutCall;
+		await child.interrupted.promise;
+		yield { type: "result", subtype: "error_during_execution", is_error: true, errors: ["[ede_diagnostic]"], stop_reason: "max_tokens", usage: { input_tokens: 5, output_tokens: 32 } };
+		await input.next();
+		yield* answer();
+	};
+	const capped = await gaveUp.provider.streamSimple(model, context, gaveUp.options).result();
+	assert.equal(capped.stopReason, "length", capped.errorMessage);
+	const prompted = await gaveUp.provider.streamSimple(model, { ...context, messages: [...context.messages, capped, toolResult("toolu_cut", "read"), { role: "user", content: "next", timestamp: 2 }] }, gaveUp.options).result();
+	assert.equal(prompted.stopReason, "stop", prompted.errorMessage);
+	assert.equal(queries.length, started + 1, "the follow-up reused the query");
+	assert.deepEqual(shown, [notice(), notice()], "a new prompt is a new turn, also with a capped call's result");
 
 	const sub = await host("sub", { identity: { kind: "sub", id: "Reviewer", name: "reviewer", depth: 1, parentId: "Main" } });
 	await sub.send(answer());
@@ -5727,19 +5782,6 @@ console.log("ok   replies, one-shots and AskClaude are priced and ledgered by th
 	await sub.delegate();
 	assert.deepEqual(shown, []);
 
-	const configPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
-	const original = readFileSync(configPath, "utf8");
-	try {
-		const config = JSON.parse(original);
-		writeFileSync(configPath, JSON.stringify({ ...config, provider: { ...config.provider, disableRefusalFallback: true } }));
-		const off = await host("off");
-		await off.send(answer());
-		assert.deepEqual(shown, [], "nothing with provider.disableRefusalFallback");
-		await off.delegate();
-		assert.deepEqual(shown, []);
-	} finally {
-		writeFileSync(configPath, original);
-	}
 	assert.doesNotMatch(readFileSync(debugPath, "utf8"), /REFUSED (PROMPT|ANSWER) TEXT/, "the refusal's text stays out of the log");
 }
 console.log("ok   a retried refusal is shown once per turn, and not for local, service, side, capture or subagent calls");

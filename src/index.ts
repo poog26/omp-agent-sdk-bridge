@@ -391,6 +391,8 @@ class BridgeSession {
 	warmRevision = 0;
 	warmBlocked = false;
 	pendingToolRecoveries = new Map<string, { toolIds: readonly string[]; error?: string }>();
+	/** Session keys that were shown a refusal warning in their current turn. */
+	refusalWarned = new Set<string>();
 	lastCalls = new Map<string, PrevCall>();
 	rewrittenSessions = new Map<string, string>();
 	rolledBackSessions = new Map<string, number>();
@@ -1130,13 +1132,12 @@ function reportRateLimit(info: SDKRateLimitInfo | undefined, current?: SDKRateLi
 	return nextRateLimitStop(current, info, Boolean(providerSettings.allowExtraUsage));
 }
 
-/** Warn, once per turn, that Claude Code retried a refused request on another model. */
-function warnRefusal(message: SDKModelRefusalFallbackMessage, turn: { refusalWarningDone: boolean }): void {
-	const { ctx, provider: { settings } } = bridgeSession();
+/** Warn that Claude Code retried a refused request on another model, unless `warned` already has `key`. */
+function warnRefusal(message: SDKModelRefusalFallbackMessage, warned: Set<string>, key: string): void {
+	const { ctx } = bridgeSession();
 	// "local" is one of Claude Code's own side questions or subagents. OMP's subagents have no interface.
-	if (turn.refusalWarningDone || message.direction !== "retry" || message.scope === "local" ||
-		settings.disableRefusalFallback || ctx?.agent?.kind === "sub") return;
-	turn.refusalWarningDone = true;
+	if (warned.has(key) || message.direction !== "retry" || message.scope === "local" || ctx?.agent?.kind === "sub") return;
+	warned.add(key);
 	const refused = claudeModelId(message.original_model) ?? message.original_model;
 	const retried = claudeModelId(message.fallback_model) ?? message.fallback_model;
 	const category = message.api_refusal_category ? ` (${message.api_refusal_category})` : "";
@@ -2430,7 +2431,7 @@ async function consumeQuery(
 			else if (message.subtype === "thinking_tokens") reportFrame(queryCtx, message, message.subtype);
 			else if (message.subtype === "model_refusal_fallback") {
 				queryCtx.replyUsage.retrying(message);
-				warnRefusal(message, queryCtx);
+				if (queryCtx.warnsRefusal) warnRefusal(message, bridgeSession().refusalWarned, queryCtx.sessionKey!);
 				debug(`fallback: ${message.original_model} -> ${message.fallback_model} (${message.direction}, ${message.scope ?? "session"}, category=${message.api_refusal_category ?? "none"})`);
 			} else if (message.subtype === "model_refusal_no_fallback") {
 				debug(`fallback: ${message.original_model} refused without a retry (category=${message.api_refusal_category ?? "none"})`);
@@ -2962,6 +2963,8 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		return stream;
 	}
 	pendingToolRecoveries.delete(sessionKey);
+	// A new prompt starts a turn. Tool results continue one, even in a new or replacement query.
+	if (lastMsgRole === "user" && !replacement) owner.refusalWarned.delete(sessionKey);
 
 	const memoryKey = !persistent && ctx?.sessionManager && !sideRequest && !autoLearnCapture
 		? createHash("sha256").update(JSON.stringify([
@@ -2999,8 +3002,6 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 					if (!active.activeQuery || active.aborted || !memory.idle) throw new Error("Session ended before dispatch");
 				}
 				memory.idle = false;
-				// A new prompt is a new turn; answering a capped tool call is not.
-				if (!capped) active.refusalWarningDone = false;
 				active.history = history;
 				claimCurrentPiStream(stream, "memory-follow-up", active);
 				active.resetTurnState(model);
@@ -3021,8 +3022,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const queryCtx = new QueryContext();
 	queryCtx.sessionKey = sessionKey;
 	queryCtx.autoLearnCapture = autoLearnCapture;
-	// A replacement query continues the turn, so it keeps what that turn already showed.
-	queryCtx.refusalWarningDone = sideRequest || autoLearnCapture || Boolean(replacement && resultCtx?.refusalWarningDone);
+	queryCtx.warnsRefusal = !sideRequest && !autoLearnCapture;
 	queryCtx.modelPlan = { cliModel, thinking, maxTokens, cwd, systemKey, toolsKey: planFingerprint.tools };
 	if (replacement) {
 		const mirror = slot.s;
@@ -3695,7 +3695,7 @@ async function promptAndWait(
 	let forkedSessionId: string | undefined;
 	const usage = new ReplyUsage(modelId);
 	const unpriced = () => ({ cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } });
-	const turn = { refusalWarningDone: false };
+	const refusalWarned = new Set<string>();
 
 	try {
 		bridgeSession().stopQueries.add(close);
@@ -3712,7 +3712,7 @@ async function promptAndWait(
 			switch (message.type) {
 				case "system":
 					if (message.subtype === "init") forkedSessionId = message.session_id;
-					else if (message.subtype === "model_refusal_fallback") warnRefusal(message, turn);
+					else if (message.subtype === "model_refusal_fallback") warnRefusal(message, refusalWarned, "askclaude");
 					break;
 				case "stream_event": {
 					const event = (message as SDKMessage & { event: any }).event;
@@ -3868,6 +3868,7 @@ export default async function (pi: ExtensionAPI) {
 		}
 		owner.sessions.clear();
 		owner.pendingToolRecoveries.clear();
+		owner.refusalWarned.clear();
 		owner.lastCalls.clear();
 		owner.rewrittenSessions.clear();
 		owner.rolledBackSessions.clear();

@@ -7,7 +7,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
-- Show a warning when Claude Code retries a refused request on another model, naming both models and, if known, the refusal category. It appears at most once per turn, for conversations and AskClaude.
+- Show a warning when Claude Code retries a refused request on another model, naming both models and, if known, the refusal category. It appears at most once per turn, or per AskClaude call.
 
 ## [0.11.12] - 2026-12-28
 
