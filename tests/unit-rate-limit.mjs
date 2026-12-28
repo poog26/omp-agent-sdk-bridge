@@ -170,3 +170,12 @@ test("learning a window's reset time later does not repeat its warning", () => {
 	assert.equal(rateLimitNotice({ ...warning, resetsAt: inAnHour }, tracker, "claude-bridge"), null);
 	assert.ok(rateLimitNotice({ ...warning, resetsAt: inAnHour + 18_000 }, tracker, "claude-bridge"), "a new window still warns");
 });
+
+test("Extra Usage with plan limits left is reported once", () => {
+	const tracker = newRateLimitTracker();
+	const info = { status: "allowed", rateLimitType: "five_hour", overageInUse: true };
+	assert.match(rateLimitNotice(info, tracker, "claude-bridge").message, /Extra Usage although no plan limit is reached/);
+	assert.equal(rateLimitNotice(info, tracker, "claude-bridge"), null);
+	assert.equal(rateLimitNotice({ ...info, overageInUse: false }, newRateLimitTracker(), "claude-bridge"), null);
+	assert.match(rateLimitNotice({ ...info, isUsingOverage: true }, newRateLimitTracker(), "claude-bridge").message, /limit reached/, "past a limit, the usual notice");
+});

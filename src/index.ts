@@ -1388,6 +1388,7 @@ function syncSharedSession(
 	if (targetId) {
 		// Wipe prior jsonl + companion dir (no-op if nothing to wipe).
 		deleteSession(targetId, cwd, configDir);
+		recordedPrompts.delete(targetId);
 	}
 	const session = createSession({
 		projectPath: cwd,
@@ -1450,6 +1451,7 @@ function branchMainSession(
 		if (!result) return undefined;
 		verifyWrittenSession(sessionPath(result.sessionId, cwd), result.sessionId, result.totalRecords, cwd);
 		slot.s = { sessionId: result.sessionId, cursor: priorMessages.length, cwd, history, cleanBytes: result.cleanBytes, cleanCursor: priorMessages.length };
+		recordedPrompts.set(result.sessionId, recordedPrompts.get(main.sessionId));
 		debug(`syncResult: path=fork sessionId=${result.sessionId.slice(0, 8)} from=${main.sessionId.slice(0, 8)} kept=${result.keptRecords} records, converted ${result.convertedMessages} msgs`);
 		return { sessionId: result.sessionId, path: "fork" };
 	} catch {
@@ -1475,7 +1477,10 @@ function extendCleanSession(
 		if (!result) return undefined;
 		verifyWrittenSession(sessionPath(result.sessionId, cwd), result.sessionId, result.totalRecords, cwd);
 		slot.s = { sessionId: result.sessionId, cursor: priorMessages.length, cwd, history, cleanBytes: result.cleanBytes, cleanCursor: priorMessages.length };
-		if (result.sessionId !== state.sessionId) removeMirror(state.sessionId, cwd);
+		if (result.sessionId !== state.sessionId) {
+			recordedPrompts.set(result.sessionId, recordedPrompts.get(state.sessionId));
+			removeMirror(state.sessionId, cwd);
+		}
 		const { lastCalls, rolledBackSessions } = bridgeSession();
 		if (lastCalls.has(sessionKey) && (!state.completed || state.needsRebuild)) rolledBackSessions.set(sessionKey, result.convertedMessages);
 		debug(`syncResult: path=extend sessionId=${result.sessionId.slice(0, 8)} kept=${result.keptRecords} records, converted ${result.convertedMessages} msgs${result.sessionId !== state.sessionId ? ` (rotated from ${state.sessionId.slice(0, 8)})` : ""}`);
@@ -1486,10 +1491,17 @@ function extendCleanSession(
 	}
 }
 
+/**
+ * The instructions each mirror's first request was made with. Claude Code records that system prompt in the
+ * transcript and ignores a different one on resume.
+ */
+const recordedPrompts = new Map<string, string | undefined>();
+
 /** Delete a bridge-owned mirror after its SDK consumer has settled. A closing Claude Code process can
  * still append to it, which creates the file again, so look twice more. */
 function removeMirror(sessionId: string, cwd: string): void {
 	const { sessions } = bridgeSession();
+	recordedPrompts.delete(sessionId);
 	const configDir = getEnvValue(process.env, "CLAUDE_CONFIG_DIR");
 	// Windows can keep the file busy briefly after the SDK closes the process.
 	const delays = [100, 300, 1000];
@@ -3023,6 +3035,14 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	// With the persona delivered as the output style, don't append it a second time.
 	const systemPromptAppend = composeAppend(promptParts, personaStyle ? { ...forward, personality: false } : forward);
 
+	// Changed instructions must reach Claude, so stop using the recorded prompt. Not for parts that OMP adds on its
+	// own mid-session (see systemKey): each change writes the whole conversation to the cache again.
+	const promptMirror = resumeSessionId ?? freshSessionId;
+	const recordedPrompt = resumeSessionId ? recordedPrompts.get(resumeSessionId) : undefined;
+	const promptChanged = recordedPrompt !== undefined && recordedPrompt !== systemKey;
+	if (persistent && promptMirror && recordedPrompt === undefined) recordedPrompts.set(promptMirror, systemKey);
+	if (promptChanged) debug("provider: OMP's instructions changed since the recorded system prompt");
+
 	const strictMcpConfigEnabled = noTools || sideRequest || autoLearnCapture || providerSettings.strictMcpConfig !== false;
 	const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
 
@@ -3049,6 +3069,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		systemPrompt: {
 			type: "preset", preset: "claude_code",
 			append: systemPromptAppend,
+			...(promptChanged ? { snapshot: false } : {}),
 		},
 		model: cliModel,
 		strictMcpConfig: strictMcpConfigEnabled,

@@ -15,6 +15,7 @@ export interface RateLimitInfo {
 	utilization?: number;
 	resetsAt?: number;
 	isUsingOverage?: boolean;
+	overageInUse?: boolean;
 	overageStatus?: string;
 	overageDisabledReason?: string;
 }
@@ -32,6 +33,8 @@ interface WindowNoticeState {
 
 export interface RateLimitTracker {
 	windows: Map<string, WindowNoticeState>;
+	/** Extra Usage with plan limits left was reported once. */
+	unplannedExtraUsage?: boolean;
 }
 
 export function newRateLimitTracker(): RateLimitTracker {
@@ -74,6 +77,15 @@ export function rateLimitNotice(
 	// A parked query or background role can report after the user switches models.
 	// Do not consume warning de-duplication state for a notice the user won't see.
 	if (!info || activeProvider !== PROVIDER_ID) return null;
+	// Claude Code sets isUsingOverage only past a plan limit. The SDK doesn't document this field, so it warns
+	// but doesn't stop the turn.
+	if (info.overageInUse === true && !isExtraUsage(info) && info.status !== "rejected" && !tracker.unplannedExtraUsage) {
+		tracker.unplannedExtraUsage = true;
+		return {
+			message: "Claude Code reports Extra Usage although no plan limit is reached. Check claude.ai → Settings → Usage: this request may have been billed there.",
+			level: "warning",
+		};
+	}
 	// An unqualified "allowed" event reports a return under the plan overall.
 	if (info.status === "allowed" && !isExtraUsage(info) && !info.rateLimitType) {
 		tracker.windows.clear();

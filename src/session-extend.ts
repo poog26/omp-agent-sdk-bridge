@@ -285,6 +285,9 @@ function appendTail<M extends { role?: string }>(
 /** Claude Code reads these as a command or as records of its own, not as a prompt that still needs a reply. */
 const NOT_A_PROMPT = /^\s*\/|^\[Request interrupted by user(?: for tool use)?\]$|^<(?:bash-(?:input|stdout|stderr)|command-(?:name|message)|local-command-(?:stdout|stderr|caveat))>/;
 
+/** Text that Claude Code writes for an empty reply. It drops such a reply when it loads the file. */
+const NO_TEXT = new Set(["", "(no content)", "[Empty text removed]"]);
+
 /**
  * Write the next prompt into a transcript that ends in user input or a tool result. Sent over stdin, it
  * would come after a "No response requested." that Claude Code adds itself to close such a transcript.
@@ -295,11 +298,12 @@ export function appendOpenPrompt(sessionId: string, cwd: string, prompt: Content
 	if (text?.type === "text" && NOT_A_PROMPT.test(text.text)) return false;
 	try {
 		const session = openSession({ sessionId, projectPath: cwd, claudeDir: getEnvValue(process.env, "CLAUDE_CONFIG_DIR") });
-		// Claude Code drops replies without visible content when it loads the file.
 		const last = session.messages.filter(({ type, message }) => type === "user" ||
-			message.content.some((block) => block.type === "tool_use" || (block.type === "text" && block.text.trim()))).at(-1);
+			message.content.some((block) => block.type === "tool_use" || (block.type === "text" && !NO_TEXT.has(block.text.trim())))).at(-1);
 		if (last?.type !== "user") return false;
-		session.addUserMessage(prompt as Parameters<Session["addUserMessage"]>[0]);
+		const leafUuid = session.addUserMessage(prompt as Parameters<Session["addUserMessage"]>[0]);
+		// Claude Code resumes at the newest of these checkpoints. An older one on another branch would hide the prompt.
+		session.dangerousAppendRecord({ type: "last-prompt", lastPrompt: "", leafUuid, sessionId });
 		session.save();
 		return true;
 	} catch {
