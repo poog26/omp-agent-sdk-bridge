@@ -6,6 +6,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as fs from "node:fs";
+import { normalizeProjectPath } from "cc-session-io";
 import { mock, spyOn } from "bun:test";
 import { createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -24,6 +25,12 @@ delete process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS;
 let messages = [];
 let accountInfo = {};
 let eagerPrompt = false;
+function openPrompt({ resume, cwd }) {
+	const path = join(process.env.CLAUDE_CONFIG_DIR, "projects", normalizeProjectPath(cwd).replace(/[^a-zA-Z0-9]/g, "-"), `${resume}.jsonl`);
+	const last = JSON.parse(readFileSync(path, "utf8").trim().split("\n").at(-1));
+	assert.equal(last.type, "user");
+	return last.message.content;
+}
 const queries = [];
 mock.module("@anthropic-ai/claude-agent-sdk", () => ({
 	createSdkMcpServer,
@@ -35,7 +42,9 @@ mock.module("@anthropic-ai/claude-agent-sdk", () => ({
 		const profile = accountInfo;
 		const call = { options, closed: false, delivered: [], input: prompt, settings: [], interrupted: Promise.withResolvers(), interrupts: 0 };
 		const pull = async () => {
-			if (input) call.input = (await input.next()).value?.message.content;
+			// A prompt written into the transcript never comes over stdin.
+			if (options.env?.CLAUDE_CODE_RESUME_INTERRUPTED_TURN === "1") call.input = openPrompt(options);
+			else if (input) call.input = (await input.next()).value?.message.content;
 		};
 		call.pulled = eagerPrompt ? pull() : undefined;
 		queries.push(call);
@@ -905,15 +914,43 @@ console.log("ok   a failed tool round reports the error once and retry reuses co
 			const history = [...context.messages, call, toolResult(id, "RECORDED RESULT")];
 			if (trailingSteer) history.push({ role: "user", content: "COLD STEER", timestamp: 4 });
 			const before = queries.length;
-			const reply = await run([success("Read the result")], { ...context, messages: history }, opts);
+			let overStdin = false;
+			const reply = await run(async function* (_, input) {
+				void input.next().then(({ done }) => { overStdin = !done; }, () => {});
+				await Bun.sleep(5);
+				assert.equal(overStdin, false, "the prompt in the transcript is not sent again over stdin");
+				yield success("Read the result");
+			}, { ...context, messages: history }, opts);
 			assert.equal(reply.content[0]?.text, "Read the result");
 			assert.equal(queries.length, before + 1);
 			const resumed = queries.at(-1);
 			const mirror = readFileSync(sessionPath(resumed.options.resume, opts.cwd), "utf8");
 			assert.match(mirror, /RECORDED RESULT/);
 			assert.doesNotMatch(mirror, /no tool result recorded/);
-			assert.equal(resumed.input[0].text, trailingSteer ? "COLD STEER" : "The tool results above are complete. Continue the task from them.");
+			const prompt = trailingSteer ? "COLD STEER" : "The tool results above are complete. Continue the task from them.";
+			assert.equal(resumed.input[0].text, prompt);
+			// Over stdin, Claude Code would put a "No response requested." of its own before the prompt.
+			assert.equal(resumed.options.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN, "1", "the prompt is in the transcript");
+			assert.equal(resumed.options.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS, "0");
+			assert.equal(mirror.split(prompt).length, 2, "once");
+			assert.deepEqual(JSON.parse(resumed.options.extraArgs["mcp-config"]), { mcpServers: { "custom-tools": { type: "sdk", name: "custom-tools" } } },
+				"Claude Code knows of OMP's tools before the turn begins");
 		}
+	}
+	// Claude Code would read these as a command or a record of its own, and an answered transcript has no open turn.
+	const call = { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "toolu_stdin", name: "read", arguments: {} }], timestamp: 2 };
+	const answered = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Answered." }], timestamp: 4 };
+	for (const [name, tail] of Object.entries({
+		slash: [{ role: "user", content: "/tmp/notes.txt is the file", timestamp: 5 }],
+		tag: [{ role: "user", content: "<command-name>/x</command-name>", timestamp: 5 }],
+		answered: [answered, { role: "user", content: "Next", timestamp: 5 }],
+	})) {
+		await run([success("ok")], { ...context, messages: [...context.messages, call, toolResult("toolu_stdin", "RESULT"), ...tail] }, { sessionId: `stdin-${name}`, cwd: agentDir });
+		const { input, options } = queries.at(-1);
+		assert.equal(input[0].text, tail.at(-1).content, name);
+		assert.notEqual(options.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN, "1", name);
+		assert.ok(!("mcp-config" in options.extraArgs), name);
+		assert.ok(!readFileSync(sessionPath(options.resume, agentDir), "utf8").includes(JSON.stringify(tail.at(-1).content)), `${name}: sent once`);
 	}
 	const before = queries.length;
 	const invalid = await run([success("not sent")], { ...context, messages: [...context.messages, toolResult("unpaired", "orphan")] });
@@ -5202,6 +5239,53 @@ console.log("ok   abort during onPayload on tool-result delivery ends cleanly as
 	assert.match(readFileSync(btwMirrorFile, "utf8"), /btw-mirror-kept/, "/btw thinking + multi-text reply must not trigger mirror rebuild");
 }
 console.log("ok   /btw follow-ups with thinking and multiple text blocks reuse their warm mirror");
+{
+	// After a restart, over RPC and on older OMP, a /btw turn that used tools comes back as one text without its rounds.
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const say = (text, timestamp) => ({ role: "assistant", content: [{ type: "text", text }], stopReason: "stop", timestamp });
+	const ask = (content, timestamp) => ({ role: "user", content, timestamp });
+	const main = [ask("Main question", 1), say("Main answer", 2)];
+	const question = ask("What does it say?", 3);
+	const lookUp = async (opts, history, id) => {
+		messages = async function* () {
+			yield* responseFrames(`${id}-1`, [textBlock("Let me look."), callBlock(id)], "tool_use");
+			await withToolClient(queries.at(-1).options.mcpServers["custom-tools"], (client) => client.callTool({ name: "read", arguments: {} }));
+			yield* responseFrames(`${id}-2`, [textBlock("It says hello. ")], "end_turn");
+			yield success("It says hello. ");
+		};
+		const call = await registered.streamSimple(model, { ...context, messages: history }, opts).result();
+		assert.equal(call.stopReason, "toolUse", call.errorMessage);
+		const reply = await registered.streamSimple(model, { ...context, messages: [...history, call, toolResult(id, "hello")] }, opts).result();
+		assert.equal(reply.stopReason, "stop", reply.errorMessage);
+		await new Promise(setImmediate);
+		const { options } = queries.at(-1);
+		const mirror = options.sessionId ?? options.resume;
+		appendFileSync(sessionPath(mirror, agentDir), JSON.stringify({ type: "marker", sessionId: mirror, note: `kept-${id}` }) + "\n");
+		return mirror;
+	};
+	const followUp = async (opts, history) => {
+		assert.equal((await run([success("Sure.")], { ...context, messages: history }, opts)).stopReason, "stop");
+		return readFileSync(sessionPath(queries.at(-1).options.resume, agentDir), "utf8");
+	};
+	const opts = { sessionId: "main-btw-tools:side:conversation:btw:tools:0", cwd: agentDir };
+	const replayed = [...main, question, say("Let me look.\n\nIt says hello.", 4)];
+	const mirror = await lookUp(opts, [...main, question], "toolu_btw_a");
+	assert.match(await followUp(opts, [...replayed, ask("Sure?", 5)]), /kept-toolu_btw_a/, "the first follow-up keeps Claude's session");
+	assert.equal(queries.at(-1).options.resume, mirror);
+	// A later turn of the same topic can use tools too.
+	const second = [...replayed, ask("Sure?", 5), say("Sure.", 6), ask("Look again", 7)];
+	assert.equal(await lookUp(opts, second, "toolu_btw_b"), mirror);
+	assert.match(await followUp(opts, [...second, say("Let me look.\n\nIt says hello.", 8), ask("Thanks", 9)]), /kept-toolu_btw_b/, "and so does a later one");
+	for (const [name, history] of Object.entries({
+		"another answer": [...main, question, say("Something else.", 4)],
+		"another main conversation": [ask("Edited question", 1), say("Main answer", 2), question, say("Let me look.\n\nIt says hello.", 4)],
+	})) {
+		const changed = { ...opts, sessionId: `main-btw-tools:side:conversation:btw:${name}:0` };
+		await lookUp(changed, [...main, question], "toolu_btw_c");
+		assert.doesNotMatch(await followUp(changed, [...history, ask("Sure?", 5)]), /kept-toolu_btw_c/, `${name} rebuilds`);
+	}
+}
+console.log("ok   /btw follow-ups keep Claude's session after a turn that used tools");
 {
 	// A2-04: shorter matching-prefix history without needsRebuild rebuilds with priorMessages instead of dropping them.
 	const { sessionPath } = await import("../src/session-extend.ts");

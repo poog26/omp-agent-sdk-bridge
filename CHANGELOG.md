@@ -33,7 +33,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - With `--no-session`, keep the conversation when several text replies in a row hit the output limit. It ended there, and every later prompt failed with "this continuation needs a transcript".
 - When the output limit cuts off a tool call in a saved session, stop OMP from showing text twice.
 - Give each tool call its own result when Claude Code starts parallel calls in another order, or skips one that a hook denied (`provider.claudeHooks`). Results were paired by position. Handlers of replaced calls are also released, and no longer take the next call's result.
-- After an interruption right behind a tool result, tell Claude to continue the task instead of sending a bare `[continue]`. Claude Code puts a "No response requested." reply of its own before that prompt, and Claude could repeat it and stop.
+- After an interruption or restart right behind a tool result, keep Claude Code from putting a "No response requested." reply of its own into the conversation. Claude could repeat it and stop. The next prompt is now part of the resumed session instead of following it. With `provider.billing` set to `subscription` or `apiKey`, with a custom `provider.pathToClaudeCodeExecutable`, and for prompts that start with `/`, the reply still appears, but Claude is told to continue the task instead of getting a bare `[continue]`.
+- Keep reading the prompt cache on a `/btw` follow-up when the turn before it used tools and OMP replays only its text, as after a restart, over RPC and on older OMP. The conversation was written to the cache again.
 - Use the login from `~/.claude/settings.json` (such as `apiKeyHelper`) for summaries, titles and other one-shot calls too. They failed with "Not logged in" while chat worked. Hooks from that file never run for them.
 - Send OMP's long tool descriptions whole. Claude Code cut them at 4,096 characters.
 - Keep an Auto-Learn capture limited to its two tools when OMP adds a reminder after the capture prompt.
@@ -43,7 +44,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Forward a rule whole when it quotes OMP's `# Internal URLs` section.
 - With OMP's `inlineToolDescriptors: "on"`, always forward the tool descriptions it moves into the prompt, with a note on the tool names, instead of treating them as part of the internal URLs.
 - Leave no session file behind when Claude Code writes to a deleted one-off copy, or when an aside changes directory.
-- Several of these were found by [@felixtremblay](https://github.com/felixtremblay/omp-agent-sdk-bridge/commit/7946669), [@elidickinson](https://github.com/elidickinson/pi-claude-bridge), [@moriturus](https://github.com/moriturus/omp-claude-bridge) and [@podalanga](https://github.com/podalanga/omp-claude-bridge) in their versions of the bridge. Thank you!
+- Several of these were found by [@felixtremblay](https://github.com/felixtremblay/omp-agent-sdk-bridge/commit/7946669), [@elidickinson](https://github.com/elidickinson/pi-claude-bridge), [@moriturus](https://github.com/moriturus/omp-claude-bridge), [@imorte](https://github.com/imorte/omp-claude-bridge) and [@podalanga](https://github.com/podalanga/omp-claude-bridge) in their versions of the bridge. Thank you!
 
 ## [0.11.10] - 2026-12-25
 

@@ -7,6 +7,7 @@
 import { randomUUID } from "crypto";
 import { closeSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "fs";
 import { dirname } from "path";
+import type { ContentBlockParam } from "@anthropic-ai/sdk/resources";
 import { getSessionPath, normalizeProjectPath, openSession, serializeRecord, type Session } from "cc-session-io";
 import { getEnvValue } from "./child-env.js";
 import { convertPiMessages } from "./convert.js";
@@ -279,4 +280,29 @@ function appendTail<M extends { role?: string }>(
 	importTail(session, rest, results);
 	session.save();
 	return { sessionId: targetId, cleanBytes: sessionFileBytes(targetId, cwd), keptRecords, totalRecords: session.records.length, convertedMessages: tail.length };
+}
+
+/** Claude Code reads these as a command or as records of its own, not as a prompt that still needs a reply. */
+const NOT_A_PROMPT = /^\s*\/|^\[Request interrupted by user(?: for tool use)?\]$|^<(?:bash-(?:input|stdout|stderr)|command-(?:name|message)|local-command-(?:stdout|stderr|caveat))>/;
+
+/**
+ * Write the next prompt into a transcript that ends in user input or a tool result. Sent over stdin, it
+ * would come after a "No response requested." that Claude Code adds itself to close such a transcript.
+ * Returns false, with the file unchanged, when the prompt has to go over stdin.
+ */
+export function appendOpenPrompt(sessionId: string, cwd: string, prompt: ContentBlockParam[]): boolean {
+	const text = prompt.filter((block) => block.type === "text").at(-1);
+	if (text?.type === "text" && NOT_A_PROMPT.test(text.text)) return false;
+	try {
+		const session = openSession({ sessionId, projectPath: cwd, claudeDir: getEnvValue(process.env, "CLAUDE_CONFIG_DIR") });
+		// Claude Code drops replies without visible content when it loads the file.
+		const last = session.messages.filter(({ type, message }) => type === "user" ||
+			message.content.some((block) => block.type === "tool_use" || (block.type === "text" && block.text.trim()))).at(-1);
+		if (last?.type !== "user") return false;
+		session.addUserMessage(prompt as Parameters<Session["addUserMessage"]>[0]);
+		session.save();
+		return true;
+	} catch {
+		return false;
+	}
 }

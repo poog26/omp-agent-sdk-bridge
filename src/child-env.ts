@@ -22,6 +22,7 @@ export function promptCacheSeconds(ttl: PromptCacheTtl = "5m"): number | undefin
 // - CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS=1: a resumed session ending at a tool
 //   result reads to CC as an interrupted turn, and CC may insert "Continue from where you
 //   left off." ahead of OMP's prompt. OMP supplies every prompt.
+//   A turn whose prompt the bridge wrote into the transcript overrides this (continueOpenTurn).
 const CC_CHILD_ENV = {
 	ENABLE_CLAUDEAI_MCP_SERVERS: "false",
 	DISABLE_AUTO_COMPACT: "1",

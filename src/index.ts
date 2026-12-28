@@ -17,7 +17,7 @@ import { getAgentDir, parseStreamingJsonThrottled, VERSION as OMP_VERSION } from
 import { clearStreamingPartialJson, getStreamingPartialJson, kStreamingLastParseLen, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { createSession, deleteSession, getClaudeDir, repairToolPairing, type Session } from "cc-session-io";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { branchSession as _branchSession, extendCleanSession as _extendCleanSession, sessionFileBytes, sessionFileHasEntry, sessionPath, writeNewMirror, type ToolRound } from "./session-extend.js";
+import { appendOpenPrompt, branchSession as _branchSession, extendCleanSession as _extendCleanSession, sessionFileBytes, sessionFileHasEntry, sessionPath, writeNewMirror, type ToolRound } from "./session-extend.js";
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
 import { dirname, join, resolve } from "path";
 import { fileURLToPath } from "url";
@@ -322,8 +322,8 @@ interface SessionState {
 	cwd: string;
 	history: readonly string[];
 	finalAssistant?: string;
-	/** Alternate accepted fingerprints for the final assistant turn (e.g. /btw visible-text replay). */
-	finalAssistantAlt?: readonly string[];
+	/** How OMP may replay a finished /btw turn: its visible text alone, right after the question at `at`. */
+	textReplay?: { at: number; replies: readonly string[] };
 	// Force the next syncSharedSession call down the REBUILD path. Set when
 	// pi has mutated its messages array out from under us (compact, tree
 	// navigation) or after an abort left the JSONL in an indeterminate state.
@@ -536,8 +536,8 @@ function trailingPromptStart(messages: Context["messages"], replay = false): num
 	return i;
 }
 
-/** Claude Code answers a resumed transcript that ends in a tool result with "No response requested." of its own.
- * After that, a bare "[continue]" made Claude repeat it and stop. */
+/** Where appendOpenPrompt() can't be used, Claude Code puts a "No response requested." of its own before this
+ * prompt. After that, a bare "[continue]" made Claude repeat it and stop. */
 const CONTINUE_AFTER_RESULTS = "The tool results above are complete. Continue the task from them.";
 
 /** Extract this turn's trailing user/developer messages as one prompt string. Returns null if the history doesn't end with user input. */
@@ -1292,13 +1292,17 @@ function syncSharedSession(
 		if (isSideConversation(key)) removeMirror(sessionId, previousCwd);
 	}
 	if (slot.s && !replaceActiveQuery) {
+		const { textReplay, completed, needsRebuild } = slot.s;
+		if (textReplay && completed && !needsRebuild && priorMessages.length === textReplay.at + 1 &&
+			textReplay.replies.includes(history[textReplay.at]) && historyMatches(slot.s.history, history, textReplay.at)) {
+			// Claude's session also holds the turn's thinking and tool rounds. Keep them: they are in the cache.
+			slot.s = { ...slot.s, cursor: priorMessages.length, history, finalAssistant: undefined };
+		}
 		const state = slot.s;
-		const matchesFinal = (fp: string) =>
-			replyMatches(state.finalAssistant, fp) || (state.finalAssistantAlt?.includes(fp) ?? false);
 		if (priorMessages.length < state.cursor ||
 			!historyMatches(state.history, history, state.cursor) ||
 			(state.finalAssistant !== undefined &&
-				(priorMessages.length === state.cursor || !matchesFinal(history[state.cursor])))) {
+				(priorMessages.length === state.cursor || !replyMatches(state.finalAssistant, history[state.cursor])))) {
 			slot.s = { ...state, needsRebuild: true, cleanBytes: undefined, cleanCursor: undefined, toolRounds: undefined, completed: false };
 			const { lastCalls, rewrittenSessions } = bridgeSession();
 			if (lastCalls.has(key)) rewrittenSessions.set(key, "OMP changed the outbound conversation history");
@@ -1326,7 +1330,7 @@ function syncSharedSession(
 			Boolean(slot.s.completed) && missed.length === 1 && (missed[0] as { role?: string }).role === "assistant";
 		if (missed.length === 0 || trailingAssistantOnly) {
 			slot.s = {
-				...slot.s, cursor: priorMessages.length, cwd, history, finalAssistant: undefined, finalUuid: undefined, finalAssistantAlt: undefined,
+				...slot.s, cursor: priorMessages.length, cwd, history, finalAssistant: undefined, finalUuid: undefined, textReplay: undefined,
 				cleanBytes: bytes, cleanCursor: priorMessages.length, toolRounds: undefined, completed: false,
 			};
 			debug(`Case 3: ${trailingAssistantOnly ? "advanced cursor past trailing assistant, " : ""}resuming session ${slot.s.sessionId.slice(0, 8)}, cursor=${slot.s.cursor}`);
@@ -1646,6 +1650,19 @@ function claimToolCall(c: QueryContext, name: string, input: unknown): string | 
 	return id;
 }
 
+/** Start Claude Code on the unanswered prompt at the end of the resumed transcript. */
+function continueOpenTurn(options: NonNullable<Parameters<typeof query>[0]["options"]>, env: NodeJS.ProcessEnv): typeof options {
+	return {
+		...options,
+		env: { ...env, CLAUDE_CODE_RESUME_INTERRUPTED_TURN: "1", CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "0" },
+		// Such a turn begins during startup. Without this, Claude Code doesn't count on the tools yet and tells
+		// Claude that it has none.
+		...(options.mcpServers ? { extraArgs: { ...options.extraArgs, "mcp-config": JSON.stringify({
+			mcpServers: { [MCP_SERVER_NAME]: { type: "sdk", name: MCP_SERVER_NAME } },
+		}) } } : {}),
+	};
+}
+
 function buildMcpServers(tools: Tool[], queryCtx: QueryContext): Record<string, McpSdkServerConfigWithInstance> | undefined {
 	if (!tools.length) return undefined;
 	const mcpTools = tools.map((tool) => ({
@@ -1766,6 +1783,10 @@ function emitTextBlock(stream: AssistantMessageEventStream, output: AssistantMes
 }
 
 const REPLACEMENT_MISMATCH = "Claude Code replaced a cut-off reply after streaming different text; the partial reply is not final.";
+
+function visibleText(message: AssistantMessage): string {
+	return message.content.map((block) => block.type === "text" ? block.text : "").join("");
+}
 
 function responseText(c: QueryContext): string {
 	let text = "";
@@ -2830,6 +2851,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		if (slot.s && slot.s.sessionId === resultCtx.mirrorSessionId) slot.s = { ...slot.s, cursor: history.length, history };
 		recordToolRound(slot, resultCtx, context.messages, allResults);
 		resultCtx.history = history;
+		resultCtx.roundTexts = context.messages.slice(resultCtx.openedAt).flatMap((message) => message.role === "assistant" ? [visibleText(message)] : []);
 		resultCtx.lastRequestMessage = lastMsg;
 		return stream;
 	}
@@ -2929,6 +2951,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	queryCtx.deliveredToolIds = resultIds ? [...resultIds] : undefined;
 	queryCtx.historyRewriteAt = historyRewriteAt;
 	queryCtx.history = history;
+	queryCtx.openedAt = history.length;
 
 	// OMP's Auto-Learn capture names the main conversation as its promptCacheKey.
 	const cacheKey = (options as { promptCacheKey?: string } | undefined)?.promptCacheKey;
@@ -2987,7 +3010,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	// Long-lived input carries mid-turn steers, and ordinary follow-ups when
 	// there is no saved transcript to resume.
 	const promptStream = makePromptStream();
-	void promptStream.push(userMessage(promptBlocks ?? [{ type: "text", text: promptText }])).catch(() => {});
+	const openingPrompt = promptBlocks ?? [{ type: "text" as const, text: promptText }];
 	queryCtx.promptStream = promptStream;
 	const noTools = choice === "none";
 	// OMP answers /btw calls through its own read-only slate, including refusals.
@@ -3082,7 +3105,12 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	let started: ReturnType<typeof startQuery>;
 	try {
 		if (dispatch) await dispatch();
-		started = startQuery({ prompt: promptStream.stream, options: queryOptions });
+		// With explicit billing, no prompt may leave before the account is checked. An executable of the user's
+		// own can be too old to continue the turn.
+		const inline = resumeSessionId && !fork && (providerSettings.billing ?? "inherit") === "inherit" && !claudeExecutable &&
+			appendOpenPrompt(resumeSessionId, cwd, openingPrompt);
+		if (!inline) void promptStream.push(userMessage(openingPrompt)).catch(() => {});
+		started = startQuery({ prompt: promptStream.stream, options: inline ? continueOpenTurn(queryOptions, env) : queryOptions });
 	} catch (error) {
 		// No query took ownership of a temporary mirror, so teardown never runs for it.
 		if (persistent && ephemeral && mirrorId) {
@@ -3358,19 +3386,14 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 					slot.s.finalAssistant = messageFingerprint(queryCtx.turnOutput);
 					slot.s.finalUuid = queryCtx.lastAssistantUuid;
 				}
+				slot.s.textReplay = undefined;
 				if (!isInvisibleReply(queryCtx.turnOutput) && isSideConversation(sessionKey)) {
-					// OMP's /btw replays only concatenated visible text without thinking blocks.
-					const visible = queryCtx.turnOutput.content
-						.filter((b): b is { type: "text"; text: string } => b.type === "text" && typeof b.text === "string")
-						.map((b) => b.text)
-						.join("");
-					const trimmed = visible.trim();
-					const alts: string[] = [];
-					if (visible) alts.push(messageFingerprint({ ...queryCtx.turnOutput, content: [{ type: "text", text: visible }] }));
-					if (trimmed && trimmed !== visible) alts.push(messageFingerprint({ ...queryCtx.turnOutput, content: [{ type: "text", text: trimmed }] }));
-					slot.s.finalAssistantAlt = alts.length ? alts : undefined;
-				} else {
-					slot.s.finalAssistantAlt = undefined;
+					// OMP joins the rounds of a /btw turn into one text (runEphemeralTurn), and may save it trimmed.
+					const { turnOutput, openedAt } = queryCtx;
+					const text = [...queryCtx.roundTexts, visibleText(turnOutput)]
+						.reduce((all, round) => all + (all && !all.endsWith("\n\n") ? "\n\n" : "") + round);
+					slot.s.textReplay = { at: openedAt, replies: [text, text.trim()].filter(Boolean)
+						.map((replay) => messageFingerprint({ ...turnOutput, content: [{ type: "text", text: replay }] })) };
 				}
 			}
 			if (retired) return;
