@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.11] - 2026-12-28
+
 ### Changed
 - Updated development and CI to OMP 19.8.15.
 
@@ -28,8 +30,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On OMP 19.5+, keep the prompt cache alive while a saved conversation waits for a tool call longer than the 5-minute cache lifetime, such as a subagent blocked in `wait`. Before, the next request wrote the whole history again. The refreshes follow OMP's Cache Warming setting (`idle` or `streaming`) and stop when the tool returns, on an abort, after 30 minutes, or once they have cost as much as the miss would.
 - Time the bridge's own cache refreshes from the last request instead of the end of its reply. After a reply longer than about 30 seconds, an idle refresh came too late and wrote the whole prompt again.
 - Report a cache miss that follows a refresh which read the whole prompt but also wrote something new. Before, such a refresh did not count, and a later miss could go unreported.
-- When a connection breaks just as Claude starts a text or thinking block, keep the running Claude Code session for the next tool result. The bridge kept the empty block and OMP didn't, so the reply looked edited: the session was rebuilt, and in an unsaved session the result was lost and the turn failed.
 - Thanks to [@rgeraskin](https://github.com/rgeraskin) for these fixes (#64-#73).
+- When a connection breaks just as Claude starts a text or thinking block, keep the running Claude Code session for the next tool result. The bridge kept the empty block and OMP didn't, so the reply looked edited: the session was rebuilt, and in an unsaved session the result was lost and the turn failed.
 - With `--no-session`, keep the conversation when several text replies in a row hit the output limit. It ended there, and every later prompt failed with "this continuation needs a transcript".
 - When the output limit cuts off a tool call in a saved session, stop OMP from showing text twice.
 - Give each tool call its own result when Claude Code starts parallel calls in another order, or skips one that a hook denied (`provider.claudeHooks`). Results were paired by position. Handlers of replaced calls are also released, and no longer take the next call's result.
