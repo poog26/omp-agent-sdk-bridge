@@ -1,6 +1,6 @@
 # omp-agent-sdk-bridge
 
-> **Actively maintained fork** of [DevVig/omp-claude-bridge](https://github.com/DevVig/omp-claude-bridge). Made for OMP 19.8.15 (works with 19.3.0+) and the current Claude Agent SDK, with prompt-caching, security, billing, and compliance fixes — see the [CHANGELOG](CHANGELOG.md).
+> **Actively maintained fork** of [DevVig/omp-claude-bridge](https://github.com/DevVig/omp-claude-bridge). Made for OMP 19.9.1 (works with 19.3.0+) and the current Claude Agent SDK, with prompt-caching, security, billing, and compliance fixes — see the [CHANGELOG](CHANGELOG.md).
 >
 > **Recommended setup:** before installing a third-party extension, have your coding agent (e.g. Claude Code or OMP) review this repo and wire it up for your machine — checking your OMP and Claude Code versions, configuring `claude-bridge.json` for your plan and billing route, and running a quick test turn:
 >
@@ -13,7 +13,7 @@ An [Oh My Pi](https://omp.sh) extension that uses the official [Claude Agent SDK
 - **Billing guardrails**: explicit billing modes check the SDK's reported route before sending your prompt, and the bridge stops on an Extra Usage event unless you opt in.
 - **AskClaude tool**: when another provider is active, delegate a review or question to Claude (read-only by default).
 
-Requires OMP 19.3.0 or newer and a working Claude Code login. The offline contract suite runs against OMP 19.8.15; the previously advertised 18.15 release lacks required extension APIs. A custom `provider.pathToClaudeCodeExecutable` needs at least Claude Code 2.1.327 (2.1.354+ for Opus and Sonnet 5.6).
+Requires OMP 19.3.0 or newer and a working Claude Code login. The offline contract suite runs against OMP 19.9.1; the previously advertised 18.15 release lacks required extension APIs. A custom `provider.pathToClaudeCodeExecutable` needs at least Claude Code 2.1.327 (2.1.354+ for Opus and Sonnet 5.6).
 
 ## Terms of Service: what this does and doesn't do
 
@@ -247,7 +247,7 @@ npm run test:live        # real calls through your Claude login: one-shot path +
 - **[pi-claude-bridge](https://github.com/elidickinson/pi-claude-bridge)** by Eli Dickinson: the streaming provider, MCP tool bridge, session sync and AskClaude this builds on, plus the measured context-window and Extra Usage research.
 - **Oh My Pi port** and on-demand 1M/200K variants by Jonathan Borgwing ([DevVig/omp-claude-bridge](https://github.com/DevVig/omp-claude-bridge)).
 - Initial inspiration from [claude-agent-sdk-pi](https://github.com/prateekmedia/claude-agent-sdk-pi) by Prateek Sunal.
-- Community fixes and improvements from [TobiasDV](https://github.com/TobiasDV) and [felixtremblay](https://github.com/felixtremblay).
+- Community fixes and improvements from [TobiasDV](https://github.com/TobiasDV), [felixtremblay](https://github.com/felixtremblay) and [rgeraskin](https://github.com/rgeraskin).
 
 "Claude" and "Claude Code" are trademarks of Anthropic. This is an independent project, not built, endorsed or supported by Anthropic.
 
