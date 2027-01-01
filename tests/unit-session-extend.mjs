@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, wr
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { branchSession, extendCleanSession, latestRoundOnDisk, sessionFileBytes, sessionPath } from "../src/session-extend.ts";
+import { branchSession, extendCleanSession, lastPreAssistantUuid, latestRoundOnDisk, sessionFileBytes, sessionPath } from "../src/session-extend.ts";
 import { verifyWrittenSession } from "../src/session-verify.ts";
 import { convertPiMessages } from "../src/convert.ts";
 
@@ -341,4 +341,28 @@ test("verifyWrittenSession skips metadata records without sessionId and handles 
 	const emptyFile = join(ccDir, "verify-empty.jsonl");
 	writeFileSync(emptyFile, "");
 	assert.deepEqual(verifyWrittenSession(emptyFile, sid, 0), []);
+});
+
+test("lastPreAssistantUuid returns the newest user + chained attachments and skips partial streaming assistant blocks", () => {
+	const buf = (records, tail = "") => Buffer.from(records.map((r) => JSON.stringify(r)).join("\n") + (records.length ? "\n" : "") + tail, "utf-8");
+	assert.equal(lastPreAssistantUuid(buf([])), undefined);
+	assert.equal(lastPreAssistantUuid(buf([
+		{ type: "user", uuid: "u1", parentUuid: null },
+		{ type: "attachment", uuid: "att1", parentUuid: "u1" },
+		{ type: "attachment", uuid: "att2", parentUuid: "att1" },
+		{ type: "api-request" },
+		{ type: "assistant", uuid: "a1_thinking", parentUuid: "att2" },
+		{ type: "assistant", uuid: "a2_tool", parentUuid: "a1_thinking" },
+	], '{"type":"assistant","uuid":"torn')), "att2");
+	assert.equal(lastPreAssistantUuid(buf([
+		{ type: "user", uuid: "u1", parentUuid: null },
+		{ type: "assistant", uuid: "a1", parentUuid: "u1" },
+		{ type: "user", uuid: "u2", parentUuid: "a1" },
+	])), "u2");
+	assert.equal(lastPreAssistantUuid(buf([
+		{ type: "user", uuid: "u1", parentUuid: null },
+		{ type: "attachment", uuid: "att1", parentUuid: "u1" },
+		{ type: "assistant", uuid: "a1", parentUuid: "att1" },
+		{ type: "attachment", uuid: "att_after_assistant", parentUuid: "a1" },
+	])), "att1", "stops before any assistant block even if later attachments follow");
 });

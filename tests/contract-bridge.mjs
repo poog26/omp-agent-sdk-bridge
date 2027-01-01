@@ -3117,7 +3117,7 @@ if (!ompWarmsBridge) {
 		const timer = schedule(() => {}, 0x7fffffff);
 		timer.unref();
 		// A real timer runs in the async context that set it.
-		const slot = { delay, fire: AsyncLocalStorage.bind(() => { unschedule(timer); task(...args); }), timer, cancelled: false };
+		const slot = { armedAt: Date.now(), delay, fire: AsyncLocalStorage.bind(() => { unschedule(timer); task(...args); }), timer, cancelled: false };
 		slots.push(slot);
 		return timer;
 	};
@@ -3535,8 +3535,9 @@ if (!ompWarmsBridge) {
 			const reply = await providerFor(slow.binding).streamSimple(priced, context, slow.options).result();
 			assert.equal(reply.stopReason, "stop", reply.errorMessage);
 			await new Promise(setImmediate);
-			const { delay } = slots.at(-1);
-			assert.ok(delay <= expectedDelay - 60_000 && delay > expectedDelay - 70_000, `refresh in ${delay}ms`);
+			const { armedAt, delay } = slots.at(-1);
+			const remaining = armedAt + delay - Date.now();
+			assert.ok(remaining <= expectedDelay - 60_000 && remaining > expectedDelay - 70_000, `refresh in ${remaining}ms`);
 		} finally { Date.now = now; }
 
 		// A refresh that read the prompt restarts the ledger's clock, so a later miss is still reported.
@@ -3738,6 +3739,184 @@ if (!ompWarmsBridge) {
 				await new Promise((resolve) => schedule(resolve, 30));
 				assert.ok(!sessionManager.getEntries().some((entry) => entry.type === "model_usage"),
 					"aborted refresh on a switched session must not write model_usage to the successor journal");
+			} finally {
+				Date.now = now;
+				await session.dispose();
+			}
+		}
+
+		// End-to-end OMP AgentSession: a >5m streaming reply warms mid-stream (forking before
+		// partial assistant blocks), journals cacheRefresh strictly after the reply lands on
+		// OMP's branch, and keeps committed-head drift held + cold-resume shake blocked past 5m.
+		{
+			const { createAgentSession } = await import("@oh-my-pi/pi-coding-agent");
+			const { initializeExtensions } = await import("@oh-my-pi/pi-coding-agent/modes/runtime-init");
+			const { evaluateIdleCompactionGate } = await import("@oh-my-pi/pi-coding-agent/session/compaction");
+			const { cfgCompaction } = await import("@oh-my-pi/pi-coding-agent/session/context-settings");
+			const { sessionPath: mirrorSessionPath } = await import("../src/session-extend.ts");
+			const sessionCwd = process.env.PI_CODING_AGENT_DIR;
+			const sessionManager = SessionManager.create(sessionCwd, join(agentDir, "journal-bridge-warmer-streaming-reply"));
+			const sessionSettings = Settings.isolated({
+				"secrets.enabled": false,
+				"providers.cacheWarming": "idle",
+				"compaction.idleEnabled": true,
+				"compaction.idleThresholdTokens": 1_000,
+				"compaction.idleMethodOrder": ["shake"],
+			});
+			const { session } = await createAgentSession({
+				cwd: sessionCwd,
+				agentDir: sessionCwd,
+				model: priced,
+				modelRegistry: registry,
+				authStorage: auth,
+				sessionManager,
+				settings: sessionSettings,
+				preloadedPreparedExtensions: prepared,
+				disableExtensionDiscovery: true,
+				cacheWarming: "idle",
+				deferStartupModelCacheHydration: true,
+				deferInteractiveStartupWork: true,
+				deferRetryFallbackValidation: true,
+			});
+			const baseNow = now();
+			try {
+				Date.now = () => baseNow;
+				await initializeExtensions(session, {
+					reportSendError: (_, error) => { throw error; },
+					reportRuntimeError: (error) => { throw error; },
+				});
+				const committedHeads = () => sessionManager.getEntries().filter(
+					(entry) => entry.type === "custom" && entry.customType === "committed-head",
+				).length;
+
+				// Start a 5m08s streaming reply that ends in a tool call, followed by a held tool-roster
+				// change before the next model call at +5m23s (past the original 5m TTL).
+				const streamStarted = Promise.withResolvers();
+				const finishStream = Promise.withResolvers();
+				const toolStarted = Promise.withResolvers();
+				const releaseTool = Promise.withResolvers();
+				session.extensionRunner.extensions.push({
+					path: "fixture-hold-tool", resolvedPath: "fixture-hold-tool",
+					handlers: new Map([["tool_execution_start", [async () => { toolStarted.resolve(); await releaseTool.promise; }]]]),
+					tools: new Map(), commands: new Map(), flags: new Map(), shortcuts: new Map(),
+					messageRenderers: new Map(), providers: new Map(),
+				});
+				messages = async function* (closed, mcpServers) {
+					const [start, delta, stop] = turnFrames(100_000);
+					yield start;
+					streamStarted.resolve();
+					await finishStream.promise;
+					yield { type: "stream_event", event: { type: "content_block_start", index: 0,
+						content_block: { type: "tool_use", id: "toolu_long_stream", name: "mcp__custom-tools__read", input: { path: join(sessionCwd, "claude-bridge.json") } } } };
+					yield { type: "stream_event", event: { type: "content_block_stop", index: 0 } };
+					yield { ...delta, event: { ...delta.event, delta: { stop_reason: "tool_use" } } };
+					yield stop;
+					const result = await Promise.race([closed, withToolClient(mcpServers["custom-tools"], (client) =>
+						client.callTool({ name: "read", arguments: { path: join(sessionCwd, "claude-bridge.json") } }, undefined, { timeout: 60_000 }))]);
+					if (result) yield* turnFrames(100_000);
+				};
+
+				const promptPromise = session.prompt("generate a very long response");
+				await streamStarted.promise;
+				const mirrorId = queries.at(-1).options.sessionId ?? queries.at(-1).options.resume;
+				// Write a realistic CC mirror JSONL containing user -> chained attachments -> partial assistant blocks.
+				const mPath = mirrorSessionPath(mirrorId, sessionCwd);
+				mkdirSync(dirname(mPath), { recursive: true });
+				writeFileSync(mPath, [
+					{ type: "user", uuid: "u_stream", parentUuid: null, message: { role: "user", content: "generate a very long response" } },
+					{ type: "attachment", uuid: "att_1", parentUuid: "u_stream" },
+					{ type: "attachment", uuid: "att_2", parentUuid: "att_1" },
+					{ type: "assistant", uuid: "a_partial_thinking", parentUuid: "att_2", message: { role: "assistant", content: [{ type: "thinking", thinking: "..." }] } },
+				].map((r) => JSON.stringify(r)).join("\n") + "\n");
+
+				// At +4m30s mid-stream: fire the armed streaming warm timer.
+				const streamWarmAt = baseNow + 270_000;
+				Date.now = () => streamWarmAt;
+				const warmSlotsBefore = slots.length;
+				const nextWarmMessages = [warmUsage, warmThinking];
+				const prevMessages = messages;
+				messages = nextWarmMessages;
+				slots.at(-1).fire();
+				await settle(() => slots.length === warmSlotsBefore + 1);
+				messages = prevMessages;
+
+				const warmQuery = queries.at(-1);
+				assert.equal(warmQuery.options.resume, mirrorId, "streaming warm forks the active mirror");
+				assert.equal(warmQuery.options.resumeSessionAt, "att_2",
+					"streaming warm forks at the last pre-assistant chain entry, excluding partial streamed blocks");
+				assert.equal(warmQuery.options.forkSession, true);
+				assert.equal(warmQuery.options.persistSession, false);
+				// Must NOT append model_usage ahead of the streaming assistant reply.
+				assert.ok(!sessionManager.getBranch().some((entry) => entry.type === "model_usage"),
+					"streaming refresh waits for the turn's assistant entry before journaling onto the branch");
+
+				// Finish the streaming reply at +5m08s (past the original 5m TTL!) and pause during tool execution.
+				Date.now = () => baseNow + 308_000;
+				finishStream.resolve();
+				await toolStarted.promise;
+				// Wait until the assistant message + deferred model_usage land on the branch.
+				await settle(() => sessionManager.getBranch().some((entry) => entry.type === "model_usage" && entry.cacheRefresh?.sentAt === streamWarmAt));
+				const branch = sessionManager.getBranch();
+				const assistantIdx = branch.findLastIndex((entry) => entry.type === "message" && entry.message.role === "assistant");
+				const warmIdx = branch.findLastIndex((entry) => entry.type === "model_usage" && entry.cacheRefresh?.sentAt === streamWarmAt);
+				assert.ok(assistantIdx >= 0 && warmIdx > assistantIdx,
+					"streaming cacheRefresh must land strictly after the turn's assistant entry on the branch");
+
+				// At +5m23s (23s past the original 5m TTL), before the tool returns and before Turn 2's reconcileHead:
+				Date.now = () => baseNow + 323_000;
+				const streamStatus = session.getPromptCacheStatus(baseNow + 323_000);
+				assert.equal(streamStatus?.state, "warm",
+					`OMP sees the cache as warm at +5m23s after a mid-stream refresh: ${JSON.stringify(streamStatus)}`);
+				assert.equal(streamStatus?.touchedAt, streamWarmAt);
+				assert.equal(streamStatus?.expiresAt, streamWarmAt + 300_000);
+
+				// Hold a tool-roster change as head drift right before Turn 2 calls reconcileHead at +5m23s:
+				const headsBefore = committedHeads();
+				await session.setActiveToolsByName(session.getActiveToolNames().filter((name) => name !== "bash"));
+				releaseTool.resolve();
+				await promptPromise;
+				assert.equal(committedHeads(), headsBefore,
+					"reconcileHead must NOT fold held head drift on the follow-up request at +5m23s");
+
+				// Non-tool >5m streaming reply: warms mid-stream, settles to idle, and blocks cold-resume shake at +6m30s.
+				const t2 = baseNow + 330_000;
+				Date.now = () => t2;
+				const stopStreamStarted = Promise.withResolvers();
+				const stopStreamFinish = Promise.withResolvers();
+				messages = async function* () {
+					const [start, ...rest] = turnFrames(100_000);
+					yield start;
+					stopStreamStarted.resolve();
+					await stopStreamFinish.promise;
+					yield* rest;
+				};
+				const stopPrompt = session.prompt("another very long final answer");
+				await stopStreamStarted.promise;
+				const stopWarmAt = t2 + 270_000;
+				Date.now = () => stopWarmAt;
+				const stopSlotsBefore = slots.length;
+				messages = [warmUsage, warmThinking];
+				slots.at(-1).fire();
+				await settle(() => slots.length === stopSlotsBefore + 1);
+				Date.now = () => t2 + 308_000;
+				stopStreamFinish.resolve();
+				await stopPrompt;
+
+				const idleCheckAt = t2 + 390_000;
+				Date.now = () => idleCheckAt;
+				const postStopStatus = session.getPromptCacheStatus(idleCheckAt);
+				assert.equal(postStopStatus?.state, "warm",
+					"non-tool >5m streaming reply stays warm at +6m30s after its mid-stream refresh");
+				assert.equal(postStopStatus?.touchedAt, stopWarmAt);
+				assert.deepEqual(evaluateIdleCompactionGate({
+					mode: "cold-resume",
+					isUserTurn: true,
+					model: session.model,
+					settings: cfgCompaction.get(session.settings),
+					contextTokens: 100_000,
+					promptCacheStatus: postStopStatus,
+					spotlightAvailable: false,
+				}), { shouldRun: false, reason: "cache-warm" });
 			} finally {
 				Date.now = now;
 				await session.dispose();

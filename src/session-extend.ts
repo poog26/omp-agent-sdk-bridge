@@ -50,6 +50,50 @@ export function sessionFileHasEntry(sessionId: string, cwd: string, uuid: string
 	}
 }
 
+/**
+ * Transcript UUID right before an in-flight streaming reply: the newest `user`
+ * record plus any contiguous `attachment` chain directly following it. Forking
+ * at this UUID reads the full prompt prefix the streaming request sent without
+ * including partial `assistant` blocks Claude Code may already have written.
+ */
+export function lastPreAssistantUuid(data: Buffer): string | undefined {
+	const records: { type?: string; uuid?: string; parentUuid?: string }[] = [];
+	let start = 0;
+	for (let lineEnd = data.indexOf(0x0a, start); lineEnd >= 0; lineEnd = data.indexOf(0x0a, start)) {
+		try {
+			const parsed = JSON.parse(data.toString("utf-8", start, lineEnd));
+			if (parsed && typeof parsed === "object") records.push(parsed);
+		} catch { /* incomplete or non-JSON line */ }
+		start = lineEnd + 1;
+	}
+	let userIndex = -1;
+	for (let i = records.length - 1; i >= 0; i--) {
+		if (records[i].type === "user" && typeof records[i].uuid === "string") {
+			userIndex = i;
+			break;
+		}
+	}
+	if (userIndex < 0) return undefined;
+	let tip = records[userIndex].uuid!;
+	for (let i = userIndex + 1; i < records.length; i++) {
+		const record = records[i];
+		if (record.type === "assistant") break;
+		if (record.type === "attachment" && typeof record.uuid === "string" && record.parentUuid === tip) {
+			tip = record.uuid;
+		}
+	}
+	return tip;
+}
+
+/** Fork point for a cache refresh while Claude Code is still streaming a reply. */
+export function streamingWarmForkAt(sessionId: string, cwd: string): string | undefined {
+	try {
+		return lastPreAssistantUuid(readFileSync(sessionPath(sessionId, cwd)));
+	} catch {
+		return undefined;
+	}
+}
+
 /** The byte offset past the complete line that holds the transcript entry `uuid`. */
 function entryEnd(data: Buffer, uuid: string): number | undefined {
 	for (let at = data.indexOf(uuid); at >= 0; at = data.indexOf(uuid, at + 1)) {

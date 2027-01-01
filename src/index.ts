@@ -17,7 +17,7 @@ import { getAgentDir, parseStreamingJsonThrottled, VERSION as OMP_VERSION } from
 import { clearStreamingPartialJson, getStreamingPartialJson, kStreamingLastParseLen, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { createSession, deleteSession, getClaudeDir, repairToolPairing, type Session } from "cc-session-io";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { appendOpenPrompt, branchSession as _branchSession, extendCleanSession as _extendCleanSession, sessionFileBytes, sessionFileHasEntry, sessionPath, writeNewMirror, type ToolRound } from "./session-extend.js";
+import { appendOpenPrompt, branchSession as _branchSession, extendCleanSession as _extendCleanSession, sessionFileBytes, sessionFileHasEntry, sessionPath, streamingWarmForkAt, writeNewMirror, type ToolRound } from "./session-extend.js";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from "fs";
 import { dirname, join, resolve } from "path";
 import { fileURLToPath } from "url";
@@ -362,6 +362,8 @@ interface SessionState {
 
 type SdkOptions = NonNullable<Parameters<typeof query>[0]["options"]>;
 
+type WarmPhase = "streaming" | "toolWait" | "idle";
+
 interface WarmRecipe {
 	sessionKey: string;
 	model: string;
@@ -374,8 +376,12 @@ interface WarmRecipe {
 	options: SdkOptions;
 	onSubscription: boolean;
 	cancel?: () => void;
-	/** The query is still open, blocked on a tool OMP runs; otherwise the conversation is settled. */
-	toolWait: boolean;
+	/** "streaming" while Claude generates a reply, "toolWait" while OMP runs tools, "idle" once settled. */
+	phase: WarmPhase;
+	/** Prompt tokens reported at message_start, before the turn finishes into lastCalls. */
+	promptTokens?: number;
+	/** Called when an in-flight streaming/tool-wait refresh extends the live query's cache clock. */
+	onRefresh?: (sentAt: number) => void;
 	/** When a request last wrote or read the cache entry: its lifetime counts from there. */
 	touchedAt: number;
 	ttlMs: number;
@@ -384,6 +390,17 @@ interface WarmRecipe {
 	timer?: NodeJS.Timeout;
 	refreshOutputTokens?: number;
 	spent: number;
+}
+
+interface PendingStreamWarm {
+	journal: BridgeUsageJournal;
+	journalId: string;
+	lastAssistantId: string | undefined;
+	result: AssistantMessage;
+	sentAt: number;
+	duration: number;
+	hit: boolean;
+	answered: boolean;
 }
 
 interface WorkerSessionSnapshot {
@@ -411,6 +428,8 @@ class BridgeSession {
 	warmRecipe?: WarmRecipe;
 	warmRevision = 0;
 	warmBlocked = false;
+	/** Streaming-phase cache refreshes waiting for the turn's assistant entry to land on OMP's journal. */
+	pendingStreamWarms: PendingStreamWarm[] = [];
 	pendingToolRecoveries = new Map<string, { toolIds: readonly string[]; error?: string }>();
 	/** Session keys that were shown a refusal warning in their current turn. */
 	refusalWarned = new Set<string>();
@@ -522,6 +541,7 @@ function clearOwnerSessions(owner: BridgeSession, event: string): void {
 		}
 		owner.warmBlocked = false;
 		owner.revived = false;
+		owner.pendingStreamWarms.length = 0;
 		for (const stop of owner.stopQueries) stop();
 		owner.stopQueries.clear();
 		owner.activeQueryContexts.clear();
@@ -991,6 +1011,7 @@ function scheduleBridgeWarm(owner: BridgeSession, model: Model<any>, recipe: War
 type BridgeUsageJournal = {
 	getSessionId(): string;
 	getLeafId(): string | null;
+	getBranch?: () => readonly { id?: string; type?: string; message?: { role?: string } }[];
 	appendModelUsage?: (
 		usage: {
 			purpose: string;
@@ -1007,26 +1028,28 @@ type BridgeUsageJournal = {
 	) => unknown;
 };
 
-/**
- * Record a bridge-owned cache refresh on OMP's session journal so OMP's prompt-cache
- * status, cold-resumption idle compaction gate, head-drift deferral and session cost
- * totals see the refreshed entry.
- */
-function journalBridgeWarm(
-	owner: BridgeSession,
-	recipe: WarmRecipe,
-	journal: BridgeUsageJournal | undefined,
-	journalId: string | undefined,
-	leafId: string | null | undefined,
+function latestAssistantEntryId(journal: BridgeUsageJournal | undefined): string | undefined {
+	if (!journal || typeof journal.getBranch !== "function") return undefined;
+	try {
+		const branch = journal.getBranch();
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i];
+			if (entry?.type === "message" && entry.message?.role === "assistant") return entry.id;
+		}
+	} catch { /* ignore */ }
+	return undefined;
+}
+
+function appendBridgeWarmUsage(
+	journal: BridgeUsageJournal,
+	journalId: string,
 	result: AssistantMessage,
 	sentAt: number,
+	duration: number,
 	hit: boolean,
+	recordRefresh: boolean,
 ): void {
-	if (!journal || !journalId || typeof journal.appendModelUsage !== "function") return;
-	if (result.usage.totalTokens <= 0) return;
-	if (owner.ctx?.sessionManager !== journal || journal.getSessionId() !== journalId || journalId !== recipe.sessionKey) return;
-	if (!recipe.toolWait && journal.getLeafId() !== leafId) return;
-	const answered = result.stopReason === "stop" && !result.upstreamModel && owner.warmRecipe === recipe;
+	if (typeof journal.appendModelUsage !== "function") return;
 	try {
 		journal.appendModelUsage(
 			{
@@ -1037,8 +1060,8 @@ function journalBridgeWarm(
 				usage: result.usage,
 				stopReason: result.stopReason,
 				...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
-				duration: Math.max(0, Date.now() - sentAt),
-				...(answered ? { cacheRefresh: { sentAt, hit } } : {}),
+				duration,
+				...(recordRefresh ? { cacheRefresh: { sentAt, hit } } : {}),
 			},
 			{ sessionId: journalId, parentId: journal.getLeafId() },
 		);
@@ -1047,44 +1070,99 @@ function journalBridgeWarm(
 	}
 }
 
+/**
+ * Flush streaming-phase cache refreshes once the streaming turn's assistant message has
+ * landed on OMP's session branch (so OMP's branch scanner folds cacheRefresh onto the
+ * new reply instead of resetting warmedAt when the reply appends).
+ */
+function flushPendingStreamWarms(owner: BridgeSession, settled: boolean): void {
+	if (!owner.pendingStreamWarms.length) return;
+	const remaining: PendingStreamWarm[] = [];
+	for (const item of owner.pendingStreamWarms) {
+		if (owner.ctx?.sessionManager !== item.journal || item.journal.getSessionId() !== item.journalId) continue;
+		const assistantLanded = latestAssistantEntryId(item.journal) !== item.lastAssistantId;
+		if (!settled && !assistantLanded) {
+			remaining.push(item);
+			continue;
+		}
+		appendBridgeWarmUsage(item.journal, item.journalId, item.result, item.sentAt, item.duration, item.hit, item.answered && assistantLanded);
+	}
+	owner.pendingStreamWarms = remaining;
+}
+
+/**
+ * Record a bridge-owned cache refresh on OMP's session journal so OMP's prompt-cache
+ * status, cold-resumption idle compaction gate, head-drift deferral and session cost
+ * totals see the refreshed entry.
+ */
+function journalBridgeWarm(
+	owner: BridgeSession,
+	recipe: WarmRecipe,
+	startedStreaming: boolean,
+	lastAssistantId: string | undefined,
+	journal: BridgeUsageJournal | undefined,
+	journalId: string | undefined,
+	leafId: string | null | undefined,
+	result: AssistantMessage,
+	sentAt: number,
+	hit: boolean,
+): void {
+	if (!journal || !journalId || typeof journal.appendModelUsage !== "function") return;
+	if (result.usage.totalTokens <= 0) return;
+	if (owner.ctx?.sessionManager !== journal || journal.getSessionId() !== journalId || journalId !== recipe.sessionKey) return;
+	if (recipe.phase === "idle" && !startedStreaming && journal.getLeafId() !== leafId) return;
+	const answered = result.stopReason === "stop" && !result.upstreamModel && owner.warmRecipe === recipe;
+	const duration = Math.max(0, Date.now() - sentAt);
+	if (startedStreaming) {
+		owner.pendingStreamWarms.push({ journal, journalId, lastAssistantId, result, sentAt, duration, hit, answered });
+		flushPendingStreamWarms(owner, false);
+		return;
+	}
+	appendBridgeWarmUsage(journal, journalId, result, sentAt, duration, hit, answered);
+}
+
 async function bridgeWarmTick(owner: BridgeSession, model: Model<any>, recipe: WarmRecipe): Promise<void> {
 	// A closed session has no recipe, unless it was parked with one.
 	if (readyWarmRecipe(owner, model) !== recipe) return;
+	const activeRun = recipe.phase !== "idle";
 	const mode = ompWarmingMode(owner);
-	// "streaming" covers active runs only, so not a settled conversation.
-	if (mode !== "idle" && !(mode === "streaming" && recipe.toolWait)) return debug(`cache-warm(bridge): OMP cache warming is ${String(mode)}`);
+	// "streaming" covers active runs (generation and tool waits), not settled conversations.
+	if (mode !== "idle" && !(mode === "streaming" && activeRun)) return debug(`cache-warm(bridge): OMP cache warming is ${String(mode)}`);
 	if (ompCacheRetention(owner) === "none") return debug("cache-warm(bridge): OMP cache retention is none");
 	const { ctx } = owner;
-	if (!recipe.toolWait && ctx?.hasPendingMessages?.()) return debug("cache-warm(bridge): the next prompt is already queued");
+	if (!activeRun && ctx?.hasPendingMessages?.()) return debug("cache-warm(bridge): the next prompt is already queued");
 	// OMP never refreshes a settled subagent: most are not messaged again. One that came back is likely to return.
-	if (!recipe.toolWait && agentKind(owner) === "sub" && !owner.revived) return debug("cache-warm(bridge): the subagent has finished");
-	// A new turn replaces a settled conversation's recipe, and a tool wait ends with OMP's run, even without the tool's result.
-	if (ctx && ctx.isIdle() === recipe.toolWait) return;
+	if (!activeRun && agentKind(owner) === "sub" && !owner.revived) return debug("cache-warm(bridge): the subagent has finished");
+	// A new turn replaces a settled conversation's recipe, and an active run ends once OMP is idle.
+	if (ctx && ctx.isIdle() === activeRun) return;
 	if (ctx?.model && (ctx.model.provider !== PROVIDER_ID || ctx.model.id !== recipe.model)) return debug("cache-warm(bridge): OMP moved to another model");
 	// The timer can fire late, as after the machine slept. Refreshing an expired cache would write the whole prompt.
 	if (warmDelayMs(recipe.ttlMs, Date.now() - recipe.touchedAt) === undefined || Date.now() > recipe.waitingSince! + MAX_WARMING_AGE_MS) {
 		return debug("cache-warm(bridge): the timer fired too late");
 	}
 	const { settings: providerSettings } = owner.provider;
-	const promptTokens = owner.lastCalls.get(recipe.sessionKey)?.prompt ?? 0;
+	const prompt = recipe.promptTokens || owner.lastCalls.get(recipe.sessionKey)?.prompt || 0;
 	const breakEven = recipe.onSubscription && providerSettings.cacheWarming !== "omp";
-	const economics = { promptTokens, cost: model.cost, refreshOutputTokens: recipe.refreshOutputTokens };
-	if (!(recipe.toolWait ? toolWaitWarmWorthIt(economics, recipe.spent, breakEven) : idleWarmWorthIt(economics, breakEven))) {
-		return debug(`cache-warm(bridge): not worth it (prompt=${promptTokens}, breakEven=${breakEven}, toolWait=${recipe.toolWait}, spent=$${recipe.spent.toFixed(4)})`);
+	const economics = { promptTokens: prompt, cost: model.cost, refreshOutputTokens: recipe.refreshOutputTokens };
+	if (!(activeRun ? toolWaitWarmWorthIt(economics, recipe.spent, breakEven) : idleWarmWorthIt(economics, breakEven))) {
+		return debug(`cache-warm(bridge): not worth it (prompt=${prompt}, breakEven=${breakEven}, phase=${recipe.phase}, spent=$${recipe.spent.toFixed(4)})`);
 	}
+	const startedStreaming = recipe.phase === "streaming";
 	const journal = ctx?.sessionManager as BridgeUsageJournal | undefined;
 	const journalId = journal?.getSessionId();
 	const leafId = journal?.getLeafId();
+	const lastAssistantId = startedStreaming ? latestAssistantEntryId(journal) : undefined;
 	const sentAt = Date.now();
 	const stream = newAssistantMessageEventStream();
 	await runCacheWarm(model, recipe, undefined, stream);
 	const result = await stream.result();
 	const { cacheRead, cacheWrite, output, cost } = result.usage;
 	const hit = result.stopReason === "stop" && !result.upstreamModel && cacheRead > cacheWrite;
-	journalBridgeWarm(owner, recipe, journal, journalId, leafId, result, sentAt, hit);
+	journalBridgeWarm(owner, recipe, startedStreaming, lastAssistantId, journal, journalId, leafId, result, sentAt, hit);
 	if (result.stopReason !== "stop") return debug(`cache-warm(bridge): stopped (${result.errorMessage ?? result.stopReason})`);
 	if (result.upstreamModel || cacheRead <= cacheWrite) return debug("cache-warm(bridge): the refresh missed the cache");
 	recipe.touchedAt = sentAt;
+	recipe.onRefresh?.(sentAt);
 	recipe.refreshOutputTokens = output;
 	recipe.spent += cost.total;
 	scheduleBridgeWarm(owner, model, recipe);
@@ -1126,6 +1204,7 @@ async function runCacheWarm(
 		}
 		const toolContext = new QueryContext();
 		toolContext.toolsDisabled = true;
+		const forkAt = recipe.phase === "streaming" ? streamingWarmForkAt(recipe.mirror.sessionId, recipe.mirror.cwd) : undefined;
 		// Keep the original catalog, system prompt and thinking settings. MCP
 		// handlers and hooks deny execution without changing the advertised tools.
 		// Each binding owns its mirror ID; the fork must never write to it.
@@ -1137,6 +1216,7 @@ async function runCacheWarm(
 				mcpServers: buildMcpServers(recipe.mcpTools, toolContext),
 				hooks: denyToolHooks,
 				resume: recipe.mirror.sessionId,
+				...(forkAt ? { resumeSessionAt: forkAt } : {}),
 				forkSession: true,
 				persistSession: false,
 				maxTurns: 1,
@@ -1195,8 +1275,9 @@ async function runCacheWarm(
 		owner.stopQueries.delete(cancel);
 		signal?.removeEventListener("abort", cancel);
 		recipe.cancel = undefined;
-		// While tools run, OMP journals each result of a batch as it finishes; the open query is still the same.
-		const sameJournal = !journal || (journal.getSessionId() === journalId && (recipe.toolWait || journal.getLeafId() === leafId));
+		// During an active run (streaming or tool waits), OMP may journal tool results or background
+		// job entries on the same session; the open query is still the same.
+		const sameJournal = !journal || (journal.getSessionId() === journalId && (recipe.phase !== "idle" || journal.getLeafId() === leafId));
 		if (!sameJournal) {
 			output.stopReason = "aborted";
 			output.errorMessage = "Operation aborted";
@@ -1434,7 +1515,7 @@ function callFingerprint(system: unknown, tools: Tool[], thinking: unknown): Fin
 }
 
 /** Ledger an observation; conversation requests also get cache-miss diagnostics. */
-function recordCall(entry: LedgerEntry, sessionKey?: string, fingerprint?: Fingerprint, ttlSeconds?: number): void {
+function recordCall(entry: LedgerEntry, sessionKey?: string, fingerprint?: Fingerprint, ttlSeconds?: number, touchedAt?: number): void {
 	const { ctx, lastCalls, rewrittenSessions, rolledBackSessions, provider: { settings: providerSettings } } = bridgeSession();
 	if (sessionKey !== undefined) {
 		const prev = lastCalls.get(sessionKey);
@@ -1448,7 +1529,7 @@ function recordCall(entry: LedgerEntry, sessionKey?: string, fingerprint?: Finge
 		if (miss) entry.miss = miss;
 		if (entry.kind !== "warm") {
 			lastCalls.delete(sessionKey);
-			lastCalls.set(sessionKey, { startedAt: entry.ts, endedAt: Date.now(), prompt: promptTokens(entry), cacheWrite: entry.cacheWrite,
+			lastCalls.set(sessionKey, { startedAt: entry.ts, touchedAt: Math.max(entry.ts, touchedAt ?? entry.ts), endedAt: Date.now(), prompt: promptTokens(entry), cacheWrite: entry.cacheWrite,
 				ttlSeconds: entry.cacheWrite ? ttlSeconds : prev?.ttlSeconds, model: entry.model, fingerprint, sync: entry.sync });
 			if (lastCalls.size > 128) {
 				const oldest = lastCalls.keys().next().value!;
@@ -1457,6 +1538,7 @@ function recordCall(entry: LedgerEntry, sessionKey?: string, fingerprint?: Finge
 				rolledBackSessions.delete(oldest);
 			}
 		} else if (prev?.model === entry.model && !entry.aborted && refreshKeptEntry(prev, entry)) {
+			prev.touchedAt = entry.ts;
 			prev.endedAt = Date.now();
 		}
 	}
@@ -2458,6 +2540,7 @@ function processStreamEvent(
 		c.turnSawToolCall = false;
 		const usage = c.replyUsage.observe(message, servingModel(model), calculateCost);
 		if (usage) c.turnOutput.usage = usage;
+		if (c.cacheTouchedAt && usage) c.onStreamStart?.(c.cacheTouchedAt, promptTokens(usage));
 		return;
 	}
 
@@ -3521,6 +3604,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 			epoch === owner.epoch && !ephemeral ? sessionKey : undefined,
 			queryCtx.fingerprint,
 			queryCtx.turnOutput?.usage.cttl?.ephemeral1h ? 3600 : 300,
+			queryCtx.cacheTouchedAt,
 		);
 	}, (startedAt, tokens) => {
 		queryCtx.cacheTouchedAt = startedAt;
@@ -3580,36 +3664,64 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		});
 	}
 
-	/** Keep this query's cache alive until the next request, which comes from a new turn or, in a tool wait, the tool's result. */
-	const armWarming = (toolWait: boolean): WarmRecipe | undefined => {
+	// Do not retain the child environment, live MCP handlers, or one-shot fork anchors in a warm recipe.
+	const warmBaseOptions = (): SdkOptions => {
+		const { env: _env, resume: _resume, sessionId: _id, forkSession: _fork, resumeSessionAt: _at,
+			mcpServers: _mcp, stderr: _stderr, debug: _debug, debugFile: _file, extraArgs: _args, ...base } = queryOptions;
+		return { ...base, ...thinkingOptions(queryCtx.modelPlan!.thinking) };
+	};
+
+	/** Keep this query's cache alive while streaming a long reply, waiting on tools, or idle until the next turn. */
+	const armWarming = (
+		phase: WarmPhase,
+		overrides?: { touchedAt?: number; promptTokens?: number; onRefresh?: (sentAt: number) => void },
+	): WarmRecipe | undefined => {
 		const mirror = slot.s;
 		const lastRequestMessage = queryCtx.lastRequestMessage ?? lastMsg;
 		// Another model answered last: refreshing the requested one's cache would keep the wrong entry alive.
 		if (!canWarm || queryCtx.turnOutput?.upstreamModel || !mirror || mirror.needsRebuild || !lastRequestMessage || warmRevision !== owner.warmRevision) return undefined;
-		// Do not retain the child environment or live MCP handlers in a recipe.
-		const { env: _env, resume: _resume, sessionId: _id, mcpServers: _mcp, stderr: _stderr,
-			debug: _debug, debugFile: _file, extraArgs: _args, ...base } = queryOptions;
 		const recipe: WarmRecipe = { sessionKey, model: model.id, maxTokens, mirror, lastMessage: lastRequestMessage,
 			requestLength: queryCtx.history.length, mcpTools: noTools ? [] : mcpTools,
 			personality: personaStyle ? promptParts.personality : undefined,
-			options: { ...base, ...thinkingOptions(queryCtx.modelPlan!.thinking) }, onSubscription,
-			toolWait, touchedAt: queryCtx.cacheTouchedAt || Date.now(), spent: 0,
+			options: warmBaseOptions(), onSubscription,
+			phase, promptTokens: overrides?.promptTokens, onRefresh: overrides?.onRefresh,
+			touchedAt: overrides?.touchedAt ?? (queryCtx.cacheTouchedAt || Date.now()), spent: 0,
 			// promptCacheTtl "default" declares no lifetime; the reply's cache write shows a one-hour one.
 			ttlMs: (model.promptCache?.short ?? (queryCtx.turnOutput?.usage.cttl?.ephemeral1h ? 3600 : 300)) * 1000 };
 		owner.warmRecipe = recipe;
 		scheduleBridgeWarm(owner, model, recipe);
 		return recipe;
 	};
-	// On older OMP its own warmer drives the bridge, and tool waits stay uncovered.
+	let activeWarm: WarmRecipe | undefined;
+	const stopActiveWarm = () => {
+		if (activeWarm && owner.warmRecipe === activeWarm) stopWarming(owner);
+		activeWarm = undefined;
+	};
+	// On older OMP its own warmer drives the bridge; on 19.5+ the bridge covers streaming replies, tool waits and idle.
 	if (canWarm && bridgeOwnsWarming(model)) {
-		let recipe: WarmRecipe | undefined;
+		queryCtx.onStreamStart = (startedAt, prompt) => {
+			stopActiveWarm();
+			if (slot.s?.sessionId === queryCtx.mirrorSessionId) {
+				activeWarm = armWarming("streaming", {
+					touchedAt: startedAt,
+					promptTokens: prompt,
+					onRefresh: (sentAt) => { queryCtx.cacheTouchedAt = sentAt; },
+				});
+			}
+		};
 		queryCtx.onToolWait = () => {
-			if (slot.s?.sessionId === queryCtx.mirrorSessionId) recipe = armWarming(true);
+			if (activeWarm && owner.warmRecipe === activeWarm && slot.s && activeWarm.mirror.sessionId === slot.s.sessionId) {
+				activeWarm.mirror = slot.s;
+				activeWarm.phase = "toolWait";
+				activeWarm.lastMessage = queryCtx.lastRequestMessage ?? lastMsg;
+				activeWarm.requestLength = queryCtx.history.length;
+				activeWarm.options = warmBaseOptions();
+				if (!activeWarm.timer && !activeWarm.cancel) scheduleBridgeWarm(owner, model, activeWarm);
+			} else if (slot.s?.sessionId === queryCtx.mirrorSessionId) {
+				activeWarm = armWarming("toolWait", { onRefresh: (sentAt) => { queryCtx.cacheTouchedAt = sentAt; } });
+			}
 		};
-		queryCtx.endToolWait = () => {
-			if (recipe && owner.warmRecipe === recipe) stopWarming(owner);
-			recipe = undefined;
-		};
+		queryCtx.endToolWait = stopActiveWarm;
 	}
 
 	// 4. Capture context for abort handling
@@ -3627,6 +3739,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		if (tornDown) return;
 		tornDown = true;
 		queryCtx.endToolWait?.();
+		queryCtx.onStreamStart = undefined;
 		queryCtx.onToolWait = undefined;
 		queryCtx.cancelCacheHold?.();
 		owner.stopQueries.delete(onAbort);
@@ -3847,8 +3960,27 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 				return;
 			}
 
+			// Hand a live streaming recipe off to idle in place so the existing timer keeps
+			// its schedule without re-arming; otherwise let teardown cancel it and arm fresh.
+			let handedOff = false;
+			if (slot.s?.completed && activeWarm && owner.warmRecipe === activeWarm && activeWarm.mirror.sessionId === slot.s.sessionId &&
+				!queryCtx.turnOutput?.upstreamModel && !slot.s.needsRebuild && warmRevision === owner.warmRevision) {
+				const settled = activeWarm;
+				activeWarm = undefined;
+				settled.mirror = slot.s;
+				settled.phase = "idle";
+				settled.lastMessage = queryCtx.lastRequestMessage ?? lastMsg;
+				settled.requestLength = queryCtx.history.length;
+				settled.options = warmBaseOptions();
+				settled.touchedAt = queryCtx.cacheTouchedAt || settled.touchedAt;
+				settled.onRefresh = undefined;
+				settled.spent = 0;
+				settled.waitingSince = Date.now();
+				if (!settled.timer && !settled.cancel) scheduleBridgeWarm(owner, model, settled);
+				handedOff = true;
+			}
 			teardown();
-			if (slot.s?.completed) armWarming(false);
+			if (slot.s?.completed && !handedOff) armWarming("idle");
 			finalizeCurrentStream(queryCtx, queryCtx.turnOutput?.stopReason);
 		})
 		.catch((error) => {
@@ -4277,6 +4409,10 @@ export default async function (pi: ExtensionAPI) {
 		debug(`cache-warm decision: omp=${event.action} bridge=${action ?? "-"} p=${event.continuationProbability} miss=$${event.missCost.toFixed(4)} warm=$${event.warmCost.toFixed(4)}`);
 		return action ? { action } : undefined;
 	});
+	pi.on("tool_execution_start", () => flushPendingStreamWarms(owner, false));
+	pi.on("tool_execution_end", () => flushPendingStreamWarms(owner, false));
+	pi.on("turn_end", () => flushPendingStreamWarms(owner, true));
+	pi.on("agent_end", () => flushPendingStreamWarms(owner, true));
 	pi.on("session_compact", (event) => markRebuild(`session_compact:fromExtension=${event.fromExtension}`));
 	pi.on("session_tree", () => markRebuild("session_tree"));
 
