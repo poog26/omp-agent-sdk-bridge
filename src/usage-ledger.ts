@@ -50,6 +50,8 @@ export interface LedgerEntry extends CallTokens {
 export interface PrevCall {
 	/** When its response started; with cacheWrite, tells whether that write was readable yet. */
 	startedAt?: number;
+	/** When the cache entry was last touched (request start, or a later warm refresh). */
+	touchedAt?: number;
 	endedAt: number;
 	prompt: number;
 	cacheWrite?: number;
@@ -105,8 +107,10 @@ export function tokensFromReport(report: unknown, into: CallTokens = zeroTokens(
  */
 export function detectMiss(prev: PrevCall | undefined, cur: CallInfo, ttlSeconds: number): Miss | undefined {
 	if (!prev || prev.model !== cur.model) return undefined;
-	// A little slack: the entry's clock starts when the previous request was processed.
-	if ((cur.startedAt - prev.endedAt) / 1000 > ttlSeconds - 15) return undefined;
+	// A little slack: the entry's clock starts when the previous request was processed
+	// (or when a later refresh hit it), not when a long reply finished streaming.
+	const touchedAt = prev.touchedAt ?? prev.startedAt ?? prev.endedAt;
+	if ((cur.startedAt - touchedAt) / 1000 > ttlSeconds - 15) return undefined;
 	const shared = Math.min(prev.prompt, promptTokens(cur.tokens));
 	const lost = shared - cur.tokens.cacheRead;
 	if (lost < MIN_LOST_TOKENS || cur.tokens.cacheRead >= 0.8 * shared) return undefined;

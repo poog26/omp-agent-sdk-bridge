@@ -19,6 +19,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Thanks to [@rgeraskin](https://github.com/rgeraskin) for the refusal warning and fixes above (#83-#85).
 - Preserve session persistence, continuations, side requests, compaction rebuilds, and park/revive for OMP subagents running on worker threads instead of failing mid-task with `"this continuation needs a transcript"`, while keeping `--no-session` worker subagents in memory. Reported by [@Sefurio](https://github.com/Sefurio) in #82.
 - Record bridge-owned cache refreshes on OMP's session journal (`model_usage` with `cacheRefresh`) so OMP's prompt-cache status, cold-resumption idle compaction gate (`shake`), head-drift deferral (`committed-head`), and session cost totals see the refreshed cache instead of treating it as expired after 5 minutes and invalidating it on the next turn.
+- Keep the prompt cache warm while a long response is still streaming past 4.5 minutes (forking at the last pre-assistant transcript entry so partial streamed blocks stay out, and journaling the refresh onto OMP's session branch right after the reply lands) instead of letting long replies expire the cache and trigger premature `committed-head` folds or cold rewrites on the next step.
+- Time `detectMiss()` from when the previous cache entry was actually touched (`startedAt` or last warm refresh) rather than when a long reply finished streaming, so expired caches after >5-minute replies are not misreported as system-prompt misses.
 
 ## [0.11.12] - 2026-12-28
 

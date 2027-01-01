@@ -27,6 +27,20 @@ test("a request that reads the previous prefix is not a miss", () => {
 test("after the cache lifetime has passed, a re-write is not counted as a miss", () => {
 	assert.equal(detectMiss(prev(), call({ startedAt: 1_000_000 + 301_000 }), 300), undefined);
 	assert.ok(detectMiss(prev(), call({ startedAt: 1_000_000 + 301_000 }), 3600), "a 1h lifetime still covers it");
+	// A 5m08s streaming reply: startedAt expired 29s before the next turn even though endedAt was 21s ago.
+	const longReply = prev({ startedAt: 1_000_000, endedAt: 1_000_000 + 308_000 });
+	assert.equal(
+		detectMiss(longReply, call({ startedAt: 1_000_000 + 329_000, fingerprint: { ...FP, system: "s2" } }), 300),
+		undefined,
+		"an expired cache after a >5m streaming reply must not be misreported as a system-prompt miss",
+	);
+	// When a streaming refresh touched the cache at +4m30s, a miss at +5m29s is still detected.
+	const refreshedLongReply = prev({ startedAt: 1_000_000, touchedAt: 1_000_000 + 270_000, endedAt: 1_000_000 + 308_000 });
+	assert.match(
+		detectMiss(refreshedLongReply, call({ startedAt: 1_000_000 + 329_000, fingerprint: { ...FP, system: "s2" } }), 300)?.cause ?? "",
+		/system prompt/,
+		"a mid-stream refresh extends touchedAt so genuine misses afterwards are still caught",
+	);
 });
 
 test("a different model has its own cache, so its first request is not a miss", () => {

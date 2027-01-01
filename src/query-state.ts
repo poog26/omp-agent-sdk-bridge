@@ -97,6 +97,8 @@ export class QueryContext {
 	cacheReadableAt = 0;
 	/** When this query's latest request started its response: its cache lifetime counts from there. */
 	cacheTouchedAt = 0;
+	/** A request started streaming its reply: keep its cache alive if generation outlasts the TTL. */
+	onStreamStart?: (startedAt: number, promptTokens: number) => void;
 	/** The query is now blocked on OMP running its tools: keep its cache alive meanwhile. */
 	onToolWait?: () => void;
 	/** The tool wait is over; stop its cache refreshes. */
