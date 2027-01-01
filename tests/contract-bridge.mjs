@@ -4570,6 +4570,7 @@ console.log("ok   handlers of replaced calls are released and don't take the nex
 		yield { type: "stream_event", event: { type: "message_start", message: { id: "msg_cut_off" } } };
 		yield { type: "stream_event", event: { type: "message_stop" } };
 		yield fallback({ type: "thinking", thinking: "plan", signature: "sig" });
+		yield fallback({ type: "text", text: "Reading now." });
 		yield fallback({ type: "tool_use", id: "fallback_a", name: "mcp__custom-tools__read", input: {} });
 		yield fallback({ type: "tool_use", id: "fallback_b", name: "mcp__custom-tools__read", input: {} });
 		const results = await withToolClient(queries.at(-1).options.mcpServers["custom-tools"], async (client) => {
@@ -4582,12 +4583,30 @@ console.log("ok   handlers of replaced calls are released and don't take the nex
 		const call = await registered.streamSimple(model, { ...context, messages: [...history] }, opts).result();
 		assert.equal(call.stopReason, "toolUse", call.errorMessage);
 		assert.deepEqual(call.content.filter((block) => block.type === "toolCall").map((block) => block.id), [id], `${id} is delivered`);
+		if (id === "fallback_a") {
+			assert.equal(call.content[0]?.type, "thinking");
+			assert.equal(call.content[0]?.thinking, "plan");
+			assert.equal(call.content[0]?.thinkingSignature, "sig");
+			assert.equal(call.content.find((block) => block.type === "text")?.text, "Reading now.");
+		}
 		history.push(call, toolResult(id, id));
 		await new Promise(setImmediate);
 	}
 	const answer = await registered.streamSimple(model, { ...context, messages: history }, opts).result();
 	assert.equal(answer.stopReason, "stop", answer.errorMessage);
 	assert.equal(answer.content[0]?.text, "fallback_a,fallback_b", answer.errorMessage);
+
+	messages = async function* () {
+		yield { type: "stream_event", event: { type: "message_start", message: { id: "msg_cut_off_max" } } };
+		yield { type: "stream_event", event: { type: "message_stop" } };
+		yield { type: "assistant", message: { id: "msg_fallback_max", stop_reason: "max_tokens", content: [{ type: "text", text: "Partial answer." }] } };
+		yield success("Partial answer.");
+	};
+	const capped = await registered.streamSimple(model, { ...context, messages: [...context.messages] }, {
+		...opts, sessionId: "nonstream-fallback-max-tokens",
+	}).result();
+	assert.equal(capped.stopReason, "length", capped.errorMessage);
+	assert.equal(capped.content[0]?.text, "Partial answer.");
 }
 
 // Claude Code can start calls in another order, or leave one out that a hook denied.
