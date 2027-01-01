@@ -4551,8 +4551,43 @@ console.log("ok   handlers of replaced calls are released and don't take the nex
 		history.push(call, toolResult(id, id));
 		await new Promise(setImmediate);
 	}
+
 	const answer = await registered.streamSimple(model, { ...context, messages: history }, opts).result();
 	assert.equal(answer.content[0]?.text, "split_a,split_b", answer.errorMessage);
+}
+
+// Claude Code falls back to a non-streaming request when a stream ends without complete data.
+// The complete reply arrives one block per assistant message under a new id, each carrying the
+// response stop_reason. It is a fresh complete response, not an unframed replacement batch.
+{
+	const opts = { sessionId: "nonstream-fallback-after-cutoff", cwd: agentDir };
+	const history = [...context.messages];
+	const fallback = (block) => ({
+		type: "assistant",
+		message: { id: "msg_fallback", stop_reason: "tool_use", content: [block] },
+	});
+	messages = async function* () {
+		yield { type: "stream_event", event: { type: "message_start", message: { id: "msg_cut_off" } } };
+		yield { type: "stream_event", event: { type: "message_stop" } };
+		yield fallback({ type: "thinking", thinking: "plan", signature: "sig" });
+		yield fallback({ type: "tool_use", id: "fallback_a", name: "mcp__custom-tools__read", input: {} });
+		yield fallback({ type: "tool_use", id: "fallback_b", name: "mcp__custom-tools__read", input: {} });
+		const results = await withToolClient(queries.at(-1).options.mcpServers["custom-tools"], async (client) => {
+			const read = () => client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) });
+			return [(await read()).content[0].text, (await read()).content[0].text];
+		});
+		yield success(results.join(","));
+	};
+	for (const id of ["fallback_a", "fallback_b"]) {
+		const call = await registered.streamSimple(model, { ...context, messages: [...history] }, opts).result();
+		assert.equal(call.stopReason, "toolUse", call.errorMessage);
+		assert.deepEqual(call.content.filter((block) => block.type === "toolCall").map((block) => block.id), [id], `${id} is delivered`);
+		history.push(call, toolResult(id, id));
+		await new Promise(setImmediate);
+	}
+	const answer = await registered.streamSimple(model, { ...context, messages: history }, opts).result();
+	assert.equal(answer.stopReason, "stop", answer.errorMessage);
+	assert.equal(answer.content[0]?.text, "fallback_a,fallback_b", answer.errorMessage);
 }
 
 // Claude Code can start calls in another order, or leave one out that a hook denied.
