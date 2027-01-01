@@ -386,8 +386,26 @@ interface WarmRecipe {
 	spent: number;
 }
 
+interface WorkerSessionSnapshot {
+	id: string;
+	persistent: boolean;
+	sessionId?: string;
+	agentKind?: string;
+	epoch: number;
+	rewriteSeq: number;
+	blockImages: boolean;
+	warmingMode: unknown;
+	cacheRetention: unknown;
+	systemPromptHash?: string;
+}
+
+const WORKER_SESSION_FIELD = "__ompClaudeBridgeWorkerSession";
+const WORKER_CHANNEL_NAME = `omp-agent-sdk-bridge-worker:${process.pid}`;
+const MAX_WORKER_SESSIONS = 128;
+
 const DEFAULT_SESSION_KEY = "default";
 class BridgeSession {
+	readonly remoteId = randomUUID();
 	askClaudeToolName?: string;
 	sessions = new Map<string, SessionState>();
 	warmRecipe?: WarmRecipe;
@@ -405,11 +423,18 @@ class BridgeSession {
 	ctx?: ExtensionContext;
 	settings?: ompSettings.Settings;
 	epoch = 0;
+	rewriteSeq = 0;
 	closed = false;
 	/** This conversation was parked and came back, so it is likely to come back again. */
 	revived = false;
 	/** {@link mainDepartures} when this session started. */
 	startedAtDeparture = 0;
+	/** True on a worker thread once this binding has answered a cross-thread onPayload hook. */
+	reportedRemote = false;
+	/** Main-thread mirror of a worker-thread subagent's session metadata. */
+	remote?: WorkerSessionSnapshot;
+	remoteEpoch = 0;
+	remoteRewriteSeq = 0;
 	detached?: BridgeSession;
 
 	constructor(readonly provider: ProviderBinding, readonly isDetached = false) {}
@@ -423,6 +448,10 @@ let lastDetachedSession: BridgeSession | undefined;
 // subagent's session and reopens its file in a new binding of this module when it is messaged again.
 const parkedSessions = new Map<string, BridgeSession>();
 const MAX_PARKED_SESSIONS = 64;
+// Main-thread session owners for subagents executing on OMP worker threads, keyed by the worker
+// binding's remoteId. OMP runs custom provider streamSimple on main and drops providerSessionState.
+const workerSessions = new Map<string, BridgeSession>();
+let workerChannel: BroadcastChannel | undefined;
 /** How many times a main conversation was left: its subagents may be closed only later. */
 let mainDepartures = 0;
 // A parked subagent has released its UI, but its refresh may still incur a charge.
@@ -432,6 +461,176 @@ let mainSession: BridgeSession | undefined;
 const bindingScope = new AsyncLocalStorage<{ owner?: BridgeSession }>();
 type NotifyDispatch = () => Promise<void>;
 const byProviderState = new WeakMap<object, BridgeSession>();
+
+function agentKind(owner: BridgeSession): string | undefined {
+	return owner.ctx?.agent?.kind ?? owner.remote?.agentKind;
+}
+
+function promptListHash(blocks: readonly string[] | undefined): string | undefined {
+	if (!blocks) return undefined;
+	if (!blocks.length) return "empty";
+	return createHash("sha256").update(JSON.stringify(blocks)).digest("hex");
+}
+
+function parseWorkerSnapshot(returned: unknown): WorkerSessionSnapshot | undefined {
+	if (!returned || typeof returned !== "object" || !(WORKER_SESSION_FIELD in returned)) return undefined;
+	const raw = (returned as Record<string, unknown>)[WORKER_SESSION_FIELD];
+	if (!raw || typeof raw !== "object") return undefined;
+	const obj = raw as Record<string, unknown>;
+	if (typeof obj.id !== "string" || !obj.id || typeof obj.persistent !== "boolean" ||
+		typeof obj.epoch !== "number" || typeof obj.rewriteSeq !== "number") return undefined;
+	return {
+		id: obj.id,
+		persistent: obj.persistent,
+		sessionId: typeof obj.sessionId === "string" ? obj.sessionId : undefined,
+		agentKind: typeof obj.agentKind === "string" ? obj.agentKind : undefined,
+		epoch: obj.epoch,
+		rewriteSeq: obj.rewriteSeq,
+		blockImages: obj.blockImages === true,
+		warmingMode: obj.warmingMode,
+		cacheRetention: obj.cacheRetention,
+		systemPromptHash: typeof obj.systemPromptHash === "string" ? obj.systemPromptHash : undefined,
+	};
+}
+
+type WorkerLifecycleMessage =
+	| { type: "shutdown"; id: string; sessionId?: string }
+	| { type: "rebuild"; id: string; event: string; rewriteSeq: number }
+	| { type: "clear"; id: string; event: string; epoch: number };
+
+function notifyWorkerLifecycle(message: WorkerLifecycleMessage): void {
+	if (typeof BroadcastChannel !== "function") return;
+	let channel: BroadcastChannel | undefined;
+	try {
+		channel = new BroadcastChannel(WORKER_CHANNEL_NAME);
+		channel.postMessage(message);
+	} catch {
+		// Best-effort: synchronous onPayload state still catches epoch/rewrite changes on the next turn.
+	} finally {
+		try { channel?.close(); } catch { /* ignore */ }
+	}
+}
+
+function clearOwnerSessions(owner: BridgeSession, event: string): void {
+	bridgeScope.run(owner, () => {
+		owner.epoch++;
+		discardWarmRecipe(owner);
+		// The user is leaving the conversation its subagents worked for.
+		if (agentKind(owner) !== "sub") {
+			mainDepartures++;
+			for (const parked of parkedSessions.values()) discardWarmRecipe(parked);
+		}
+		owner.warmBlocked = false;
+		owner.revived = false;
+		for (const stop of owner.stopQueries) stop();
+		owner.stopQueries.clear();
+		owner.activeQueryContexts.clear();
+		debug(`${event}: clearing ${owner.sessions.size} session mirror(s)`);
+		for (const [key, state] of owner.sessions) {
+			if (!isSideConversation(key)) continue;
+			// Out of the map first, so its own list doesn't keep its directories.
+			owner.sessions.delete(key);
+			removeMirror(state.sessionId, state.cwd, state.outputIds);
+		}
+		owner.sessions.clear();
+		owner.pendingToolRecoveries.clear();
+		owner.refusalWarned.clear();
+		owner.lastCalls.clear();
+		owner.rewrittenSessions.clear();
+		owner.rolledBackSessions.clear();
+	});
+}
+
+function markOwnerRebuild(owner: BridgeSession, event: string): void {
+	owner.rewriteSeq++;
+	discardWarmRecipe(owner);
+	const rotatedMirrors = new Set<string>();
+	for (const active of [...owner.activeQueryContexts]) {
+		if (active.mirrorSessionId) rotatedMirrors.add(active.mirrorSessionId);
+		if (active.memory?.idle || !active.currentPiStream) active.retire?.();
+	}
+	const { sessions, lastCalls, rewrittenSessions } = owner;
+	for (const [key, state] of sessions) {
+		debug(`${event}: marking needsRebuild on ${key} (${state.sessionId.slice(0, 8)})`);
+		sessions.set(key, {
+			...state,
+			needsRebuild: true,
+			forceRotate: state.forceRotate || rotatedMirrors.has(state.sessionId),
+			cleanBytes: undefined,
+			cleanCursor: undefined,
+			toolRounds: undefined,
+			completed: false,
+		});
+	}
+	// The next request's cache miss follows from the rewrite; the ledger says so.
+	for (const key of lastCalls.keys()) rewrittenSessions.set(key, "OMP rewrote the history (compaction or /tree)");
+}
+
+function ensureWorkerChannel(): void {
+	if (workerChannel || typeof BroadcastChannel !== "function") return;
+	try {
+		const channel = new BroadcastChannel(WORKER_CHANNEL_NAME);
+		(channel as BroadcastChannel & { unref?: () => void }).unref?.();
+		channel.onmessage = (event) => {
+			const msg = event.data as WorkerLifecycleMessage | undefined;
+			if (!msg || typeof msg !== "object" || typeof msg.id !== "string") return;
+			const proxy = workerSessions.get(msg.id);
+			if (!proxy) return;
+			if (msg.type === "shutdown") {
+				workerSessions.delete(msg.id);
+				proxy.closed = true;
+				parkSession(proxy, msg.sessionId ?? proxy.remote?.sessionId, () => clearOwnerSessions(proxy, "session_shutdown"));
+			} else if (msg.type === "clear" && msg.epoch > proxy.remoteEpoch) {
+				proxy.remoteEpoch = msg.epoch;
+				clearOwnerSessions(proxy, msg.event);
+			} else if (msg.type === "rebuild" && msg.rewriteSeq > proxy.remoteRewriteSeq) {
+				proxy.remoteRewriteSeq = msg.rewriteSeq;
+				markOwnerRebuild(proxy, msg.event);
+			}
+		};
+		workerChannel = channel;
+	} catch {
+		// BroadcastChannel unavailable; synchronous onPayload sync still covers active turns.
+	}
+}
+
+function resolveWorkerSession(registration: BridgeSession, snapshot: WorkerSessionSnapshot): BridgeSession {
+	ensureWorkerChannel();
+	let proxy = workerSessions.get(snapshot.id);
+	if (!proxy) {
+		proxy = new BridgeSession(registration.provider);
+		proxy.askClaudeToolName = registration.askClaudeToolName;
+		proxy.startedAtDeparture = mainDepartures;
+		proxy.remote = snapshot;
+		proxy.remoteEpoch = snapshot.epoch;
+		proxy.remoteRewriteSeq = snapshot.rewriteSeq;
+		takeParkedSession(proxy, snapshot.sessionId);
+		workerSessions.set(snapshot.id, proxy);
+		if (workerSessions.size > MAX_WORKER_SESSIONS) {
+			for (const [id, candidate] of workerSessions) {
+				if (id === snapshot.id || candidate.activeQueryContexts.size > 0) continue;
+				workerSessions.delete(id);
+				clearOwnerSessions(candidate, "worker_session_evict");
+				break;
+			}
+		}
+	} else {
+		// Refresh LRU position.
+		workerSessions.delete(snapshot.id);
+		workerSessions.set(snapshot.id, proxy);
+		proxy.remote = snapshot;
+		proxy.closed = false;
+		if (snapshot.epoch > proxy.remoteEpoch) {
+			proxy.remoteEpoch = snapshot.epoch;
+			proxy.remoteRewriteSeq = snapshot.rewriteSeq;
+			clearOwnerSessions(proxy, "worker_session_switch");
+		} else if (snapshot.rewriteSeq > proxy.remoteRewriteSeq) {
+			proxy.remoteRewriteSeq = snapshot.rewriteSeq;
+			markOwnerRebuild(proxy, "worker_session_rewrite");
+		}
+	}
+	return proxy;
+}
 
 function bridgeSession(): BridgeSession {
 	return bridgeScope.getStore() ?? (testSession ??= new BridgeSession({ settings: {}, longContext: longContextFor({}), models: [], prices: new Map() }, true));
@@ -714,7 +913,7 @@ function parkSession(owner: BridgeSession, sessionKey: string | undefined, clear
 	// Most finished subagents are never messaged again, so refreshing them all costs more than
 	// it saves. One that already came back keeps its armed refresh, within the same idle horizon.
 	const recipe = owner.warmRecipe;
-	const keepWarm = owner.revived && owner.ctx?.agent?.kind === "sub" && !interrupted &&
+	const keepWarm = owner.revived && agentKind(owner) === "sub" && !interrupted &&
 		owner.startedAtDeparture === mainDepartures && recipe?.timer !== undefined && recipe.mirror === state;
 	if (keepWarm) owner.warmRecipe = undefined;
 	clear();
@@ -758,11 +957,13 @@ function bridgeOwnsWarming(model: Model<any>): boolean {
 
 /** OMP's Cache Warming setting for this session; its default when unreadable. */
 function ompWarmingMode(owner: BridgeSession): unknown {
+	if (!owner.settings && owner.remote) return owner.remote.warmingMode;
 	try { return owner.settings ? ompSessionSettings.cfgProvidersCacheWarming?.get(owner.settings) ?? "idle" : "idle"; }
 	catch { return "idle"; }
 }
 
 function ompCacheRetention(owner: BridgeSession): unknown {
+	if (!owner.settings && owner.remote) return owner.remote.cacheRetention;
 	try { return owner.settings && ompSessionSettings.cfgProvidersCacheRetention?.get(owner.settings); }
 	catch { return undefined; }
 }
@@ -797,7 +998,7 @@ async function bridgeWarmTick(owner: BridgeSession, model: Model<any>, recipe: W
 	const { ctx } = owner;
 	if (!recipe.toolWait && ctx?.hasPendingMessages?.()) return debug("cache-warm(bridge): the next prompt is already queued");
 	// OMP never refreshes a settled subagent: most are not messaged again. One that came back is likely to return.
-	if (!recipe.toolWait && ctx?.agent?.kind === "sub" && !owner.revived) return debug("cache-warm(bridge): the subagent has finished");
+	if (!recipe.toolWait && agentKind(owner) === "sub" && !owner.revived) return debug("cache-warm(bridge): the subagent has finished");
 	// A new turn replaces a settled conversation's recipe, and a tool wait ends with OMP's run, even without the tool's result.
 	if (ctx && ctx.isIdle() === recipe.toolWait) return;
 	if (ctx?.model && (ctx.model.provider !== PROVIDER_ID || ctx.model.id !== recipe.model)) return debug("cache-warm(bridge): OMP moved to another model");
@@ -1137,9 +1338,10 @@ function reportRateLimit(info: SDKRateLimitInfo | undefined, current?: SDKRateLi
 
 /** Warn that Claude Code retried a refused request on another model, unless `warned` already has `key`. */
 function warnRefusal(message: SDKModelRefusalFallbackMessage, warned: Set<string>, key: string): void {
-	const { ctx } = bridgeSession();
+	const session = bridgeSession();
+	const { ctx } = session;
 	// "local" is one of Claude Code's own side questions or subagents. OMP's subagents have no interface.
-	if (warned.has(key) || message.direction !== "retry" || message.scope === "local" || ctx?.agent?.kind === "sub") return;
+	if (warned.has(key) || message.direction !== "retry" || message.scope === "local" || agentKind(session) === "sub") return;
 	warned.add(key);
 	const refused = claudeModelId(message.original_model) ?? message.original_model;
 	const retried = claudeModelId(message.fallback_model) ?? message.fallback_model;
@@ -2794,8 +2996,13 @@ function streamClaudeAgentSdk(registration: BridgeSession, model: Model<any>, co
 		// The SDK owns the wire payload. Until this hook identifies the owner,
 		// report only the OMP request, not another binding's effective CLI model.
 		const payload = owner ? { model: runtimeForModel(model, owner.provider).cliModelId } : { requestedModel: model.id };
-		await options.onPayload!(payload, model, options.signal);
+		const returned = await options.onPayload!(payload, model, options.signal);
 		options.signal?.throwIfAborted();
+		const binding = bindingScope.getStore();
+		if (!owner && binding && !binding.owner) {
+			const snapshot = parseWorkerSnapshot(returned);
+			if (snapshot) binding.owner = resolveWorkerSession(registration, snapshot);
+		}
 		if (owner?.epoch !== dispatchEpoch) throw new Error("Session ended before dispatch");
 	});
 	const run = (dispatch?: NotifyDispatch) => {
@@ -2835,15 +3042,18 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const sideRequest = !!parentSessionId && sessionKey.startsWith(`${parentSessionId}:side:`);
 	const persistent = ctx?.sessionManager
 		? Boolean(ctx.sessionManager.getSessionFile())
-		: owner.isDetached && !options?.providerSessionState && !options?.onPayload;
+		: owner.remote
+			? owner.remote.persistent
+			: owner.isDetached && !options?.providerSessionState && !options?.onPayload;
 	// Older OMP warmers signal replay with maxTokens: 1 alone. Never run a stale replay as a normal prompt.
 	if (options?.cacheReplay || options?.maxTokens === 1 || options?.prewarm) {
 		const recipe = persistent && !sideRequest && !options.prewarm && options.maxTokens === 1
 			? readyWarmRecipe(owner, model) : undefined;
 		if (recipe?.sessionKey === sessionKey && recipe.lastMessage === lastMsg && recipe.requestLength === context.messages.length &&
 			(!options.cwd || options.cwd === recipe.mirror.cwd)) {
+			const imagesBlocked = owner.settings ? cfgImagesBlockImages.get(owner.settings) : Boolean(owner.remote?.blockImages);
 			if (!historyMatches(recipe.mirror.history, context.messages.map(messageFingerprint), context.messages.length) ||
-				(owner.settings && cfgImagesBlockImages.get(owner.settings) &&
+				(imagesBlocked &&
 					replaceLlmImagesWithText(context.messages, "Image reading is disabled.") !== context.messages)) {
 				throw new Error("claude-bridge: outbound history changed; no cache refresh was sent.");
 			}
@@ -2864,7 +3074,9 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const hasAgentPrompt = isAgentPrompt(requestPrompt);
 	const isAgent = sessionPrompt && (sessionPrompt.length > 0 || requestPrompt?.length === 0)
 		? requestPrompt?.length === sessionPrompt.length && sessionPrompt.every((block, i) => block === requestPrompt[i])
-		: hasAgentPrompt;
+		: owner.remote?.systemPromptHash !== undefined && (owner.remote.systemPromptHash !== "empty" || requestPrompt?.length === 0)
+			? promptListHash(requestPrompt) === owner.remote.systemPromptHash
+			: hasAgentPrompt;
 	// An advisor or other custom agent can have its own prompt and tool loop.
 	const needsTools = choice !== "none" && !!context.tools?.length;
 	if (sideRequest ? !persistent : !isAgent && !needsTools) {
@@ -3024,7 +3236,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	// A new prompt starts a turn. Tool results continue one, even in a new or replacement query.
 	if (lastMsgRole === "user" && (!replacement || resultCtx?.aborted)) owner.refusalWarned.delete(sessionKey);
 
-	const memoryKey = !persistent && ctx?.sessionManager && !sideRequest && !autoLearnCapture
+	const memoryKey = !persistent && (ctx?.sessionManager || owner.remote) && !sideRequest && !autoLearnCapture
 		? createHash("sha256").update(JSON.stringify([
 			model.id, cwd, choice === "none", thinking.disabled, thinking.display, systemKey, context.tools, providerSettings,
 		])).digest("hex") : undefined;
@@ -3910,33 +4122,10 @@ export default async function (pi: ExtensionAPI) {
 		.map((m) => cacheSeconds ? { ...m, promptCache: { short: cacheSeconds, long: cacheSeconds } } : m);
 
 	const owner = new BridgeSession({ settings: providerSettings, longContext, models, prices });
-	const clearSessions = (event: string) => bridgeScope.run(owner, () => {
-		owner.epoch++;
-		discardWarmRecipe(owner);
-		// The user is leaving the conversation its subagents worked for.
-		if (owner.ctx?.agent?.kind !== "sub") {
-			mainDepartures++;
-			for (const parked of parkedSessions.values()) discardWarmRecipe(parked);
-		}
-		owner.warmBlocked = false;
-		owner.revived = false;
-		for (const stop of owner.stopQueries) stop();
-		owner.stopQueries.clear();
-		owner.activeQueryContexts.clear();
-		debug(`${event}: clearing ${owner.sessions.size} session mirror(s)`);
-		for (const [key, state] of owner.sessions) {
-			if (!isSideConversation(key)) continue;
-			// Out of the map first, so its own list doesn't keep its directories.
-			owner.sessions.delete(key);
-			removeMirror(state.sessionId, state.cwd, state.outputIds);
-		}
-		owner.sessions.clear();
-		owner.pendingToolRecoveries.clear();
-		owner.refusalWarned.clear();
-		owner.lastCalls.clear();
-		owner.rewrittenSessions.clear();
-		owner.rolledBackSessions.clear();
-	});
+	const clearSessions = (event: string) => {
+		clearOwnerSessions(owner, event);
+		if (owner.reportedRemote) notifyWorkerLifecycle({ type: "clear", id: owner.remoteId, event, epoch: owner.epoch });
+	};
 	let authNoticeShown = false;
 	const askPrivacy = new WeakMap<object, ompSettings.Settings>();
 	// Older OMP releases may not export this policy module; only delegation fails closed.
@@ -3967,18 +4156,43 @@ export default async function (pi: ExtensionAPI) {
 			ctx.ui?.notify?.(notice, "warning");
 		}
 	});
-	pi.on("before_provider_request", (_event, ctx) => {
+	pi.on("before_provider_request", (event, ctx) => {
 		const binding = bindingScope.getStore();
-		if (!binding) return;
+		if (binding) {
+			owner.ctx ??= ctx;
+			binding.owner = owner;
+			return;
+		}
+		// Same-thread follow-up turns run inside bridgeScope; other providers never use this api.
+		if (bridgeScope.getStore() || ctx.model?.api !== PROVIDER_ID) return;
+		if (!event.payload || typeof event.payload !== "object" || Array.isArray(event.payload) || !("requestedModel" in event.payload)) return;
+		// Worker-thread subagent: OMP proxies streamSimple to the main thread and drops
+		// providerSessionState, so bindingScope cannot cross the link. Return this binding's
+		// persistence and lifecycle state so main keeps a dedicated BridgeSession for it.
 		owner.ctx ??= ctx;
-		binding.owner = owner;
+		owner.reportedRemote = true;
+		const snapshot: WorkerSessionSnapshot = {
+			id: owner.remoteId,
+			persistent: Boolean(ctx.sessionManager?.getSessionFile()),
+			sessionId: ctx.sessionManager?.getSessionId?.(),
+			agentKind: ctx.agent?.kind,
+			epoch: owner.epoch,
+			rewriteSeq: owner.rewriteSeq,
+			blockImages: Boolean(owner.settings && cfgImagesBlockImages.get(owner.settings)),
+			warmingMode: ompWarmingMode(owner),
+			cacheRetention: ompCacheRetention(owner),
+			systemPromptHash: promptListHash(ctx.getSystemPrompt?.()),
+		};
+		return { ...(event.payload as Record<string, unknown>), [WORKER_SESSION_FIELD]: snapshot };
 	});
 	pi.on("session_switch", (event) => clearSessions(`session_switch:${event.reason}`));
 	pi.on("session_branch", () => clearSessions("session_branch"));
 	pi.on("session_shutdown", (_event, ctx) => {
 		if (mainSession === owner) mainSession = undefined;
 		owner.closed = true;
-		parkSession(owner, ctx.sessionManager?.getSessionId?.(), () => clearSessions("session_shutdown"));
+		const sessionId = ctx.sessionManager?.getSessionId?.();
+		if (owner.reportedRemote) notifyWorkerLifecycle({ type: "shutdown", id: owner.remoteId, sessionId });
+		parkSession(owner, sessionId, () => clearOwnerSessions(owner, "session_shutdown"));
 		owner.ctx = undefined;
 	});
 
@@ -3987,27 +4201,8 @@ export default async function (pi: ExtensionAPI) {
 	// (Compaction itself needs no takeover: OMP's summary call is tool-less and runs
 	// through the isolated one-shot path.)
 	const markRebuild = (event: string) => {
-		discardWarmRecipe(owner);
-		const rotatedMirrors = new Set<string>();
-		for (const active of [...owner.activeQueryContexts]) {
-			if (active.mirrorSessionId) rotatedMirrors.add(active.mirrorSessionId);
-			if (active.memory?.idle || !active.currentPiStream) active.retire?.();
-		}
-		const { sessions, lastCalls, rewrittenSessions } = owner;
-		for (const [key, state] of sessions) {
-			debug(`${event}: marking needsRebuild on ${key} (${state.sessionId.slice(0, 8)})`);
-			sessions.set(key, {
-				...state,
-				needsRebuild: true,
-				forceRotate: state.forceRotate || rotatedMirrors.has(state.sessionId),
-				cleanBytes: undefined,
-				cleanCursor: undefined,
-				toolRounds: undefined,
-				completed: false,
-			});
-		}
-		// The next request's cache miss follows from the rewrite; the ledger says so.
-		for (const key of lastCalls.keys()) rewrittenSessions.set(key, "OMP rewrote the history (compaction or /tree)");
+		markOwnerRebuild(owner, event);
+		if (owner.reportedRemote) notifyWorkerLifecycle({ type: "rebuild", id: owner.remoteId, event, rewriteSeq: owner.rewriteSeq });
 	};
 	pi.on("cache_warming_decision", (event, ctx) => {
 		if (ctx.model?.provider !== PROVIDER_ID || event.action === "compact") return undefined;

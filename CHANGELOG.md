@@ -13,6 +13,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A side request such as `/btw`, asked while a turn is running, no longer reports a tool call that has only just started as interrupted.
 - Continue a subagent's Claude session when you message it after its first `yield`, instead of rebuilding it from OMP's history and writing most of it to the prompt cache again. A first turn stopped by Esc or a failure after answered tool calls now keeps Claude Code's records too.
 - Keep the large tool outputs Claude Code saved beside a session file when the conversation moves to a new session ID, as after Esc. They were deleted with the old file while the copied records still pointed to them, so Claude could not open them again.
+- Thanks to [@rgeraskin](https://github.com/rgeraskin) for the refusal warning and fixes above (#83-#85).
+- Preserve session persistence, continuations, side requests, compaction rebuilds, and park/revive for OMP subagents running on worker threads instead of failing mid-task with `"this continuation needs a transcript"`, while keeping `--no-session` worker subagents in memory. Reported by [@Sefurio](https://github.com/Sefurio) in #82.
 
 ## [0.11.12] - 2026-12-28
 
