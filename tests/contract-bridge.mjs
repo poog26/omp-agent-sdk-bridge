@@ -3402,6 +3402,11 @@ if (!ompWarmsBridge) {
 		assert.equal(refresh.options.persistSession, false);
 		assert.equal(refresh.closed, true);
 		assert.equal(waiting.query.closed, false, "the refresh leaves the running query alone");
+		const toolWarmEntry = sub.manager.getBranch().at(-1);
+		assert.equal(toolWarmEntry?.type, "model_usage", "tool-wait refresh journals model_usage on the active branch");
+		assert.equal(toolWarmEntry?.purpose, "cache-warm");
+		assert.equal(toolWarmEntry?.cacheRefresh?.hit, true, "tool-wait refresh marks cacheRefresh hit");
+		assert.equal(sub.manager.getEntry(toolWarmEntry?.parentId)?.type, "message", "parented to the moved tool-result leaf");
 		const rearmed = slots.at(-1);
 		let cancelledByResult;
 		await waiting.finish(() => { cancelledByResult = rearmed.cancelled; });
@@ -3451,6 +3456,14 @@ if (!ompWarmsBridge) {
 			await settle(() => queries.length === sent + 1 && queries.at(-1).closed);
 			await new Promise((resolve) => schedule(resolve, 20));
 			assert.equal(slots.length, armed + (rearms ? 1 : 0), `refresh "${name}" ${rearms ? "arms the next" : "arms no other"}`);
+			const usageEntry = host.manager.getBranch().findLast((entry) => entry.type === "model_usage");
+			assert.equal(usageEntry?.purpose, "cache-warm", `refresh "${name}" journals model_usage`);
+			if (name === "other-model") {
+				assert.equal(usageEntry?.model, "claude-other-1", "fallback refresh attributes usage to the served model");
+				assert.equal(usageEntry?.cacheRefresh, undefined, "fallback refresh must not mark the requested model's cache as refreshed");
+			} else {
+				assert.equal(usageEntry?.cacheRefresh?.hit, name === "small-write", `refresh "${name}" records cacheRefresh.hit=${name === "small-write"}`);
+			}
 		}
 
 		// And 30 minutes into the wait, whatever they cost.
@@ -3603,6 +3616,133 @@ if (!ompWarmsBridge) {
 		const disabled = await toolHost("off", "off");
 		await park(disabled, "toolu_off");
 		await quietAfter(slots.at(-1), "cache warming off covers tool waits");
+
+		// End-to-end OMP AgentSession: a bridge refresh updates OMP's prompt-cache status,
+		// blocks premature cold-resumption shake, and holds committed-head drift until expiry.
+		{
+			const { createAgentSession } = await import("@oh-my-pi/pi-coding-agent");
+			const { initializeExtensions } = await import("@oh-my-pi/pi-coding-agent/modes/runtime-init");
+			const { evaluateIdleCompactionGate } = await import("@oh-my-pi/pi-coding-agent/session/compaction");
+			const { cfgCompaction } = await import("@oh-my-pi/pi-coding-agent/session/context-settings");
+			const sessionCwd = process.env.PI_CODING_AGENT_DIR;
+			const sessionManager = SessionManager.create(sessionCwd, join(agentDir, "journal-bridge-warmer-omp-status"));
+			const sessionSettings = Settings.isolated({
+				"secrets.enabled": false,
+				"providers.cacheWarming": "idle",
+				"compaction.idleEnabled": true,
+				"compaction.idleThresholdTokens": 1_000,
+				"compaction.idleMethodOrder": ["shake"],
+			});
+			const { session } = await createAgentSession({
+				cwd: sessionCwd,
+				agentDir: sessionCwd,
+				model: priced,
+				modelRegistry: registry,
+				authStorage: auth,
+				sessionManager,
+				settings: sessionSettings,
+				preloadedPreparedExtensions: prepared,
+				disableExtensionDiscovery: true,
+				cacheWarming: "idle",
+				deferStartupModelCacheHydration: true,
+				deferInteractiveStartupWork: true,
+				deferRetryFallbackValidation: true,
+			});
+			const baseNow = now();
+			try {
+				Date.now = () => baseNow;
+				await initializeExtensions(session, {
+					reportSendError: (_, error) => { throw error; },
+					reportRuntimeError: (error) => { throw error; },
+				});
+				messages = turnFrames(1_000_000);
+				await session.prompt("seed cached conversation");
+				const coldBefore = session.getPromptCacheStatus(baseNow + 390_000);
+				assert.equal(coldBefore?.state, "cold",
+					"without a refresh, OMP considers the 5m cache expired at +6m30s");
+				assert.equal(evaluateIdleCompactionGate({
+					mode: "cold-resume",
+					isUserTurn: true,
+					model: session.model,
+					settings: cfgCompaction.get(session.settings),
+					contextTokens: 1_000_000,
+					promptCacheStatus: coldBefore,
+					spotlightAvailable: false,
+				}).shouldRun, true, "without a refresh, cold-resumption shake would run at +6m30s");
+
+				// Fire the bridge refresh at +4m30s.
+				const warmAt = baseNow + 270_000;
+				Date.now = () => warmAt;
+				messages = [warmUsage, warmThinking];
+				const beforeWarmSlots = slots.length;
+				slots.at(-1).fire();
+				await settle(() => slots.length === beforeWarmSlots + 1);
+
+				const warmEntry = sessionManager.getBranch().at(-1);
+				assert.equal(warmEntry?.type, "model_usage");
+				assert.equal(warmEntry?.purpose, "cache-warm");
+				assert.deepEqual(warmEntry?.cacheRefresh, { sentAt: warmAt, hit: true });
+
+				// At +6m30s (90s past original 5m TTL, 2m after the bridge refresh): OMP must see warm.
+				const checkAt = baseNow + 390_000;
+				Date.now = () => checkAt;
+				const warmStatus = session.getPromptCacheStatus(checkAt);
+				assert.equal(warmStatus?.state, "warm", "OMP prompt-cache status sees the bridge refresh");
+				assert.equal(warmStatus?.touchedAt, warmAt);
+				assert.equal(warmStatus?.expiresAt, warmAt + 300_000);
+				const coldGate = evaluateIdleCompactionGate({
+					mode: "cold-resume",
+					isUserTurn: true,
+					model: session.model,
+					settings: cfgCompaction.get(session.settings),
+					contextTokens: 1_000_000,
+					promptCacheStatus: warmStatus,
+					spotlightAvailable: false,
+				});
+				assert.deepEqual(coldGate, { shouldRun: false, reason: "cache-warm" },
+					"cold-resumption shake must not run while the bridge-warmed cache is live");
+
+				// Head drift (e.g. changing active tools) must stay held while the bridge-warmed cache is live.
+				const committedHeads = () => sessionManager.getEntries().filter(
+					(entry) => entry.type === "custom" && entry.customType === "committed-head",
+				).length;
+				const headsBeforeDrift = committedHeads();
+				await session.setActiveToolsByName(session.getActiveToolNames().filter((name) => name !== "read"));
+				assert.equal(committedHeads(), headsBeforeDrift,
+					"reconcileHead must hold head drift while the bridge-warmed cache is still live");
+
+				// Once the refreshed 5m TTL expires (+9m35s), OMP sees cold again and allows folding.
+				const expiredAt = warmAt + 305_000;
+				Date.now = () => expiredAt;
+				const expiredStatus = session.getPromptCacheStatus(expiredAt);
+				assert.equal(expiredStatus?.state, "cold", "cache status expires 5m after the bridge refresh");
+				assert.equal(expiredStatus?.reason?.kind, "expired");
+				messages = turnFrames(1_000_000);
+				await session.prompt("after refresh expired");
+				assert.ok(committedHeads() > headsBeforeDrift, "held head drift folds once the refreshed cache expires");
+
+				// Aborting a refresh after acceptance records billed usage without claiming cacheRefresh,
+				// and switching sessions mid-refresh writes nothing to the successor journal.
+				const switchAccepted = Promise.withResolvers();
+				messages = async function* (closed) {
+					yield warmUsage;
+					switchAccepted.resolve();
+					await closed;
+				};
+				const oldId = sessionManager.getSessionId();
+				slots.at(-1).fire();
+				await switchAccepted.promise;
+				await sessionManager.newSession();
+				assert.notEqual(sessionManager.getSessionId(), oldId);
+				await session.extensionRunner.emit({ type: "session_switch", reason: "new" });
+				await new Promise((resolve) => schedule(resolve, 30));
+				assert.ok(!sessionManager.getEntries().some((entry) => entry.type === "model_usage"),
+					"aborted refresh on a switched session must not write model_usage to the successor journal");
+			} finally {
+				Date.now = now;
+				await session.dispose();
+			}
+		}
 	} finally {
 		globalThis.setTimeout = schedule;
 		globalThis.clearTimeout = unschedule;

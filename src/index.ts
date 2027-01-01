@@ -988,6 +988,65 @@ function scheduleBridgeWarm(owner: BridgeSession, model: Model<any>, recipe: War
 	recipe.timer = timer;
 }
 
+type BridgeUsageJournal = {
+	getSessionId(): string;
+	getLeafId(): string | null;
+	appendModelUsage?: (
+		usage: {
+			purpose: string;
+			api: AssistantMessage["api"];
+			provider: string;
+			model: string;
+			usage: Usage;
+			stopReason: AssistantMessage["stopReason"];
+			errorMessage?: string;
+			duration?: number;
+			cacheRefresh?: { sentAt: number; hit: boolean };
+		},
+		owner: { sessionId: string; parentId: string | null },
+	) => unknown;
+};
+
+/**
+ * Record a bridge-owned cache refresh on OMP's session journal so OMP's prompt-cache
+ * status, cold-resumption idle compaction gate, head-drift deferral and session cost
+ * totals see the refreshed entry.
+ */
+function journalBridgeWarm(
+	owner: BridgeSession,
+	recipe: WarmRecipe,
+	journal: BridgeUsageJournal | undefined,
+	journalId: string | undefined,
+	leafId: string | null | undefined,
+	result: AssistantMessage,
+	sentAt: number,
+	hit: boolean,
+): void {
+	if (!journal || !journalId || typeof journal.appendModelUsage !== "function") return;
+	if (result.usage.totalTokens <= 0) return;
+	if (owner.ctx?.sessionManager !== journal || journal.getSessionId() !== journalId || journalId !== recipe.sessionKey) return;
+	if (!recipe.toolWait && journal.getLeafId() !== leafId) return;
+	const answered = result.stopReason === "stop" && !result.upstreamModel && owner.warmRecipe === recipe;
+	try {
+		journal.appendModelUsage(
+			{
+				purpose: "cache-warm",
+				api: result.api,
+				provider: result.provider,
+				model: result.upstreamModel ?? result.model,
+				usage: result.usage,
+				stopReason: result.stopReason,
+				...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
+				duration: Math.max(0, Date.now() - sentAt),
+				...(answered ? { cacheRefresh: { sentAt, hit } } : {}),
+			},
+			{ sessionId: journalId, parentId: journal.getLeafId() },
+		);
+	} catch (error) {
+		debug(`cache-warm(bridge): failed to journal model_usage (${errorMessage(error)})`);
+	}
+}
+
 async function bridgeWarmTick(owner: BridgeSession, model: Model<any>, recipe: WarmRecipe): Promise<void> {
 	// A closed session has no recipe, unless it was parked with one.
 	if (readyWarmRecipe(owner, model) !== recipe) return;
@@ -1013,12 +1072,17 @@ async function bridgeWarmTick(owner: BridgeSession, model: Model<any>, recipe: W
 	if (!(recipe.toolWait ? toolWaitWarmWorthIt(economics, recipe.spent, breakEven) : idleWarmWorthIt(economics, breakEven))) {
 		return debug(`cache-warm(bridge): not worth it (prompt=${promptTokens}, breakEven=${breakEven}, toolWait=${recipe.toolWait}, spent=$${recipe.spent.toFixed(4)})`);
 	}
+	const journal = ctx?.sessionManager as BridgeUsageJournal | undefined;
+	const journalId = journal?.getSessionId();
+	const leafId = journal?.getLeafId();
 	const sentAt = Date.now();
 	const stream = newAssistantMessageEventStream();
 	await runCacheWarm(model, recipe, undefined, stream);
 	const result = await stream.result();
-	if (result.stopReason !== "stop") return debug(`cache-warm(bridge): stopped (${result.errorMessage ?? result.stopReason})`);
 	const { cacheRead, cacheWrite, output, cost } = result.usage;
+	const hit = result.stopReason === "stop" && !result.upstreamModel && cacheRead > cacheWrite;
+	journalBridgeWarm(owner, recipe, journal, journalId, leafId, result, sentAt, hit);
+	if (result.stopReason !== "stop") return debug(`cache-warm(bridge): stopped (${result.errorMessage ?? result.stopReason})`);
 	if (result.upstreamModel || cacheRead <= cacheWrite) return debug("cache-warm(bridge): the refresh missed the cache");
 	recipe.touchedAt = sentAt;
 	recipe.refreshOutputTokens = output;

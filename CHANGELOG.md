@@ -18,6 +18,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Keep the large tool outputs Claude Code saved beside a session file when the conversation moves to a new session ID, as after Esc. They were deleted with the old file while the copied records still pointed to them, so Claude could not open them again.
 - Thanks to [@rgeraskin](https://github.com/rgeraskin) for the refusal warning and fixes above (#83-#85).
 - Preserve session persistence, continuations, side requests, compaction rebuilds, and park/revive for OMP subagents running on worker threads instead of failing mid-task with `"this continuation needs a transcript"`, while keeping `--no-session` worker subagents in memory. Reported by [@Sefurio](https://github.com/Sefurio) in #82.
+- Record bridge-owned cache refreshes on OMP's session journal (`model_usage` with `cacheRefresh`) so OMP's prompt-cache status, cold-resumption idle compaction gate (`shake`), head-drift deferral (`committed-head`), and session cost totals see the refreshed cache instead of treating it as expired after 5 minutes and invalidating it on the next turn.
 
 ## [0.11.12] - 2026-12-28
 
