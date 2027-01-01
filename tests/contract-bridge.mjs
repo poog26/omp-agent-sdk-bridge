@@ -6110,4 +6110,177 @@ console.log("ok   only the bridge's own earlier directories are removed, once no
 }
 console.log("ok   a retried refusal is shown once per turn, and not for local, service, side, capture or subagent calls");
 
+// Issue #82: OMP worker-thread subagents run streamSimple on the main thread without
+// providerSessionState while onPayload crosses a MessageChannel back to the worker's
+// ExtensionRunner (outside main's AsyncLocalStorage bindingScope).
+{
+	const { readdirSync } = await import("node:fs");
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const user = (content, timestamp) => ({ role: "user", content, timestamp });
+	/** Run `fn` across a MessageChannel so AsyncLocalStorage (bindingScope) does not cross, matching OMP's worker RPC. */
+	const acrossWorker = (fn) => {
+		const { port1, port2 } = new MessageChannel();
+		const pending = new Map();
+		let nextId = 0;
+		port1.onmessage = async ({ data: { id, payload, model: m } }) => {
+			try {
+				port1.postMessage({ id, result: await fn(payload, m) });
+			} catch (error) {
+				port1.postMessage({ id, error: error instanceof Error ? error.message : String(error) });
+			}
+		};
+		port2.onmessage = ({ data: { id, result, error } }) => {
+			const entry = pending.get(id);
+			if (!entry) return;
+			pending.delete(id);
+			if (error !== undefined) entry.reject(new Error(error));
+			else entry.resolve(result);
+		};
+		const onPayload = (payload, m) => new Promise((resolve, reject) => {
+			const id = ++nextId;
+			pending.set(id, { resolve, reject });
+			port2.postMessage({ id, payload, model: m });
+		});
+		return { onPayload, close: () => { port1.close(); port2.close(); } };
+	};
+	const workerHost = async (manager, identity = { kind: "sub", id: "WorkerSub", name: "worker-sub", depth: 1, parentId: "Main" }) => {
+		const binding = await bind();
+		const { runner, options } = await hostBinding(binding, manager, identity);
+		const channel = acrossWorker((payload, m) => options.onPayload(payload, m));
+		// ModelRegistryMirror drops providerSessionState and proxies onPayload to the worker.
+		const workerOptions = { cwd: options.cwd, sessionId: options.sessionId, onPayload: channel.onPayload };
+		return { binding, runner, options: workerOptions, close: channel.close };
+	};
+
+	// 1. Saved worker-thread subagent: persists mirror, survives mid-turn replacement, compaction, side copy, and park/revive.
+	const savedManager = SessionManager.create(agentDir, join(agentDir, "journal-worker-saved"));
+	const worker1 = await workerHost(savedManager);
+	try {
+		const readTool = context.tools[0];
+		const history = [user("inspect the codebase", 1)];
+		messages = async function* (closed) {
+			yield toolRequest("toolu_w1");
+			await closed;
+		};
+		const first = await registered.streamSimple(model, { ...context, messages: [...history] }, worker1.options).result();
+		assert.equal(first.stopReason, "toolUse", first.errorMessage);
+		const mirror1 = queries.at(-1).options.sessionId;
+		assert.ok(mirror1, "saved worker subagent creates a persistent Claude mirror");
+		assert.notEqual(queries.at(-1).options.persistSession, false);
+
+		// Force a replacement query mid-turn (changed tools): previously threw "this continuation needs a transcript".
+		history.push(first, toolResult("toolu_w1", "read ok"));
+		messages = [success("continued after replacement")];
+		const continued = await registered.streamSimple(
+			model,
+			{ ...context, tools: [readTool, { ...readTool, name: "extra" }], messages: [...history] },
+			worker1.options,
+		).result();
+		assert.equal(continued.stopReason, "stop", continued.errorMessage);
+		assert.equal(continued.content[0]?.text, "continued after replacement");
+		assert.ok(queries.at(-1).options.resume, "replacement query resumes a mirror instead of failing");
+
+		// A follow-up turn reuses the worker subagent's own mirror.
+		const mirror2 = queries.at(-1).options.resume;
+		history.push(continued, user("follow up", 3));
+		messages = [success("follow-up answer")];
+		const followUp = await registered.streamSimple(model, { ...context, messages: [...history] }, worker1.options).result();
+		assert.equal(followUp.stopReason, "stop", followUp.errorMessage);
+		assert.equal(queries.at(-1).options.resume, mirror2, "follow-up resumes the same mirror");
+
+		// Side request on the worker subagent copies its mirror.
+		history.push(followUp);
+		messages = [success("side ok")];
+		const side = await registered.streamSimple(
+			model,
+			{ ...context, messages: [...history, user("probe?", 4)] },
+			{ ...worker1.options, sessionId: `${worker1.options.sessionId}:side:probe`, parentSessionId: worker1.options.sessionId },
+		).result();
+		assert.equal(side.stopReason, "stop", side.errorMessage);
+		assert.notEqual(queries.at(-1).options.resume, mirror2, "side request uses its own copy");
+		assert.ok(queries.at(-1).options.resume, "side request starts from a mirror copy");
+
+		// Compaction on the worker triggers a rebuild on main.
+		await worker1.runner.emit({ type: "session_compact", fromExtension: false });
+		await new Promise(setImmediate);
+		const compacted = [...answeredHistory("compacted summary"), user("continue", 5)];
+		messages = [success("after compact")];
+		const afterCompact = await registered.streamSimple(model, { ...context, messages: compacted }, worker1.options).result();
+		assert.equal(afterCompact.stopReason, "stop", afterCompact.errorMessage);
+		await new Promise(setImmediate);
+		const mirror3 = queries.at(-1).options.resume ?? queries.at(-1).options.sessionId;
+		assert.match(readFileSync(sessionPath(mirror3, agentDir), "utf8"), /compacted summary/);
+
+		// Park the worker subagent (session_shutdown) -> main binding revives its parked mirror -> parks again -> worker 2 revives it.
+		await worker1.runner.emit({ type: "session_shutdown" });
+		await new Promise((r) => setTimeout(r, 30));
+		const revivedHistory = [...compacted, afterCompact, user("welcome back on main", 6)];
+		const mainRevived = await hostBinding(await bind(), savedManager, { kind: "sub", id: "WorkerSub", name: "worker-sub", depth: 1, parentId: "Main" });
+		let mainAnswer;
+		try {
+			messages = [success("revived on main")];
+			mainAnswer = await registered.streamSimple(model, { ...context, messages: revivedHistory }, mainRevived.options).result();
+			assert.equal(mainAnswer.stopReason, "stop", mainAnswer.errorMessage);
+			assert.equal(queries.at(-1).options.resume, mirror3, "main-thread revival resumes the mirror parked by the worker");
+			await new Promise(setImmediate);
+		} finally {
+			await mainRevived.runner.emit({ type: "session_shutdown" });
+		}
+		// Simulate a second worker isolate (no shared module-level session_start stealing main's parkedSessions).
+		const w2Binding = await bind();
+		const w2Runner = new ExtensionRunner(w2Binding.extensions, w2Binding.runtime, savedManager.getCwd(), savedManager, registry,
+			undefined, askSettings, undefined, undefined, { kind: "sub", id: "WorkerSub", name: "worker-sub", depth: 1, parentId: "Main" });
+		const w2Channel = acrossWorker((payload, m) => w2Runner.emitBeforeProviderRequest(payload, m));
+		try {
+			messages = [success("revived on worker 2")];
+			const w2Answer = await registered.streamSimple(
+				model,
+				{ ...context, messages: [...revivedHistory, mainAnswer, user("welcome back on worker", 7)] },
+				{ cwd: savedManager.getCwd(), sessionId: savedManager.getSessionId(), onPayload: w2Channel.onPayload },
+			).result();
+			assert.equal(w2Answer.stopReason, "stop", w2Answer.errorMessage);
+			assert.equal(queries.at(-1).options.resume, mirror3, "worker-thread revival resumes the parked mirror via resolveWorkerSession");
+		} finally {
+			await w2Runner.emit({ type: "session_shutdown" });
+			w2Channel.close();
+		}
+	} finally {
+		worker1.close();
+	}
+
+	// 2. Unsaved (--no-session) worker-thread subagent: stays in-memory (no disk files) and reuses its live query.
+	const projects = join(process.env.CLAUDE_CONFIG_DIR, "projects");
+	const beforeFiles = readdirSync(projects, { recursive: true }).sort();
+	const unsavedWorker = await workerHost(SessionManager.inMemory(agentDir));
+	try {
+		const started = queries.length;
+		messages = async function* (closed, input) {
+			yield success("unsaved first");
+			await input.next();
+			yield success("unsaved second");
+			await closed;
+		};
+		const u1 = await registered.streamSimple(model, context, unsavedWorker.options).result();
+		assert.equal(u1.stopReason, "stop", u1.errorMessage);
+		assert.equal(queries.at(-1).options.persistSession, false, "unsaved worker subagent does not persist");
+		const u2 = await registered.streamSimple(
+			model,
+			{ ...context, messages: [...context.messages, u1, user("next unsaved", 2)] },
+			unsavedWorker.options,
+		).result();
+		assert.equal(u2.stopReason, "stop", u2.errorMessage);
+		assert.equal(u2.content[0]?.text, "unsaved second");
+		assert.equal(queries.length, started + 1, "unsaved worker subagent reuses its idle query");
+		assert.deepEqual(readdirSync(projects, { recursive: true }).sort(), beforeFiles, "no transcript written for unsaved worker");
+		// Non-bridge models on the worker must never have their payloads altered.
+		const otherModel = { ...model, api: "anthropic-messages", provider: "anthropic" };
+		const body = { requestedModel: "other", messages: [] };
+		assert.deepEqual(await unsavedWorker.runner.emitBeforeProviderRequest(body, otherModel), body);
+	} finally {
+		await unsavedWorker.runner.emit({ type: "session_shutdown" });
+		unsavedWorker.close();
+	}
+}
+console.log("ok   worker-thread subagents keep saved persistence, lifecycle sync, and --no-session isolation across the worker boundary");
+
 auth.close();
