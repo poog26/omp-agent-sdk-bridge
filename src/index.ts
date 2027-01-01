@@ -2703,12 +2703,28 @@ function processAssistantMessage(message: Extract<SDKMessage, { type: "assistant
 			}
 			return;
 		}
-		c.replacementPrefix = responseText(c);
-		c.streamedResponse = false;
-		c.turnSawToolCall = false;
-		clearOpenBlockIndices(c);
-		withdrawBlocks(c, (block, index) =>
-			block.type !== "toolCall" && (index < c.responseStart || !isProtectedThinking(block)));
+		if (assistantMsg.stop_reason != null) {
+			// Claude Code fell back to a non-streaming request after the cut-off stream ended
+			// without usable data. The complete response arrives one block per assistant
+			// message under a new id, each carrying the response's stop_reason. Its blocks
+			// are the whole reply, not a continuation of the streamed text: withdraw the
+			// partial stream and emit the complete response fresh, keeping its thinking
+			// signatures and its tool batch.
+			c.streamedResponse = false;
+			c.streamedStop = false;
+			c.turnSawToolCall = false;
+			c.replacementPrefix = undefined;
+			clearOpenBlockIndices(c);
+			withdrawToolCalls(c, c.turnToolCallIds);
+			withdrawBlocks(c, (_block, index) => index < c.responseStart);
+		} else {
+			c.replacementPrefix = responseText(c);
+			c.streamedResponse = false;
+			c.turnSawToolCall = false;
+			clearOpenBlockIndices(c);
+			withdrawBlocks(c, (block, index) =>
+				block.type !== "toolCall" && (index < c.responseStart || !isProtectedThinking(block)));
+		}
 	}
 	c.streamResponseId = assistantMsg.id;
 	if (c.deliveredToolIds === c.turnToolCallIds && assistantMsg.content.some((block) => block.type === "tool_use")) {
